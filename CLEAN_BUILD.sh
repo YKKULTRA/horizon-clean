@@ -10,7 +10,12 @@ export HORIZON_LAUNCHER_NO_SELF_UPDATE=1 HORIZON_NO_AUDIO=1
 # Horizon's own public OAuth app ID, extracted from the checksum-verified official 0.2.33 binary.
 # This is configuration, not a credential; authentication goes directly to Microsoft.
 export HORIZON_MSA_CLIENT_ID="${HORIZON_MSA_CLIENT_ID:-331e08f8-172d-43b9-835a-3108c2fcdbf3}"
-export HORIZON_LAUNCHER_VERSION=0.2.0-clean HORIZON_LAUNCHER_TAG=launcher@0.2.0-clean
+# The launcher says what it is: the upstream launcher it is based on, "clean", and this commit
+# (0.2.33-clean+abc1234). The commit also tells Update whether the launcher needs rebuilding.
+commit="$(git rev-parse HEAD)"
+upstream_launcher="$(sed -n 's/^upstream_launcher=//p' CLEAN_VERSION)"
+label="${upstream_launcher:-0.0.0}-clean+${commit:0:7}"
+export HORIZON_LAUNCHER_VERSION="$label" HORIZON_LAUNCHER_TAG="launcher@$label" HORIZON_CLEAN_COMMIT="$commit"
 export CARGO_PROFILE_DEV_DEBUG=0
 exec > >(tee "$state/build.log") 2>&1
 trap 'rc=$?; printf "%s\n" "$rc" > "$state/exit-code"' EXIT

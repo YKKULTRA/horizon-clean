@@ -1058,17 +1058,21 @@ impl Launcher {
                     self.clean_started = None;
                     self.installed = backend::installed();
                     self.reload_instances();
-                    if let Ok(outcome) = &result {
+                    if let Ok(updated) = &result {
                         // What it built is the newest commit: Settings says up to date.
-                        if let Some(commit) = clean_update::commit_of(outcome.version()) {
+                        if let Some(commit) = clean_update::commit_of(updated.game.version()) {
                             self.clean_latest = Some(Ok(commit));
+                        }
+                        // The launcher was rebuilt too: Settings offers the restart.
+                        if let Some(label) = &updated.launcher {
+                            self.self_update = SelfUpdate::Ready(label.clone());
                         }
                     }
                     self.clean_done = Some(match result {
-                        Ok(outcome) => {
+                        Ok(updated) => {
                             // Update saved the selection: the window's settings follow it.
-                            self.settings.selected = Some(outcome.version().to_owned());
-                            Ok(match outcome {
+                            self.settings.selected = Some(updated.game.version().to_owned());
+                            let game = match updated.game {
                                 clean_update::Outcome::UpToDate(v) => trf(
                                     "Up to date: {version} is the newest commit.",
                                     &[("version", &v)],
@@ -1081,6 +1085,16 @@ impl Launcher {
                                         None => built,
                                     }
                                 }
+                            };
+                            Ok(match updated.launcher {
+                                Some(label) => format!(
+                                    "{game} {}",
+                                    trf(
+                                        "Updated to {version}. Restart the launcher to use it.",
+                                        &[("version", &label)]
+                                    )
+                                ),
+                                None => game,
                             })
                         }
                         Err(e) => Err(trf("Update failed: {error}", &[("error", &e)])),

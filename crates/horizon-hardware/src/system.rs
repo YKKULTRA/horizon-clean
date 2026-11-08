@@ -1,13 +1,12 @@
-//! The machine as an item describes it ([`System`]): what the OS says, read the same way on
+//! The machine ([`System`]): what the OS says, read the same way on
 //! every start. The game adds the GPU (its name, maker, kind, driver and backend, then
 //! [`vram_mb`] for it) and the screen.
 //!
-//! Only what explains performance: no serial number, host name, user name or path is read into
-//! an item. The slower probes (a command to run) are read once per process.
+//! Only what explains performance: no serial number, host name, user name or path is read. The slower probes (a command to run) are read once per process.
 use std::path::Path;
 use std::sync::OnceLock;
 
-use crate::payload::System;
+use crate::System;
 
 /// What `program args` prints, trimmed, when it succeeds and prints something. On Windows the
 /// program opens no console window: a GUI launcher or a game started without one would flash a
@@ -602,10 +601,10 @@ mod tests {
         assert_eq!(gpu_vendor("llvmpipe (LLVM 19)", 0x10005), "software");
     }
 
-    /// `cargo test -p horizon-telemetry -- --ignored --nocapture what_this_machine_sends`
+    /// `cargo test -p horizon-hardware -- --ignored --nocapture what_this_machine_reads`
     #[test]
     #[ignore]
-    fn what_this_machine_sends() {
+    fn what_this_machine_reads() {
         let home = std::env::current_dir().unwrap();
         let mut system = System::detect_in(Some(&home));
         system.vram_mb = vram_mb("nvidia").or_else(|| vram_mb("amd")).unwrap_or(0);

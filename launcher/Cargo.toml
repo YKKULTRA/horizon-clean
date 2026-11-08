@@ -80,7 +80,6 @@ keyring = { version = "3", features = ["windows-native"] }
 winresource = "0.1"
 
 [dev-dependencies]
-horizon-telemetry = { path = "../crates/horizon-telemetry", default-features = false }
 # Tokenize source strings for the translation completeness test, including multiline calls.
 proc-macro2 = "1"
 syn = "2"

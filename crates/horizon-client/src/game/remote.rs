@@ -779,7 +779,6 @@ impl Game<'_> {
         lan: bool,
     ) -> Result<()> {
         self.reset_tutorial();
-        self.perf.world_opening();
         // A server's own biomes come over the connection; the last local
         // world's packed table must not name its ids.
         self.world_biomes = None;
@@ -1052,7 +1051,6 @@ impl Game<'_> {
         if reason.is_none() && self.integrated.as_ref().is_some_and(|s| !s.stopped()) {
             return self.begin_closing_save(false);
         }
-        self.finish_perf();
         if reason.is_none() {
             // Leaving on purpose: nothing for auto-reconnect to retry.
             self.extras_left();

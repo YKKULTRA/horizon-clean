@@ -1,5 +1,7 @@
 # Horizon: a map for agents
 
+> **This is Horizon Clean (YKKULTRA/horizon-clean), a telemetry-free fork.** Read [FORK-AGENTS.md](FORK-AGENTS.md) first: its rules (no telemetry, Exploit Preventer on, no prebuilt releases, pull requests to `main`) override this page, and it explains building, updating, native mods and syncing with upstream.
+
 Minecraft: Java Edition 26.3 rewritten in Rust (wgpu). Vanilla is the specification wherever it has the
 feature. Read [CONTRIBUTING.md](CONTRIBUTING.md) once; this page tells you where things are.
 Feature → files → harness for the most-changed areas: [docs/architecture.md](docs/architecture.md).

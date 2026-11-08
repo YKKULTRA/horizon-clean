@@ -14,11 +14,11 @@ In the game:
 - Performance summaries and crash reports queued for upload. The outbox never writes, whatever an old consent file says. Ordinary local crash files and benchmark reports you ask for stay on your computer.
 - The official server that upstream adds to your multiplayer list by itself. Servers you added are not touched.
 
-In the shared telemetry crate (`crates/horizon-telemetry`): the HTTP dependency is gone, and the upload and live transports refuse to send. No setting, CLI command or `HORIZON_TELEMETRY_URL` value turns them back on.
+The telemetry code itself is deleted, not just switched off: the telemetry crate and its ingest server, the game's heartbeat and performance hooks, the launcher's `data` command and the official-server code. The hardware probes a benchmark you start writes into its local report live on in `crates/horizon-hardware`. `launcher/tests/clean_privacy.rs` fails if a telemetry host, endpoint or crate comes back.
 
 In the launcher:
 
-- The data-collection question, its settings and the report upload module.
+- The data-collection question, its settings, the report upload module and the `data` command.
 - "N playing now" and the official server's player count.
 - The sponsor banner and card (Sculk), the sidebar promotion and the sponsor/patch-notes prompts.
 - Polling the release list at startup and every so often, and fetching `links.json` from the internet.
@@ -61,6 +61,11 @@ The launcher's **Versions** page has a **Horizon Clean** row with an **Update** 
 1. Asks GitHub for the newest commit of this repository's `main`.
 2. Downloads that commit's source snapshot and compiles the game, `horizon-ctl`, `horizon-prepare` and `horizon-server` with the launcher's own Rust (the one native mods build with), in the release profile, at low priority. The first build takes a while; later ones recompile only what changed.
 3. Installs it as its own version, `clean-<commit>`, reuses the Minecraft files another installed version already prepared, and selects it. Instances that played a clean build move to it; the one before stays for going back, older ones are removed.
+4. When the launcher itself was built from another commit, compiles the launcher from the same snapshot and puts it in place of the running one; start the launcher again to use it.
+
+Settings has "Install new versions automatically" (off by default): when on, this runs every time the launcher opens.
+
+Version labels say what you run: the launcher shows `<upstream launcher it is based on>-clean+<commit>` (for example `0.2.33-clean+abc1234`), Update's games are `clean-<12-digit commit>`, a packaged build is `clean-<7-digit commit>`. `CLEAN_VERSION` records the upstream commit and launcher version this fork is based on. Agents and contributors: read [FORK-AGENTS.md](FORK-AGENTS.md).
 
 The computer still needs a C compiler and the ALSA and udev headers (see Build). Native mods build on this repository's code too, on the clean build an instance plays; mods made for a newer upstream Nightly than this fork's base may not apply until this fork catches up.
 

@@ -55,6 +55,33 @@ impl Outcome {
     }
 }
 
+/// What an Update did: the game, and the launcher's new version when it rebuilt the launcher too
+/// (it takes this one's place on disk; the next start runs it).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Updated {
+    pub game: Outcome,
+    pub launcher: Option<String>,
+}
+
+/// The commit of this fork the running launcher was built from (CLEAN_BUILD.sh and Update set
+/// `HORIZON_CLEAN_COMMIT`); None for a launcher built otherwise, which Update rebuilds.
+pub const LAUNCHER_COMMIT: Option<&str> = option_env!("HORIZON_CLEAN_COMMIT");
+
+/// The launcher's version for `commit` of the source in `stage`: the upstream launcher this fork
+/// is based on (`CLEAN_VERSION`), "clean", and the commit, as CLEAN_BUILD.sh names it.
+pub fn launcher_label(stage: &Path, commit: &str) -> String {
+    let upstream = fs::read_to_string(stage.join("CLEAN_VERSION"))
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|l| l.strip_prefix("upstream_launcher="))
+                .map(|v| v.trim().to_owned())
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "0.0.0".into());
+    format!("{upstream}-clean+{}", &commit[..commit.len().min(7)])
+}
+
 /// Whether `version` is a Horizon Clean build (Update's, or the portable package's).
 pub fn is_clean(version: &str) -> bool {
     version.starts_with(PREFIX)
@@ -117,16 +144,21 @@ pub fn latest() -> Result<String, String> {
 }
 
 /// Update: the newest commit of [`BRANCH`] built (once) and selected, with every instance that
-/// played a clean build moved to it. `progress` hears each step.
-pub fn update(profile: Profile, progress: impl Fn(Step)) -> Result<Outcome, String> {
+/// played a clean build moved to it, and the launcher rebuilt from the same commit when it was
+/// built from another. `progress` hears each step.
+pub fn update(profile: Profile, progress: impl Fn(Step)) -> Result<Updated, String> {
     let started = std::time::Instant::now();
     let commit = latest()?;
-    if let Some(have) = backend::installed()
+    let have = backend::installed()
         .into_iter()
-        .find(|v| is_clean(v) && commit_of(v).as_deref() == Some(commit.as_str()))
-    {
-        follow(&have)?;
-        return Ok(Outcome::UpToDate(have));
+        .find(|v| is_clean(v) && commit_of(v).as_deref() == Some(commit.as_str()));
+    let launcher_current = LAUNCHER_COMMIT == Some(commit.as_str());
+    if let (Some(have), true) = (&have, launcher_current) {
+        follow(have)?;
+        return Ok(Updated {
+            game: Outcome::UpToDate(have.clone()),
+            launcher: None,
+        });
     }
     let version = version_for(&commit);
     fs::create_dir_all(native_mods::root()).map_err(|e| e.to_string())?;
@@ -145,40 +177,83 @@ pub fn update(profile: Profile, progress: impl Fn(Step)) -> Result<Outcome, Stri
         None => Plan::First,
     };
     progress(Step::Plan(plan.clone(), profile));
-    let target = native_mods::root().join("target");
-    let (mut crates, mut total, mut name) = (0, None, String::new());
-    native_mods::run(
-        compile(&rust, &stage, &target, profile),
-        "Compiling the game",
-        |line| {
-            for event in native_mods::parse_cargo(line) {
-                match event {
-                    native_mods::Cargo::Compiling(n) => {
-                        crates += 1;
-                        name = n;
-                    }
-                    native_mods::Cargo::Progress(done, all) => {
-                        crates = crates.max(done);
-                        total = Some(all);
-                    }
-                }
-                if !name.is_empty() {
-                    progress(Step::Compile {
-                        done: crates,
-                        total,
-                        name: name.clone(),
-                        profile,
-                    });
-                }
-            }
-        },
-    )?;
     // The stage now says which commit it holds, for the next update's plan.
     fs::write(
         stage.join(RECORD),
         serde_json::json!({ "commit": commit }).to_string(),
     )
     .map_err(|e| e.to_string())?;
+    let game = match have {
+        Some(have) => Outcome::UpToDate(have),
+        None => {
+            build_game(&rust, &stage, &commit, &version, profile, &progress)?;
+            Outcome::Built(version)
+        }
+    };
+    follow(game.version())?;
+    let launcher = if launcher_current {
+        None
+    } else {
+        Some(build_launcher(&rust, &stage, &commit, &progress)?)
+    };
+    prune(game.version());
+    // The last update's snapshot is in the stage now; a native build needing it downloads it again.
+    if let Some(old) = before.filter(|old| *old != commit) {
+        let _ = fs::remove_dir_all(native_mods::root().join("source").join(old));
+    }
+    progress(Step::Done {
+        secs: started.elapsed().as_secs(),
+        profile,
+        plan,
+    });
+    Ok(Updated { game, launcher })
+}
+
+/// Cargo's progress lines as Steps: `step` makes one from (crates done, total, crate started).
+fn compile_progress<'a>(
+    progress: &'a impl Fn(Step),
+    step: impl Fn(usize, Option<usize>, String) -> Step + 'a,
+) -> impl FnMut(&str) + 'a {
+    let (mut crates, mut total, mut name) = (0, None, String::new());
+    move |line| {
+        for event in native_mods::parse_cargo(line) {
+            match event {
+                native_mods::Cargo::Compiling(n) => {
+                    crates += 1;
+                    name = n;
+                }
+                native_mods::Cargo::Progress(done, all) => {
+                    crates = crates.max(done);
+                    total = Some(all);
+                }
+            }
+            if !name.is_empty() {
+                progress(step(crates, total, name.clone()));
+            }
+        }
+    }
+}
+
+/// The game and its programs compiled from `stage` and installed as `version`.
+fn build_game(
+    rust: &rust_toolchain::Toolchain,
+    stage: &Path,
+    commit: &str,
+    version: &str,
+    profile: Profile,
+    progress: &impl Fn(Step),
+) -> Result<(), String> {
+    let target = native_mods::root().join("target");
+    native_mods::run(
+        compile(rust, stage, &target, profile),
+        "Compiling the game",
+        compile_progress(progress, |done, total, name| Step::Compile {
+            done,
+            total,
+            name,
+            profile,
+        }),
+    )?;
     progress(Step::Install);
     let folder = backend::version_dir(&format!(".{version}.partial"));
     let _ = fs::remove_dir_all(&folder);
@@ -208,22 +283,48 @@ pub fn update(profile: Profile, progress: impl Fn(Step)) -> Result<Outcome, Stri
         "rust": rust_toolchain::VERSION,
     });
     fs::write(folder.join(RECORD), record.to_string()).map_err(|e| e.to_string())?;
-    if let Err(e) = backend::install_folder(&version, &folder) {
+    if let Err(e) = backend::install_folder(version, &folder) {
         let _ = fs::remove_dir_all(&folder);
         return Err(e);
     }
-    follow(&version)?;
-    prune(&version);
-    // The last update's snapshot is in the stage now; a native build needing it downloads it again.
-    if let Some(old) = before.filter(|old| *old != commit) {
-        let _ = fs::remove_dir_all(native_mods::root().join("source").join(old));
+    Ok(())
+}
+
+/// The launcher compiled from `stage` (its own Cargo workspace, `launcher/`) in the release
+/// profile, named and keyed by `commit`, keeping this launcher's Microsoft sign-in app, then put
+/// in this launcher's place. Its version label, as the next start shows it.
+fn build_launcher(
+    rust: &rust_toolchain::Toolchain,
+    stage: &Path,
+    commit: &str,
+    progress: &impl Fn(Step),
+) -> Result<String, String> {
+    let label = launcher_label(stage, commit);
+    let target = native_mods::root().join("launcher-target");
+    let mut cmd = native_mods::cargo(rust, &stage.join("launcher"), "build");
+    cmd.env("CARGO_TARGET_DIR", &target)
+        .env("CARGO_TERM_PROGRESS_WHEN", "always")
+        .env("CARGO_TERM_PROGRESS_WIDTH", "100")
+        .env("HORIZON_LAUNCHER_VERSION", &label)
+        .env("HORIZON_LAUNCHER_TAG", format!("launcher@{label}"))
+        .env("HORIZON_CLEAN_COMMIT", commit);
+    if let Some(id) = crate::account::client_id() {
+        cmd.env("HORIZON_MSA_CLIENT_ID", id);
     }
-    progress(Step::Done {
-        secs: started.elapsed().as_secs(),
-        profile,
-        plan,
-    });
-    Ok(Outcome::Built(version))
+    cmd.args(["--locked", "--release"]);
+    native_mods::run(
+        cmd,
+        "Compiling the launcher",
+        compile_progress(progress, |done, total, name| Step::CompileLauncher {
+            done,
+            total,
+            name,
+        }),
+    )?;
+    progress(Step::Install);
+    let file = format!("horizon-launcher{}", std::env::consts::EXE_SUFFIX);
+    backend::install_launcher_binary(&target.join("release").join(file))?;
+    Ok(label)
 }
 
 /// The release folder's programs, compiled together into `target`.
@@ -358,6 +459,29 @@ mod tests {
         fs::remove_file(dir.join(RECORD)).unwrap();
         fs::write(dir.join(".installed"), "").unwrap();
         assert_eq!(commit_in(&dir), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_launcher_is_named_by_its_upstream_base_and_commit() {
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-clean-label-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let commit = "160f5ae5c96e6b79fba79d6b3c6937fd4e1c2f69";
+        // No CLEAN_VERSION (a snapshot from before it): still a clean label with the commit.
+        assert_eq!(launcher_label(&dir, commit), "0.0.0-clean+160f5ae");
+        fs::write(
+            dir.join("CLEAN_VERSION"),
+            "# comment\nupstream_commit=4aa6854a886183440256f4f4a4a9d1ed853227a1\nupstream_launcher=0.2.33\n",
+        )
+        .unwrap();
+        assert_eq!(launcher_label(&dir, commit), "0.2.33-clean+160f5ae");
         fs::remove_dir_all(&dir).unwrap();
     }
 

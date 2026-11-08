@@ -2717,6 +2717,18 @@ pub fn self_update_allowed() -> bool {
     false
 }
 
+/// Horizon Clean's Update (`clean_update`): the launcher it compiled from this fork's source takes
+/// this launcher's place on disk; the next start runs it. Not from an AppImage, whose file is the
+/// whole read-only program.
+pub(crate) fn install_launcher_binary(new: &Path) -> Result<(), String> {
+    if appimage_path().is_some() {
+        return Err(
+            "This launcher runs from an AppImage: rebuild it from the source instead.".into(),
+        );
+    }
+    replace_binary(new, exe_path()).map_err(|e| format!("Could not install the new launcher: {e}"))
+}
+
 /// The version in `horizon-launcher --version`'s output (`horizon-launcher 0.1.5`).
 fn parse_version_output(out: &str) -> Option<&str> {
     out.trim()
@@ -3109,7 +3121,7 @@ pub enum Msg {
     /// Where Horizon Clean's Update from source is (`native_mods::Step::label`).
     CleanProgress(String),
     /// Update from source ended (`clean_update::update`).
-    Clean(Result<crate::clean_update::Outcome, String>),
+    Clean(Result<crate::clean_update::Updated, String>),
     /// The newest commit of the fork's main, or why it couldn't be read (`clean_update::latest`).
     CleanLatest(Result<String, String>),
     /// A Java instance's game is ready to start (`java_game`, wrapped): the instance's id and

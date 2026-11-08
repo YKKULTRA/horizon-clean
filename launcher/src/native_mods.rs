@@ -878,6 +878,12 @@ pub enum Step {
         name: String,
         profile: Profile,
     },
+    /// Horizon Clean's Update compiling the launcher: crates done, the total, the one started.
+    CompileLauncher {
+        done: usize,
+        total: Option<usize>,
+        name: String,
+    },
     /// The mods' own crates checked against Horizon's `Cargo.lock`.
     Crates,
     /// A mod's post-build step being built.
@@ -925,6 +931,12 @@ impl Step {
                     "Compiling the game ({}): {done} crates, now {name}",
                     profile.name()
                 ),
+            },
+            Self::CompileLauncher { done, total, name } => match total {
+                Some(total) => {
+                    format!("Compiling the launcher: {done} of {total} crates, now {name}")
+                }
+                None => format!("Compiling the launcher: {done} crates, now {name}"),
             },
             Self::PostBuildCompile(id) => trf("Building {name}'s post-build step", &[("name", id)]),
             Self::PostBuild(id) => trf("Running {name}'s post-build step", &[("name", id)]),

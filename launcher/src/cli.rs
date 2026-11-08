@@ -154,44 +154,6 @@ enum AccountCmd {
 }
 
 #[derive(Subcommand)]
-enum DataCmd {
-    /// What is allowed, the install ID and how many items wait (the default)
-    Status,
-    /// Turn kinds on: performance, crashes, bugs, benchmarks, or all
-    Allow {
-        #[arg(required = true)]
-        kinds: Vec<String>,
-    },
-    /// Turn kinds off: performance, crashes, bugs, benchmarks, or all
-    Deny {
-        #[arg(required = true)]
-        kinds: Vec<String>,
-    },
-    /// Print exactly what would be sent
-    Show,
-    /// Delete everything sent from here, and what waits, and take a new install ID
-    Delete,
-    /// Send what is waiting now
-    Send,
-    /// Send a bug report you write; it is printed first, as it would leave
-    Bug {
-        text: String,
-        /// Add the end of the game's log (scrubbed, without chat)
-        #[arg(long)]
-        log: bool,
-        /// Send without asking
-        #[arg(long)]
-        yes: bool,
-    },
-    /// Upload a benchmark report (docs/benchmark-report.md); it is printed first
-    Benchmark {
-        file: PathBuf,
-        #[arg(long)]
-        yes: bool,
-    },
-}
-
-#[derive(Subcommand)]
 enum ModpackCmd {
     /// The imported packs and their coverage (the default)
     List,
@@ -867,12 +829,6 @@ enum Cmd {
         #[arg(long)]
         remove: bool,
     },
-    /// Opt-in data collection (docs/telemetry.md): what is allowed, what would be sent, and
-    /// deleting it; all off until you allow a kind
-    Data {
-        #[command(subcommand)]
-        action: Option<DataCmd>,
-    },
     /// Instances: separate game folders, each with its own worlds, options and packs
     Instance {
         #[command(subcommand)]
@@ -1431,11 +1387,11 @@ fn execute(command: Cmd, as_json: bool) -> Result<(), String> {
                 horizon_launcher::clean_update::REPO,
                 horizon_launcher::clean_update::BRANCH
             );
-            let outcome = horizon_launcher::clean_update::update(profile, |step| {
+            let updated = horizon_launcher::clean_update::update(profile, |step| {
                 let secs = started.elapsed().as_secs();
                 eprintln!("[{:>2}:{:02}] {}", secs / 60, secs % 60, step.label())
             })?;
-            match outcome {
+            match updated.game {
                 horizon_launcher::clean_update::Outcome::UpToDate(v) => {
                     println!("Up to date: {v} is the newest commit, and it is selected.")
                 }
@@ -1443,6 +1399,9 @@ fn execute(command: Cmd, as_json: bool) -> Result<(), String> {
                     "{v} built and selected ({:.0} s).",
                     started.elapsed().as_secs_f64()
                 ),
+            }
+            if let Some(label) = updated.launcher {
+                println!("The launcher was rebuilt as {label}: start it again to use it.");
             }
         }
         Cmd::Notes { tag } => {
@@ -1617,7 +1576,6 @@ fn execute(command: Cmd, as_json: bool) -> Result<(), String> {
             }
         }
         Cmd::Update { check } => update(check, as_json)?,
-        Cmd::Data { action } => data(action.unwrap_or(DataCmd::Status), as_json)?,
         Cmd::DesktopEntry { remove } => {
             let mut settings = backend::Settings::load();
             settings.desktop_entry = Some(!remove);
@@ -2003,23 +1961,6 @@ fn account_command(action: AccountCmd, as_json: bool) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-/// This command remains for scripts; collection cannot be switched back on.
-fn data(action: DataCmd, as_json: bool) -> Result<(), String> {
-    match action {
-        DataCmd::Status | DataCmd::Show | DataCmd::Deny { .. } => {
-            if as_json {
-                json(
-                    serde_json::json!({"enabled": false, "removed": true, "waiting": 0, "server": null}),
-                );
-            } else {
-                println!("Telemetry, crash uploads and player pings were removed from this build.");
-            }
-            Ok(())
-        }
-        _ => Err("Telemetry was removed from this build; nothing can be collected or sent.".into()),
-    }
 }
 
 fn servers(action: ServersCmd, as_json: bool) -> Result<(), String> {

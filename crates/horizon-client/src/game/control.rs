@@ -1234,7 +1234,7 @@ impl Game<'_> {
             "streaming": self.streaming.stages().into_iter().map(|(k, v)| (k.to_string(), v.into())).collect::<serde_json::Map<_, _>>(),
             "dirty_light": self.world.dirty_light.len(),
             "renderer": renderer,
-            "display": self.window.as_deref().and_then(horizon_client::telemetry::monitor).map(|m| json!({
+            "display": self.window.as_deref().and_then(screen_of).map(|m| json!({
                 "width": m.size().width,
                 "height": m.size().height,
                 "scale": m.scale_factor(),
@@ -1398,4 +1398,17 @@ mod tests {
             assert_eq!(released_modifier(line), None, "{line}");
         }
     }
+}
+
+/// The screen the window is on, else the primary one, else the only one: for `screen` in the
+/// game-control state an agent asks for.
+fn screen_of(window: &winit::window::Window) -> Option<winit::monitor::MonitorHandle> {
+    let only = || {
+        let mut all = window.available_monitors();
+        all.next().filter(|_| all.next().is_none())
+    };
+    window
+        .current_monitor()
+        .or_else(|| window.primary_monitor())
+        .or_else(only)
 }

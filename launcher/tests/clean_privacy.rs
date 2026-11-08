@@ -1,25 +1,77 @@
-//! Privacy regressions across real CLI dispatch and game-command construction.
+//! Horizon Clean's privacy regressions: the telemetry code is gone, launched games stay silent
+//! even when they are older unmodified builds, and nothing upstream installs or promotes itself.
 use horizon_launcher::{
     backend,
     launch::{self, Launch},
 };
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Tripwire for upstream merges: no source of the launcher or the game names a telemetry host,
+/// the "I'm playing" endpoint, or the telemetry crates. A merge that brings any back fails here.
 #[test]
-fn collection_cannot_be_reenabled_through_cli_or_mcp_dispatch() {
+fn no_source_reaches_telemetry() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    // Spelled in pieces so this file doesn't trip itself.
+    let forbidden = [
+        ["telemetry", ".playhorizon.dev"].concat(),
+        ["/v1", "/live"].concat(),
+        ["/v1", "/batch"].concat(),
+        ["horizon", "_telemetry"].concat(),
+        ["horizon", "-telemetry"].concat(),
+        ["heartbeat", "::start"].concat(),
+    ];
+    let mut files = Vec::new();
+    for dir in ["launcher/src", "launcher/tests", "crates"] {
+        sources(&repo.join(dir), &mut files);
+    }
+    assert!(
+        files.len() > 100,
+        "the scan found the sources: {}",
+        files.len()
+    );
+    let mut found = Vec::new();
+    for file in &files {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        for word in &forbidden {
+            if text.contains(word.as_str()) {
+                found.push(format!("{}: {word}", file.display()));
+            }
+        }
+    }
+    assert!(found.is_empty(), "telemetry is back:\n{}", found.join("\n"));
+    assert!(!repo
+        .join(["crates/horizon", "-telemetry"].concat())
+        .exists());
+    assert!(!repo
+        .join(["crates/horizon", "-telemetry-server"].concat())
+        .exists());
+}
+
+/// Rust sources and manifests under `dir`, build output left out.
+fn sources(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if path.is_dir() {
+            if name != "target" && name != ".git" {
+                sources(&path, out);
+            }
+        } else if path.extension().is_some_and(|e| e == "rs" || e == "toml") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn the_data_collection_command_is_gone() {
     let root = std::env::temp_dir().join(format!("horizon-clean-cli-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_horizon-launcher"))
-        .env("HORIZON_LAUNCHER_HOME", root.join("launcher"))
-        .env("HORIZON_HOME", root.join("game"))
-        .args(["--json", "data", "status"])
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(value["enabled"], false);
-    assert_eq!(value["removed"], true);
-    assert!(value["server"].is_null());
     let output = Command::new(env!("CARGO_BIN_EXE_horizon-launcher"))
         .env("HORIZON_LAUNCHER_HOME", root.join("launcher"))
         .env("HORIZON_HOME", root.join("game"))
@@ -27,7 +79,6 @@ fn collection_cannot_be_reenabled_through_cli_or_mcp_dispatch() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("removed"));
     assert!(!root.join("game/telemetry").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
