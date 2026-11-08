@@ -90,7 +90,8 @@ pub(super) struct ServerPackState {
     /// the packs already cached.
     queue_dir: Option<PathBuf>,
     /// The address joined (none: single player's own server): with the Exploit Preventer on its
-    /// packs may reach local addresses only when it is local itself.
+    /// packs may reach local addresses only when the game's connection went to one
+    /// (`net::Session::peer_ip`, not this name looked up again).
     server: Option<String>,
     pub(super) prompt: Option<PackPrompt>,
     /// The server list entry the setting is saved to (none: a direct join).
@@ -389,6 +390,7 @@ impl Game<'_> {
     }
     fn start_pack_downloads(&mut self, requests: Vec<horizon_client::server_packs::Request>) {
         let guarded = horizon_client::exploit_guard::enabled();
+        let server_ip = self.remote.as_ref().and_then(|r| r.session.peer_ip());
         let state = &mut self.server_packs;
         let mut dir = std::env::current_dir()
             .unwrap_or_default()
@@ -431,8 +433,12 @@ impl Game<'_> {
             .notifiers
             .push(PackNotifier::new(events, requests.len()));
         if let Some(queue) = &state.queue {
-            let server = if guarded { state.server.clone() } else { None };
-            queue.download(requests, headers, progress, server);
+            // The Exploit Preventer: a remote server's packs reach this computer or its network
+            // only when the game's connection went there too.
+            let public_only = guarded
+                && state.server.is_some()
+                && horizon_client::exploit_guard::packs_public_only(server_ip);
+            queue.download(requests, headers, progress, public_only);
         }
     }
     /// `DownloadedPackSource.startReload`: the packs on top of the player's

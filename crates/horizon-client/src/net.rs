@@ -20,9 +20,10 @@ use horizon_protocol::{
 use horizon_world::nbt::{JavaString, Tag};
 use std::{
     collections::HashMap,
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
@@ -108,6 +109,8 @@ pub struct Session {
     pub cookies: Cookies,
     /// HORIZON_NET_DEBUG=1 logs every packet sent from the game thread.
     debug: bool,
+    /// The address the socket connected to, once it has (`peer_ip`).
+    peer: Arc<OnceLock<IpAddr>>,
 }
 impl Session {
     /// Start connecting in the background, as `auth`'s account when there is one.
@@ -201,6 +204,8 @@ impl Session {
         let (thread_writer, thread_counters, thread_cookies) =
             (writer.clone(), counters.clone(), cookies.clone());
         let thread_configuring = configuring.clone();
+        let peer = Arc::new(OnceLock::new());
+        let thread_peer = peer.clone();
         let (address_owned, name_owned) = (address.to_owned(), name.to_owned());
         let thread = std::thread::Builder::new()
             .name("horizon-net".into())
@@ -220,6 +225,7 @@ impl Session {
                     transferred,
                     &resources,
                     lan,
+                    &thread_peer,
                 );
                 let from_server = result.is_ok();
                 let why = result.unwrap_or_else(|e| e);
@@ -244,7 +250,15 @@ impl Session {
             counters,
             cookies,
             debug,
+            peer,
         }
+    }
+    /// The address this session's socket connected to, once it has; none for single player's
+    /// in-memory connection. Horizon Clean's Exploit Preventer judges the server by this, not by
+    /// its name: a second lookup of the name can answer differently (DNS rebinding), and the
+    /// name's own address need not be where the game went (an SRV record points elsewhere).
+    pub fn peer_ip(&self) -> Option<IpAddr> {
+        self.peer.get().copied()
     }
     /// Everything received since the last poll.
     pub fn poll(&self) -> Vec<Event> {
@@ -539,6 +553,7 @@ fn run(
     transferred: bool,
     resources: &Path,
     lan: bool,
+    peer: &OnceLock<IpAddr>,
 ) -> Result<Reason, Reason> {
     let (host, port, mut c) = if let Some(pipe) = local {
         (address.to_owned(), 0, Connection::local(pipe))
@@ -563,6 +578,9 @@ fn run(
             .map_err(Reason::plain)?;
         (host, port, c)
     };
+    if let Some(ip) = c.peer_ip() {
+        let _ = peer.set(ip);
+    }
     *shared_counters.lock().unwrap() = Some(c.reader.counters.clone());
     let e = |e: horizon_protocol::Error| Reason::plain(connection_lost(e, lang));
     c.send(
@@ -1327,6 +1345,7 @@ mod tests {
                 counters: Arc::new(Mutex::new(None)),
                 cookies: Cookies::default(),
                 debug: false,
+                peer: Arc::default(),
             };
             let started = std::time::Instant::now();
             if explicit_disconnect {
@@ -1426,6 +1445,7 @@ mod tests {
             counters: Arc::new(Mutex::new(None)),
             cookies: Cookies::default(),
             debug: false,
+            peer: Arc::default(),
         };
         let (thread_writer, thread_configuring) =
             (session.writer.clone(), session.configuring.clone());

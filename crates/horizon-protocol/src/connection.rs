@@ -211,6 +211,14 @@ impl Connection {
             .collect();
         Self::connect_addresses(host, addrs, timeout)
     }
+    /// The address the socket connected to (none for an in-memory connection). Horizon Clean's
+    /// Exploit Preventer judges a server by this, never by looking its name up again.
+    pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        match &self.reader.stream {
+            Stream::Tcp(s) => s.peer_addr().ok().map(|a| a.ip()),
+            Stream::Memory(_) => None,
+        }
+    }
     /// Connect through Minecraft's SRV redirect. Status requests still use the
     /// original address in their handshake (`ServerStatusPinger.pingServer`).
     pub fn connect_server(host: &str, port: u16, timeout: Duration) -> Result<Self> {
@@ -506,6 +514,16 @@ mod tests {
             "{:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn a_connection_knows_the_address_it_reached() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let c = Connection::connect("localhost", port, Duration::from_secs(10)).unwrap();
+        assert!(c.peer_ip().is_some_and(|ip| ip.is_loopback()));
+        let (pipe, _other) = Pipe::pair();
+        assert_eq!(Connection::local(pipe).peer_ip(), None);
     }
 
     #[test]

@@ -56,7 +56,7 @@ type Job = (
     Vec<Request>,
     Vec<(&'static str, String)>,
     Sender<Progress>,
-    Option<String>,
+    bool,
 );
 
 /// `DownloadQueue`: batches download in order, on one thread.
@@ -73,12 +73,7 @@ impl Queue {
         std::thread::Builder::new()
             .name("download-queue".into())
             .spawn(move || {
-                for (requests, headers, progress, server) in todo {
-                    // The Exploit Preventer: a server's packs reach this computer or its network
-                    // only when the server is there too.
-                    let public_only = server
-                        .as_deref()
-                        .is_some_and(|s| !horizon_client_core::exploit_guard::host_is_local(s));
+                for (requests, headers, progress, public_only) in todo {
                     if finished
                         .send(run(&dir, &requests, &headers, &progress, public_only))
                         .is_err()
@@ -89,16 +84,16 @@ impl Queue {
             })?;
         Ok(Self { jobs, done })
     }
-    /// `server`: with the Exploit Preventer on, the address of the server that sent the packs
-    /// (none: no limit, as with the switch off or single player's own packs).
+    /// `public_only`: the Exploit Preventer's limit, no connection to a local address
+    /// (`exploit_guard::packs_public_only` decides it from the server's connected address).
     pub fn download(
         &self,
         requests: Vec<Request>,
         headers: Vec<(&'static str, String)>,
         progress: Sender<Progress>,
-        server: Option<String>,
+        public_only: bool,
     ) {
-        let _ = self.jobs.send((requests, headers, progress, server));
+        let _ = self.jobs.send((requests, headers, progress, public_only));
     }
     /// The batches finished since the last call.
     pub fn finished(&self) -> Vec<Batch> {
@@ -615,8 +610,7 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    /// The queue decides the limit from the server's address: a remote server's packs can't
-    /// reach a local one, a local server's can.
+    /// With the limit a pack can't reach a local address; without it (a local server's packs) it can.
     #[test]
     fn the_queue_limits_a_remote_servers_packs_only() {
         let dir = scratch();
@@ -638,7 +632,7 @@ mod tests {
             }],
             Vec::new(),
             channel().0,
-            Some("8.8.8.8:25565".into()),
+            true,
         );
         let batch = wait(&queue);
         assert_eq!(batch.failed, vec![21]);
@@ -652,7 +646,7 @@ mod tests {
             }],
             Vec::new(),
             channel().0,
-            Some("127.0.0.1:25565".into()),
+            false,
         );
         let batch = wait(&queue);
         assert_eq!(batch.downloaded.len(), 1);
@@ -675,7 +669,7 @@ mod tests {
             }],
             Vec::new(),
             progress,
-            None,
+            false,
         );
         let batch = loop {
             if let Some(b) = queue.finished().pop() {
