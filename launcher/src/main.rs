@@ -240,7 +240,7 @@ struct Launcher {
     /// Why the last picture for Home's background was refused.
     background_error: Option<String>,
     settings: Settings,
-    /// The Discord, sponsor and website links: built in until links.json on main has been read.
+    /// The Discord and website links in the sidebar (built in).
     links: backend::Links,
     preparing: bool,
     prepare_log: VecDeque<String>,
@@ -478,7 +478,7 @@ impl Launcher {
             proxy_focused: false,
             proxy_focus: cx.focus_handle(),
             settings,
-            links: backend::Links::default(),
+            links: backend::links(),
             preparing: false,
             prepare_log: VecDeque::new(),
             prepare_error: None,
@@ -579,7 +579,6 @@ impl Launcher {
         this.load_profile_heads();
         this.load_auth_statuses(true);
         this.releases = Load::Ready(backend::local_releases());
-        this.fetch_links();
         // Horizon Clean: only when the player turned on automatic updates.
         if this.settings.auto_update_clean() {
             this.update_clean();
@@ -780,13 +779,6 @@ impl Launcher {
         });
     }
 
-    fn fetch_links(&self) {
-        let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(Msg::Links(backend::links()));
-        });
-    }
-
     fn drain(&mut self, cx: &mut Context<Self>) {
         let mut changed = false;
         self.perf.tick();
@@ -823,11 +815,6 @@ impl Launcher {
                         self.perf.record_since("launcher.release_list_ms", checked);
                     }
                     self.releases = r.map_or_else(Load::Failed, Load::Ready)
-                }
-                Msg::Links(links) => {
-                    // The official server may have moved: its list entry and its count follow.
-                    self.multiplayer.stale();
-                    self.links = links;
                 }
                 // The page reads is_prepared when drawn; `changed` redraws it.
                 Msg::Reused(_) => self.installed = backend::installed(),
@@ -4745,8 +4732,7 @@ impl Launcher {
 
 actions!(horizon_launcher, [Quit, CloseWindow]);
 
-/// What closing the last window does: stop the servers this launcher started, send the telemetry,
-/// exit. A game that is running keeps running. Cmd+Q goes through here too.
+/// What closing the last window does: stop the servers this launcher started, then exit. A game that is running keeps running. Cmd+Q goes through here too.
 fn shut_down(cx: &mut App) {
     servers_page::stop_on_quit();
     cx.quit()

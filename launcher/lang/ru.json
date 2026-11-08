@@ -397,7 +397,6 @@
   "Name": "Название",
   "Stay": "Оставаться",
   "Online servers need a Microsoft account.": "Для онлайн-серверов нужен аккаунт Microsoft.",
-  "Sponsor": "Поддержать",
   "Removed {name}.": "Удалено: {name}.",
   "The MCP server answered with {count} tools. Now ask your agent: \"Say hello from Horizon\".": "The MCP server answered with {count} tools. Now ask your agent: \"Say hello from Horizon\".",
   "Off": "Выкл.",

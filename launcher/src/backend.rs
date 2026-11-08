@@ -461,30 +461,19 @@ pub fn installable_updates(releases: &[Release]) -> Vec<Release> {
 /// How often a launcher left open looks for new releases: they come out several times a day.
 pub const CHECK_EVERY: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
-/// The community, sponsor and website links and the official server's address, from
-/// `launcher/links.json` on main, so they can change without a launcher release. An empty address
-/// hides its button (an empty `official_server`: no official server offered).
+/// The community and website links in the sidebar, built in from `launcher/links.json`. An empty
+/// one hides its button.
 #[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct Links {
     pub discord: String,
-    pub sponsor: String,
     pub website: String,
-    /// The official server's address, as servers.dat lists it (`server_list::add_official`).
-    pub official_server: String,
-    /// The addresses it had before: a list holding one moves to `official_server`. A move appends
-    /// the old address here.
-    pub official_server_previous: Vec<String>,
 }
 
 impl Default for Links {
-    /// What the launcher uses until (or unless) it can read links.json.
     fn default() -> Self {
         Self {
             discord: "https://discord.gg/playhorizon".into(),
-            sponsor: String::new(),
             website: "https://github.com/YKKULTRA/horizon-clean".into(),
-            official_server: String::new(),
-            official_server_previous: Vec::new(),
         }
     }
 }
@@ -497,23 +486,10 @@ impl Links {
         if let Ok(serde_json::Value::Object(map)) = serde_json::from_str(text) {
             for (key, slot) in [
                 ("discord", &mut links.discord),
-                ("sponsor", &mut links.sponsor),
                 ("website", &mut links.website),
-                ("official_server", &mut links.official_server),
             ] {
                 if let Some(url) = map.get(key).and_then(|v| v.as_str()) {
                     *slot = url.trim().to_string();
-                }
-            }
-            // A list of addresses; anything else keeps the built-in one.
-            if let Some(serde_json::Value::Array(previous)) = map.get("official_server_previous") {
-                if previous.iter().all(serde_json::Value::is_string) {
-                    links.official_server_previous = previous
-                        .iter()
-                        .filter_map(|a| a.as_str())
-                        .map(|a| a.trim().to_string())
-                        .filter(|a| !a.is_empty())
-                        .collect();
                 }
             }
         }
@@ -521,7 +497,8 @@ impl Links {
     }
 }
 
-/// Static links only. Upstream cannot change this fork's links remotely.
+/// Static links only, compiled in: nothing fetches them, so upstream cannot change this fork's
+/// links remotely.
 pub fn links() -> Links {
     Links::parse(include_str!("../links.json"))
 }
@@ -3080,7 +3057,6 @@ pub enum Job {
 
 pub enum Msg {
     Releases(Result<Vec<Release>, String>),
-    Links(Links),
     Progress(String, f32),
     Installed(String, Result<(), String>),
     /// A version's files are gone (or could not be deleted).
@@ -3298,10 +3274,6 @@ pub struct Settings {
     /// Dark, Light, or the system's: the launcher's look. Dark by default.
     #[serde(default)]
     pub appearance: Appearance,
-    /// The player has read what the "I'm playing" ping holds (`telemetry::PING`): on the
-    /// first-run question, or on the Play page once if they answered that before it existed.
-    #[serde(default)]
-    pub ping_notice_seen: bool,
     /// The player without an account that owns the game has read, once, why the launcher needs
     /// one now (the owner gate's screen).
     #[serde(default)]
@@ -4426,12 +4398,11 @@ pub fn {f}("
     fn links_fall_back_to_the_built_in_ones() {
         let defaults = Links::default();
         assert_eq!(defaults.discord, "https://discord.gg/playhorizon");
-        assert!(defaults.sponsor.is_empty());
         assert_eq!(
             defaults.website,
             "https://github.com/YKKULTRA/horizon-clean"
         );
-        // The file on main says the same thing as the defaults.
+        // The built-in file says the same thing as the defaults.
         assert_eq!(Links::parse(include_str!("../links.json")), defaults);
         // Unreadable or missing, offline included: the defaults.
         assert_eq!(Links::parse(""), defaults);
@@ -4447,15 +4418,18 @@ pub fn {f}("
             }
         );
         assert_eq!(
-            Links::parse(r#"{"discord": "", "sponsor": " "}"#),
+            Links::parse(r#"{"discord": "", "website": " "}"#),
             Links {
                 discord: String::new(),
-                sponsor: String::new(),
-                ..defaults.clone()
+                website: String::new(),
             }
         );
-        // A key this launcher does not know is ignored.
+        // A key this launcher does not know is ignored, upstream's old sponsor and server ones too.
         assert_eq!(Links::parse(r#"{"mastodon": "https://x.y/z"}"#), defaults);
+        assert_eq!(
+            Links::parse(r#"{"sponsor": "https://x.y/z", "official_server": "x.y"}"#),
+            defaults
+        );
     }
 
     #[test]

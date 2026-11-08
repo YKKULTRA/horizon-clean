@@ -122,7 +122,8 @@ fn upstream_updates_and_server_promotion_stay_disabled() {
     let error = backend::self_update(&release, |_| panic!("no update may start")).unwrap_err();
     assert!(error.contains("disabled"));
     assert!(!backend::Settings::parse(r#"{"install_new_versions":true}"#).auto_install());
-    let links = backend::links();
-    assert!(links.sponsor.is_empty());
-    assert!(links.official_server.is_empty());
+    // The sidebar's links are the only ones: no sponsor, no server to promote.
+    let links = serde_json::to_value(backend::links()).unwrap();
+    let keys: Vec<&String> = links.as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["discord", "website"]);
 }

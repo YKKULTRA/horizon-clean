@@ -5,7 +5,7 @@ base="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
 export HORIZON_HOME="$base/userdata/game"
 export HORIZON_LAUNCHER_HOME="$base/userdata/launcher"
 export HORIZON_LAUNCHER_DESKTOP="$base/userdata/desktop"
-export HORIZON_LAUNCHER_NO_SELF_UPDATE=1 HORIZON_TELEMETRY_URL=off HORIZON_NO_HEARTBEAT=1
+export HORIZON_LAUNCHER_NO_SELF_UPDATE=1
 mkdir -p "$HORIZON_HOME" "$HORIZON_LAUNCHER_HOME/versions"
 # The packaged game is registered under the commit it was built from (`clean fork <commit>` in
 # .installed, written by PACKAGE_CLEAN.sh): clean-<7 hex>. Update's own builds are clean-<12 hex>.

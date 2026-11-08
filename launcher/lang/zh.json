@@ -397,7 +397,6 @@
   "Name": "名称",
   "Stay": "保持",
   "Online servers need a Microsoft account.": "在线服务器需要 Microsoft 账户。",
-  "Sponsor": "赞助",
   "Removed {name}.": "已移除 {name}。",
   "The MCP server answered with {count} tools. Now ask your agent: \"Say hello from Horizon\".": "The MCP server answered with {count} tools. Now ask your agent: \"Say hello from Horizon\".",
   "Off": "关闭",

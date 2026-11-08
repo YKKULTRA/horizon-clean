@@ -14,7 +14,11 @@ fn fixture() -> PathBuf {
     for folder in ["game", "launcher", "data", "config", "probes"] {
         fs::create_dir_all(root.join(folder)).unwrap();
     }
-    fs::write(root.join("launcher/settings.json"), r#"{"skip_opening":true,"install_new_versions":false,"desktop_entry":false,"ping_notice_seen":true}"#).unwrap();
+    fs::write(
+        root.join("launcher/settings.json"),
+        r#"{"skip_opening":true,"install_new_versions":false,"desktop_entry":false}"#,
+    )
+    .unwrap();
     fs::copy(support::console_probe(), root.join("probes/powershell.exe")).unwrap();
     root
 }

@@ -1188,7 +1188,7 @@ struct Opened {
     queue: wgpu::Queue,
     device_lost: Arc<std::sync::atomic::AtomicBool>,
 }
-/// Logs the adapter and records it for telemetry and crash reports.
+/// Logs the adapter and records it for crash reports.
 fn describe_adapter(adapter: &wgpu::Adapter) {
     let info = adapter.get_info();
     log::info!(

@@ -58,7 +58,7 @@ impl Launcher {
                     .gap(px(4.))
                     .child(what.join(" · ")),
             );
-        // Never squeezed by the rows below: the ping notice can make it tall.
+        // Never squeezed by the rows below.
         let mut hero = div()
             .flex()
             .flex_none()

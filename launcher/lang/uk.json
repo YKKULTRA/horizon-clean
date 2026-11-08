@@ -397,7 +397,6 @@
   "Name": "Назва",
   "Stay": "Залишатися",
   "Online servers need a Microsoft account.": "Для онлайн-серверів потрібен обліковий запис Microsoft.",
-  "Sponsor": "Спонсор",
   "Removed {name}.": "Видалено: {name}.",
   "The MCP server answered with {count} tools. Now ask your agent: \"Say hello from Horizon\".": "The MCP server answered with {count} tools. Now ask your agent: \"Say hello from Horizon\".",
   "Off": "Вимк.",

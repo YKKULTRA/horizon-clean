@@ -440,6 +440,7 @@ const NOT_COPIED: &[&str] = &[
     "logs",
     "crash-reports",
     "sessions",
+    // An upstream install's old data-collection folder: never carried into an instance.
     "telemetry",
     "mod-browser",
     ".horizon-cache",

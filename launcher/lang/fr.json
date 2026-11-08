@@ -397,7 +397,6 @@
   "Name": "Nom",
   "Stay": "Rester",
   "Online servers need a Microsoft account.": "Les serveurs en ligne demandent un compte Microsoft.",
-  "Sponsor": "Soutenir",
   "Removed {name}.": "{name} a été supprimé.",
   "The MCP server answered with {count} tools. Now ask your agent: \"Say hello from Horizon\".": "The MCP server answered with {count} tools. Now ask your agent: \"Say hello from Horizon\".",
   "Off": "Désactivé",
