@@ -38,7 +38,15 @@ impl ParsedModels {
                         && let Ok(rel) = path.strip_prefix(&base)
                     {
                         let rel = rel.with_extension("").to_string_lossy().replace('\\', "/");
-                        files.push((format!("{namespace}:{rel}"), path));
+                        let id = format!("{namespace}:{rel}");
+                        // `PathPackResources.listPath`: a file whose name is no identifier
+                        // (capitals, spaces: a pack's `NotUsed/Sword.json`) is skipped with a
+                        // warning, so it can't fail every item model.
+                        if horizon_client_core::identifier::parse_identifier(&id).is_none() {
+                            log::warn!("Horizon: invalid path in pack: {id}, ignoring");
+                            continue;
+                        }
+                        files.push((id, path));
                     }
                 }
             }
@@ -223,16 +231,27 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(items.resolve("horizon:nested/child")?.elements().len(), 1);
-        // An unrelated bad item identifier must not make block preparation fail
-        // (which would trigger resource-pack rollback at a different stage).
+        // A file whose name is no identifier (Clean PvP's `item/NotUsed/*.json`) is skipped, as
+        // vanilla's pack listing skips it: neither the blocks nor the items fail.
         fixture.write("horizon:INVALID", "{}");
+        fixture.write("minecraft:item/NotUsed/Diamond_Sword", "{}");
+        fixture.write("minecraft:item/not used", "{}");
         let parsed = ParsedModels::load(&fixture.0);
+        assert!(
+            parsed
+                .models
+                .keys()
+                .all(|id| horizon_client_core::identifier::parse_identifier(id).is_some()),
+            "{:?}",
+            parsed.models.keys().collect::<Vec<_>>()
+        );
         assert!(
             parsed
                 .block_library(&fixture.0, vec!["horizon:nested/child".into()])
                 .is_ok()
         );
-        assert!(parsed.into_item_library().is_err());
+        let items = parsed.into_item_library()?;
+        assert!(items.resolve("horizon:nested/child").is_ok());
         Ok(())
     }
 }

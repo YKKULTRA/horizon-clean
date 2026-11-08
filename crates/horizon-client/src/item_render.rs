@@ -947,7 +947,8 @@ mod tests {
     }
 
     /// A bad item model surfaces only once items.json has loaded, so a broken
-    /// items.json still reports itself first.
+    /// items.json still reports itself first. A model file whose name is no identifier is no
+    /// longer one: the listing skips it, as vanilla's does.
     #[test]
     fn item_model_errors_wait_for_the_item_definitions() -> crate::Result<()> {
         let root =
@@ -955,8 +956,13 @@ mod tests {
         let model = root.join("assets/horizon/models/INVALID.json");
         fs::create_dir_all(model.parent().unwrap())?;
         fs::write(model, "{}")?;
-        let library = crate::model_library::ParsedModels::load(&root).into_item_library();
-        assert!(library.is_err());
+        assert!(
+            crate::model_library::ParsedModels::load(&root)
+                .into_item_library()
+                .is_ok()
+        );
+        let library: std::result::Result<Arc<ModelLibrary>, String> =
+            Err("item models: a model library that failed".into());
         fs::write(root.join("items.json"), "{")?;
         let load = || {
             ItemRenderer::load_with_library(&root, library.clone())

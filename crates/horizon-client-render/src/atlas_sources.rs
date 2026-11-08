@@ -200,7 +200,13 @@ pub fn list_textures(root: &Path) -> Vec<String> {
                     && let Ok(rel) = p.strip_prefix(&base)
                 {
                     let rel = rel.with_extension("").to_string_lossy().replace('\\', "/");
-                    out.push(format!("{namespace}:{rel}"));
+                    let id = format!("{namespace}:{rel}");
+                    // `PathPackResources.listPath`: a name that is no identifier is skipped.
+                    if horizon_client_core::identifier::parse_identifier(&id).is_some() {
+                        out.push(id);
+                    } else {
+                        log::warn!("Horizon: invalid path in pack: {id}, ignoring");
+                    }
                 }
             }
         }
@@ -467,5 +473,32 @@ mod tests {
         assert_eq!(out[0], 10);
         assert_eq!(out[4], 11);
         assert_eq!(out[8], 14);
+    }
+
+    /// Texture names that are no identifier (a pack's `item/NotUsed/Sword.png`) are skipped, as
+    /// vanilla's pack listing skips them; the rest are listed.
+    #[test]
+    fn invalid_texture_names_are_skipped() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-invalid-textures-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for file in [
+            "assets/minecraft/textures/item/apple.png",
+            "assets/minecraft/textures/item/NotUsed/Sword.png",
+            "assets/minecraft/textures/item/not used.png",
+            "assets/Pack/textures/item/apple.png",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"").unwrap();
+        }
+        let listed = list_textures(&root);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(listed, ["minecraft:item/apple"]);
     }
 }
