@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Irteera zuria baino distiratsuagoa HDR pantaila batean.",
   "Results for \"%s\"": "\"%s\" bilaketaren emaitzak",
   "No settings match.": "Ez dago ezarpenik bat.",
-  "horizon.plain.official": "Horizon ofiziala abiarazlearekin, mod-ekin eta eguneraketekin: playhorizon.dev",
+  "horizon.plain.official": "Horizon ofiziala abiarazlearekin, mod-ekin eta eguneraketekin: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Ez dago Mojang edo Microsoft-ekin afiliatuta",
   "horizon.extras.header.lighting": "Argiztapena",
   "horizon.extras.header.third_person": "Hirugarren pertsona",

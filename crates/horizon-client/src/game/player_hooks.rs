@@ -523,7 +523,6 @@ impl Game<'_> {
         engine::frame(&frame, &mut HookStore(self));
         forget_meshes();
         let _ = SEE_THROUGH.try_with(|v| v.borrow_mut().clear());
-        self.cosmetics_frame();
     }
 
     /// Once a client tick in a world: the player's own emote, then the hooks.

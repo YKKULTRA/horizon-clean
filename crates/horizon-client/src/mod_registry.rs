@@ -16,12 +16,8 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Where the registry publishes its index (the launcher's `INDEX_URL`).
-pub const INDEX_URL: &str = "https://horizon-rust.github.io/horizon-mods/index.json";
 /// The Minecraft version this game is: the registry's `game`.
 pub const GAME: &str = horizon_core::version::VERSION_ID;
-/// The registry's pages on the website, `<SITE>/<id>`.
-pub const SITE: &str = "https://playhorizon.dev/mods";
 /// The last index fetched, beside `options.txt`: the launcher keeps its own copy there too.
 pub const CACHE: &str = "mod-browser/horizon-index.json";
 /// What the launcher's browser installed (`installed::MANIFEST`).
@@ -32,18 +28,19 @@ const DOWNLOADS: &str = "mod-browser/downloads";
 const MAX_INDEX: u64 = 16 << 20;
 /// The game asks the registry by this name.
 const AGENT: &str = concat!(
-    "horizon-rust/horizon/",
+    "YKKULTRA/horizon-clean/",
     env!("CARGO_PKG_VERSION"),
     " (in-game mod browser)"
 );
 
-/// Where the index comes from: `HORIZON_MOD_INDEX` (a file or an `https://`
-/// address, for a test registry), else [`INDEX_URL`]; as the launcher reads it.
+/// Where the index comes from: `HORIZON_MOD_INDEX` when it names a local file (a
+/// test registry), else nowhere (""): Horizon Clean has no registry and never
+/// reads Horizon's (FORK-AGENTS.md). As the launcher reads it.
 pub fn location() -> String {
     std::env::var("HORIZON_MOD_INDEX")
         .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| INDEX_URL.to_owned())
+        .filter(|v| !v.is_empty() && !v.starts_with("https://") && !v.starts_with("http://"))
+        .unwrap_or_default()
 }
 
 /// A local test registry: its files may be `file://` paths.
@@ -54,6 +51,9 @@ fn is_local(at: &str) -> bool {
 /// The index from `at`, kept in `home`'s [`CACHE`]; the kept copy when the
 /// registry can't be reached.
 pub fn load_index(home: &Path, at: &str) -> Result<Index, String> {
+    if at.is_empty() {
+        return Err("Horizon Clean has no mod registry.".into());
+    }
     let local = is_local(at);
     let parse = |text: &str| match local {
         true => Index::parse_local(text),
@@ -139,7 +139,7 @@ pub fn listings(index: &Index, home: &Path) -> Vec<Listing> {
                 published: v.published.clone(),
                 changelog: v.changelog.clone(),
                 downloads: p.downloads,
-                page: format!("{SITE}/{}", p.id),
+                page: String::new(),
                 installed: installed.version_of(home, &p.id),
             })
         })
@@ -223,7 +223,7 @@ pub fn install(
         "number": v.version,
         "file": relative,
         "checksum": format!("SHA-256:{}", v.file.sha256),
-        "page": format!("{SITE}/{}", p.id),
+        "page": "",
         "dependency": false,
         "verdict": if verified { "Verified" } else { "Unsigned" },
     }));

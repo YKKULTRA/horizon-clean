@@ -7,8 +7,7 @@
   },
   "workspaces": [
     "Cargo.toml",
-    "launcher/Cargo.toml",
-    "crates/horizon-mod-registry/Cargo.toml"
+    "launcher/Cargo.toml"
   ],
   "crates": {
     "horizon-assets": "engine",
@@ -54,7 +53,6 @@
     "horizon-discord": "horizon",
     "horizon-friends": "horizon",
     "horizon-launcher": "horizon",
-    "horizon-mod-registry": "horizon",
     "horizon-official": "horizon",
     "horizon-perf-share": "horizon",
     "horizon-relay": "horizon",

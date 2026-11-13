@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Izlaz svjetliji od bijelog na HDR ekranu.",
   "Results for \"%s\"": "Rezultati za \"%s\"",
   "No settings match.": "Nijedna postavka se ne podudara.",
-  "horizon.plain.official": "Zvanični Horizon sa pokretačem, modovima i ažuriranjima: playhorizon.dev",
+  "horizon.plain.official": "Zvanični Horizon sa pokretačem, modovima i ažuriranjima: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Nije povezan sa Mojangom ili Microsoftom",
   "horizon.extras.header.lighting": "Osvetljenje",
   "horizon.extras.header.third_person": "Treća osoba",

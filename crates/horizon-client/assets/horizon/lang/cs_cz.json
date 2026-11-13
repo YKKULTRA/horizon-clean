@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Výstup jasnější než bílý na displeji HDR.",
   "Results for \"%s\"": "Výsledky pro „%s“",
   "No settings match.": "Žádné nastavení neodpovídá.",
-  "horizon.plain.official": "Oficiální Horizon se spouštěčem, mody a aktualizacemi: playhorizon.dev",
+  "horizon.plain.official": "Oficiální Horizon se spouštěčem, mody a aktualizacemi: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Není spojen s Mojang nebo Microsoft",
   "horizon.extras.header.lighting": "Osvětlení",
   "horizon.extras.header.third_person": "Třetí osoba",

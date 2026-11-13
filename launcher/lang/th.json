@@ -1137,7 +1137,6 @@
   "{name} was left out: clashes with {other}": "ไม่ได้รวม {name}: ขัดแย้งกับ {other}",
   "{name} was left out: it needs {other}, which was left out": "ไม่ได้รวม {name}: ต้องใช้ {other} ซึ่งไม่ได้รวมไว้",
   "Doesn't build on the Horizon you play ({code}): a build leaves it out until its author updates it": "บิลด์บน Horizon ที่คุณเล่นไม่ได้ ({code}): การบิลด์จะข้ามม็อดนี้ไปจนกว่าผู้สร้างจะอัปเดต",
-  "Where you are, the founder set is claimed through a free checkout on playhorizon.dev. Claim it from the Shop: it opens the checkout for you.": "ในพื้นที่ของคุณ ต้องรับชุดผู้เล่นรุ่นแรกผ่านการชำระเงินแบบฟรีบน playhorizon.dev รับได้จากร้านค้า: ร้านค้าจะเปิดหน้าชำระเงินให้",
   "The founder set can't be claimed from your country.": "รับชุดผู้เล่นรุ่นแรกจากประเทศของคุณไม่ได้",
   "{source} isn't set up.": "{source} ยังไม่ได้ตั้งค่า",
   "Installed {mods}, checksums checked.": "ติดตั้ง {mods} แล้ว ตรวจสอบ checksum แล้ว",

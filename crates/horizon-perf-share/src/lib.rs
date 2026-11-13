@@ -19,22 +19,24 @@ pub static HOOKS: PerfShare = PerfShare;
 
 pub struct PerfShare;
 
-fn env_or(var: &str, default: &str) -> String {
+/// What `var` says, else nothing: Horizon Clean has no built-in viewer or upload service (both
+/// were Horizon's website, which it never contacts; FORK-AGENTS.md).
+fn env_only(var: &str) -> String {
     match std::env::var(var) {
         Ok(url) if !url.trim().is_empty() => url.trim().trim_end_matches('/').to_owned(),
-        _ => default.to_owned(),
+        _ => String::new(),
     }
 }
 
-/// The viewer page (`HORIZON_PERF_VIEWER` overrides it).
+/// The viewer page: `HORIZON_PERF_VIEWER`, else "" (none; Open refuses).
 pub fn viewer() -> &'static str {
     static VIEWER: OnceLock<String> = OnceLock::new();
-    VIEWER.get_or_init(|| env_or("HORIZON_PERF_VIEWER", horizon_addresses::PERF_VIEWER))
+    VIEWER.get_or_init(|| env_only("HORIZON_PERF_VIEWER"))
 }
 
-/// The upload API (`HORIZON_PERF_CAPTURES` overrides it).
+/// The upload API: `HORIZON_PERF_CAPTURES`, else "" (none; Share refuses).
 pub fn captures_url() -> String {
-    env_or("HORIZON_PERF_CAPTURES", horizon_addresses::PERF_CAPTURES)
+    env_only("HORIZON_PERF_CAPTURES")
 }
 
 /// The system browser on `url`.

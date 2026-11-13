@@ -63,7 +63,7 @@ const CATEGORY_NAMES: &[&str] = &[
 ];
 
 /// A category's name in the launcher's language: the tables' translation of its words where they
-/// have one (Modrinth's names), else the name playhorizon.dev gives it.
+/// have one (Modrinth's names), else the name Horizon's website gives it.
 fn category_name(slug: &str) -> String {
     let words = slug.replace('-', " ");
     let said = tr(&words);

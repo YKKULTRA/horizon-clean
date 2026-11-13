@@ -9,7 +9,7 @@
 //!   download; with `HORIZON_GITHUB_TOKEN` (CI) a 304 is free;
 //! - when GitHub answers with its rate limit (or not at all), this fork's repository is read
 //!   through a mirror, if the player named one (`HORIZON_GITHUB_MIRROR`). Horizon Clean has no
-//!   built-in one: upstream's (on playhorizon.dev) is never asked;
+//!   built-in one: upstream's (on Horizon's website) is never asked;
 //! - when both fail, the last answer kept on disk is used, else the error says what happened.
 //!
 //! Release files are not read here: their `browser_download_url` (github.com, then

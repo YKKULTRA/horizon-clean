@@ -31,10 +31,8 @@ const KINDS: [(PackKind, &str, &str); 5] = [
 const CHECKING: usize = 2;
 /// The sources to pick from on the tabs that have both ([`switches`]); CurseForge is shown
 /// beside them as coming soon.
-pub(super) const SOURCES: [(SourceId, &str); 2] = [
-    (SourceId::Horizon, "Horizon"),
-    (SourceId::Modrinth, "Modrinth"),
-];
+/// Horizon Clean: Modrinth only (no Horizon registry).
+pub(super) const SOURCES: [(SourceId, &str); 1] = [(SourceId::Modrinth, "Modrinth")];
 const PAGE: usize = 20;
 
 #[path = "glass_mods.rs"]
@@ -2152,13 +2150,10 @@ pub(super) fn auto_update(targets: &[AutoTarget]) -> (Vec<String>, Vec<String>) 
     (lines, rebuild)
 }
 
-/// Where a kind's tab searches first: Horizon's registry for mods and shader packs, Modrinth for
-/// the rest.
-fn source_for(kind: PackKind) -> SourceId {
-    match kind {
-        PackKind::Mod | PackKind::Shader => SourceId::Horizon,
-        PackKind::ResourcePack | PackKind::Modpack | PackKind::DataPack => SourceId::Modrinth,
-    }
+/// Where a kind's tab searches first: Modrinth for every kind (Horizon Clean has no Horizon
+/// registry).
+fn source_for(_: PackKind) -> SourceId {
+    SourceId::Modrinth
 }
 
 /// Whether a kind's tab picks its source: mods, modpacks, resource packs and data packs are on

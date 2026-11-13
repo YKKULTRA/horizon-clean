@@ -204,7 +204,7 @@
   "Auto: tries it where your CPU limits the frame, keeps it if frames get faster.": "자동: CPU가 프레임을 제한하는 상황에서 시도하고, 프레임이 빨라지면 유지합니다.",
   "Sharpens the upscaled picture. Higher: crisper edges, more shimmer.": "업스케일된 화면을 선명하게 합니다. 높을수록 가장자리가 또렷해지고 깜빡임이 늘어납니다.",
   "horizon.realms.not_signed_in": "Realms에서 플레이하려면 Horizon 런처에서 Microsoft 계정으로 로그인하세요.",
-  "horizon.plain.official": "런처, 모드, 업데이트가 포함된 공식 Horizon: playhorizon.dev",
+  "horizon.plain.official": "런처, 모드, 업데이트가 포함된 공식 Horizon: github.com/YKKULTRA/horizon-clean",
   "horizon.split.leave": "나가기",
   "horizon.pages.split_settings": "화면 분할 설정",
   "horizon.pages.split_profiles": "플레이어 선택",

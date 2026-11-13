@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Valkoista kirkkaampi lähtö HDR-näytöllä.",
   "Results for \"%s\"": "Tulokset haulle \"%s\"",
   "No settings match.": "Asetuksia ei löytynyt.",
-  "horizon.plain.official": "Virallinen Horizon käynnistysohjelmalla, modeilla ja päivityksillä: playhorizon.dev",
+  "horizon.plain.official": "Virallinen Horizon käynnistysohjelmalla, modeilla ja päivityksillä: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Ei sidoksissa Mojangiin tai Microsoftiin",
   "horizon.extras.header.lighting": "Valaistus",
   "horizon.extras.header.third_person": "Kolmas henkilö",

@@ -17,7 +17,8 @@ pub const REPO: &str = crate::clean_update::REPO;
 pub const README_URL: &str =
     "https://github.com/YKKULTRA/horizon-clean/blob/main/launcher/README.md";
 /// The players' page on connecting an AI agent (the website's docs/agents.md).
-pub const AGENT_DOCS_URL: &str = "https://playhorizon.dev/docs/agents";
+pub const AGENT_DOCS_URL: &str =
+    "https://github.com/YKKULTRA/horizon-clean/blob/main/docs/agent-control.md";
 /// This launcher's version: the release workflow sets `HORIZON_LAUNCHER_VERSION` from the
 /// tag it builds (no version-bump commits); other builds say Cargo.toml's.
 pub const VERSION: &str = version_or(option_env!("HORIZON_LAUNCHER_VERSION"));
@@ -860,7 +861,7 @@ pub struct Links {
 impl Default for Links {
     fn default() -> Self {
         Self {
-            discord: "https://discord.gg/playhorizon".into(),
+            discord: String::new(),
             website: "https://github.com/YKKULTRA/horizon-clean".into(),
         }
     }
@@ -6316,7 +6317,8 @@ pub fn {f}("
     #[test]
     fn links_fall_back_to_the_built_in_ones() {
         let defaults = Links::default();
-        assert_eq!(defaults.discord, "https://discord.gg/playhorizon");
+        // Horizon Clean: no Discord button (it was Horizon's server).
+        assert_eq!(defaults.discord, "");
         assert_eq!(
             defaults.website,
             "https://github.com/YKKULTRA/horizon-clean"

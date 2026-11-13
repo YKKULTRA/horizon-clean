@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Izpis svetlejši od bele barve na zaslonu HDR.",
   "Results for \"%s\"": "Rezultati za \"%s\"",
   "No settings match.": "Nobena nastavitev se ne ujema.",
-  "horizon.plain.official": "Uradni Horizon z zaganjalnikom, modifikacijami in posodobitvami: playhorizon.dev",
+  "horizon.plain.official": "Uradni Horizon z zaganjalnikom, modifikacijami in posodobitvami: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Ni povezan z Mojangom ali Microsoftom",
   "horizon.extras.header.lighting": "Razsvetljava",
   "horizon.extras.header.third_person": "Tretja oseba",

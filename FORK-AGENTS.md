@@ -7,12 +7,16 @@ disagree, this file wins. [FORK.md](FORK.md) is the public description of what t
 
 ## Rules
 
-1. **No telemetry, ever.** No pings, uploads, player counts, crash uploads, sponsor or "official server"
-   promotion, and nothing that reports the player or the account to upstream's services by itself: cosmetics
-   are on, but without their presence ("Show me as a Horizon player"), their ownership sign-in at start, their
-   emote broadcast and the launcher's shop polling. The code is gone, not switched off.
-   `launcher/tests/clean_privacy.rs` scans every source for telemetry hosts, endpoints and crates and the
-   cosmetics check-ins, and fails if one comes back. Never weaken that test to make a merge pass.
+1. **Never contact Horizon's servers, in any form.** No telemetry, pings, uploads, player counts, crash
+   uploads, sponsor or "official server" promotion, and no request to any Horizon host: their website and its
+   services (`*.playhorizon.dev`: cosmetics, perf viewer and upload, mod ratings and pages, docs, shop) and
+   their GitHub (`github.com/horizon-rust`, `horizon-rust.github.io`: the mod registry, releases, build tools).
+   Builds come from this repository and `YKKULTRA/horizon-mixins`. The code is gone or has no address, not
+   switched off. `launcher/tests/clean_privacy.rs` scans every source, translation, build script and package
+   file and fails if a Horizon website host, a Horizon GitHub address (outside test data), a telemetry
+   endpoint or crate comes back; `CLEAN_BUILD.sh` and Update refuse a built program that names Horizon's
+   website. A merge that brings one back, as a new feature or by turning an old one on again, is resolved by
+   removing it. Never weaken those checks to make a merge pass.
 2. **The Exploit Preventer stays on by default** (`crates/horizon-client-core/src/exploit_guard.rs`, the
    `exploitPreventer` switch in `horizon-extras.txt`). Servers must see a vanilla client: brand `vanilla` (no
    `horizon` answer to a server that says `horizon`), sign and anvil text resolved only from vanilla's and the
@@ -32,8 +36,11 @@ disagree, this file wins. [FORK.md](FORK.md) is the public description of what t
 
 | What | Where |
 |---|---|
-| Telemetry removed: the crates `horizon-telemetry`, `-telemetry-server`, `-heartbeat` (the ping) and `-official-servers` are deleted; the game's and launcher's users of them are gone (outbox, uploads, consent, `data` command, player counts, sponsor banner) | `git diff upstream main`; `crates/horizon-official/src/lib.rs` registers this fork's in-game parts (Play with Friends, Discord, capture sharing) |
-| Cosmetics on, without presence, ownership sign-in, emote broadcast or shop polling; others' cosmetics shown by default | `crates/horizon-cosmetics/src/lib.rs` (`ON_BY_DEFAULT`), `account.rs`, `prefs.rs` (`Others::effective`), `crates/horizon-client/src/game/cosmetics.rs` (`Seat::frame`) and `cosmetics/settings.rs`, `launcher/src/wardrobe_page.rs` (`wardrobe_shown`) |
+| Telemetry removed: the crates `horizon-telemetry`, `-telemetry-server`, `-heartbeat` (the ping) and `-official-servers` are deleted; the game's and launcher's users of them are gone (outbox, uploads, consent, `data` command, player counts, sponsor banner) | `git diff upstream main`; `crates/horizon-official/src/lib.rs` registers this fork's in-game parts (Play with Friends, Discord) |
+| Cosmetics without Horizon's service: the own model wears a local folder's item files (`cosmetics/` in the game folder); no other player's cosmetics, emotes or Horizon mark; no Wardrobe or Shop | `crates/horizon-client/src/game/cosmetics.rs` (`folder`, `Seat::others`, `Seat::frame`), `cosmetics/settings.rs` (`SHOWN`), `cosmetics/emotes.rs`, `crates/horizon-cosmetics/src/lib.rs`, `launcher/src/wardrobe_page.rs` (`wardrobe_shown`), `wardrobe.rs` (`Service::live`), `shop.rs` |
+| No Horizon mod registry: no Horizon tab, in-game browsing, ratings, pages or report links; only a local test index (`HORIZON_MOD_INDEX`); the registry server and `cargo horizon-mod registry` deleted | `launcher/src/browser.rs` (`sources`), `browser/horizon.rs` (`location`), `mods_page.rs` (`SOURCES`, `source_for`), `crates/horizon-client/src/mod_registry.rs` (`location`) |
+| Builds and fetches name our repositories: native mods install `YKKULTRA/horizon-mixins`; the mod template, installers and tools name `YKKULTRA/horizon-clean` | `launcher/src/native_mods.rs` (`MIXINS_REPO`, `MIXINS_GIT`), `crates/cargo-horizon-mod/template/native/api.toml`, `packaging/server/` |
+| No perf-capture Open/Share, Discord button or Horizon website links | `crates/horizon-perf-share/src/lib.rs`, `crates/horizon-official/src/lib.rs`, `crates/horizon-addresses/src/lib.rs`, `launcher/links.json` |
 | Discord presence off by default | `crates/horizon-discord/src/lib.rs` (`DEFAULT_ON`) |
 | Upstream's GitHub mirror never asked; mods' auto-update off by default | `launcher/src/github.rs` (`mirror_base`), `launcher/src/backend.rs` (`auto_updates_mods`) |
 | Exploit Preventer | `crates/horizon-client-core/src/exploit_guard.rs`, `component.rs` (`to_text_guarded`), `lang.rs` (`get_vanilla`), `crates/horizon-client-render/src/signs.rs`, `extras.rs` and `options_ui_pages.rs` (the switch), `crates/horizon-client/src/stations.rs` (`rename_box_name`), `net.rs` (brand answer, `peer_ip`), `server_packs/download.rs`, `game/server_packs.rs`, `lan/conn.rs` |
@@ -51,7 +58,7 @@ libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev`).
 ```sh
 bash CLEAN_BUILD.sh                      # privacy tests, launcher tests and lints, the game build
 bash PACKAGE_CLEAN.sh                    # a portable folder in ../dist/horizon-clean, run ./run-clean there
-cd launcher && cargo test --release --test clean_privacy   # the telemetry tripwire alone
+cd launcher && cargo test --release --test clean_privacy   # the no-Horizon tripwires alone
 cargo test -p horizon-client-core        # Exploit Preventer translation/keybind rules
 python3 tools/check_addresses.py         # upstream's list of every built-in outside address
 ```
@@ -131,6 +138,10 @@ rebase or a force-push, and it reaches `main` only after it builds and the tests
 5. Update `CLEAN_VERSION` (`upstream_commit` = the merged upstream commit, `upstream_launcher` = upstream's newest
    `launcher@X.Y.Z` tag reachable from it) and move the `upstream` branch to that commit.
 6. Run the tripwire, the tests above and `CLEAN_BUILD.sh`, update FORK.md, then open the pull request.
+
+After a sync, also remove whatever new code names a Horizon host or GitHub address (the tripwire lists it),
+and keep `MIXINS_REV` in `launcher/src/native_mods.rs` at a revision `YKKULTRA/horizon-mixins` has: update that
+repository from upstream's horizon-mixins first, only when the owner asks.
 
 ## If you made your own cleaned build
 

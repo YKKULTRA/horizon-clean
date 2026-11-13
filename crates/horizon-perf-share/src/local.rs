@@ -33,6 +33,12 @@ impl Offer {
 
 /// Serves `file` once on 127.0.0.1, for `viewer` only, and gives the viewer link that fetches it.
 pub fn offer(file: &Path, viewer: &str) -> Result<Offer, String> {
+    if viewer.is_empty() {
+        return Err(
+            "Horizon Clean has no performance viewer: set HORIZON_PERF_VIEWER to one you run"
+                .into(),
+        );
+    }
     offer_for(file, viewer, TIMEOUT)
 }
 

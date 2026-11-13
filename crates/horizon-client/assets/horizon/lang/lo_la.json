@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "ຜົນຜະລິດທີ່ສົດໃສກວ່າສີຂາວໃນຈໍສະແດງຜົນ HDR.",
   "Results for \"%s\"": "ຜົນການຄົ້ນຫາສໍາລັບ \"%s\"",
   "No settings match.": "ບໍ່ມີການຕັ້ງຄ່າທີ່ກົງກັນ.",
-  "horizon.plain.official": "Horizon ຢ່າງເປັນທາງການ ພ້ອມຕົວເປີດໃຊ້, mods ແລະ ການອັບເດດ: playhorizon.dev",
+  "horizon.plain.official": "Horizon ຢ່າງເປັນທາງການ ພ້ອມຕົວເປີດໃຊ້, mods ແລະ ການອັບເດດ: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "ບໍ່ກ່ຽວຂ້ອງກັບ Mojang ຫຼື Microsoft",
   "horizon.extras.header.lighting": "ແສງໄຟ",
   "horizon.extras.header.third_person": "ຄົນທີສາມ",

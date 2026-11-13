@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "HDR displeyda oqdan yorqinroq chiqish.",
   "Results for \"%s\"": "“%s” uchun natijalar",
   "No settings match.": "Hech qanday sozlamalar mos emas.",
-  "horizon.plain.official": "Rasmiy Horizon: ishga tushirgich, modlar va yangilanishlar bilan: playhorizon.dev",
+  "horizon.plain.official": "Rasmiy Horizon: ishga tushirgich, modlar va yangilanishlar bilan: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Mojang yoki Microsoft bilan bog'lanmagan",
   "horizon.extras.header.lighting": "Yoritish",
   "horizon.extras.header.third_person": "Uchinchi shaxs",

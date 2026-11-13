@@ -593,7 +593,7 @@
   "horizon.pages.shader_options": "Gölgelendirici Seçenekleri",
   "horizon.pages.split_profiles": "Kim oynuyor?",
   "horizon.pages.split_profiles.tooltip": "Kim oynuyor: bu oyun klasöründe tutulan bir profil.",
-  "horizon.plain.official": "Başlatıcı, modlar ve güncellemelerle resmi Horizon: playhorizon.dev",
+  "horizon.plain.official": "Başlatıcı, modlar ve güncellemelerle resmi Horizon: github.com/YKKULTRA/horizon-clean",
   "horizon.shader_options.profile": "Profil",
   "horizon.extras.repro_keys": "Kayıt kısayolları",
   "horizon.extras.repro_keys.tooltip": "F3+R bir hata kaydını başlatır veya durdurur, F3+E paketini yazar. Varsayılan olarak kapalı: bir kayıt dünyayı kopyalar.",

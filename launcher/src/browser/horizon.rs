@@ -14,12 +14,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Where the registry publishes its index (GitHub Pages of horizon-rust/horizon-mods).
-pub const INDEX_URL: &str = "https://horizon-rust.github.io/horizon-mods/index.json";
-/// The registry's pages on the website, `<SITE>/<id>`.
-const SITE: &str = "https://playhorizon.dev/mods";
-/// The report form of a project.
-const REPORT: &str = "https://github.com/horizon-rust/horizon-mods/issues/new?template=report.yml";
+/// Horizon Clean has no registry and never reads Horizon's (FORK-AGENTS.md): the index is a local
+/// test file named by `HORIZON_MOD_INDEX`, or there is none.
+const NO_REGISTRY: &str = "Horizon Clean has no mod registry.";
 /// The loader name the browser gives registry versions, so `support` and `pick` know them.
 pub const LOADER: &str = "horizon";
 /// How long a fetched index is used before it is fetched again.
@@ -28,19 +25,14 @@ const FRESH: Duration = Duration::from_secs(600);
 const MAX_INDEX: u64 = 16 << 20;
 /// The last index fetched, kept in the game folder for when the registry can't be reached.
 const CACHE: &str = "mod-browser/horizon-index.json";
-/// Players' ratings of every project (the registry service, crates/horizon-mod-registry).
-const RATINGS_URL: &str = "https://playhorizon.dev/api/mods/ratings";
-/// Where a player rates a project: the site's GitHub sign-in, which comes back to its page.
-/// The launcher has no GitHub account of its own.
-const RATE: &str = "https://playhorizon.dev/api/mods/auth/login?back=/mods/";
 
-/// Where the index comes from: `HORIZON_MOD_INDEX` (a file or an `https://` address, for a
-/// test registry), else [`INDEX_URL`].
+/// Where the index comes from: `HORIZON_MOD_INDEX` when it names a local file (a test registry),
+/// else nowhere ("").
 fn location() -> String {
     std::env::var("HORIZON_MOD_INDEX")
         .ok()
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| INDEX_URL.to_owned())
+        .filter(|v| !v.is_empty() && !v.starts_with("https://") && !v.starts_with("http://"))
+        .unwrap_or_default()
 }
 
 /// True when the index is a local file: its files may then be local too (`file://`), for
@@ -111,6 +103,9 @@ pub fn index() -> Result<Arc<Index>, String> {
 fn fetch_index() -> Result<(Index, String), String> {
     use std::io::Read;
     let at = location();
+    if at.is_empty() {
+        return Err(NO_REGISTRY.into());
+    }
     let text = if at.starts_with("https://") {
         let response = download::agent(&at).get(&at).call().map_err(|e| match e {
             ureq::Error::Status(code, _) => format!("The mod registry answered {code}."),
@@ -152,14 +147,13 @@ pub fn rating(id: &str) -> Option<Option<Rating>> {
     Some(known.get(id).copied())
 }
 
-/// The page that signs the player in with GitHub on the site and lets them rate `id`.
-pub fn rate_url(id: &str) -> String {
-    format!("{RATE}{id}")
+/// Where a player rates `id`: nowhere (ratings were Horizon's website, never contacted).
+pub fn rate_url(_: &str) -> String {
+    String::new()
 }
 
-/// Fetches the ratings again when the last try is ten minutes old: from `HORIZON_MOD_RATINGS`
-/// (a file or an `https://` address, for a test registry), else [`RATINGS_URL`]; a local test
-/// registry has none unless given. After a failure the browser shows downloads only.
+/// Fetches the ratings again when the last try is ten minutes old: only from a local file named by
+/// `HORIZON_MOD_RATINGS` (a test registry's), else there are none. After a failure the browser shows downloads only.
 fn refresh_ratings() {
     if RATINGS
         .lock()
@@ -169,13 +163,12 @@ fn refresh_ratings() {
     {
         return;
     }
-    let given = std::env::var("HORIZON_MOD_RATINGS")
+    let Some(at) = std::env::var("HORIZON_MOD_RATINGS")
         .ok()
-        .filter(|v| !v.is_empty());
-    if given.is_none() && local() {
+        .filter(|v| !v.is_empty() && !v.starts_with("https://") && !v.starts_with("http://"))
+    else {
         return;
-    }
-    let at = given.unwrap_or_else(|| RATINGS_URL.to_owned());
+    };
     let text = if at.starts_with("https://") {
         download::agent(&at).get(&at).call().ok().and_then(|r| {
             use std::io::Read;
@@ -286,13 +279,10 @@ fn tags_of(index: &Index, kind: Kind) -> Vec<String> {
         .collect()
 }
 
-/// Where the registry's mod policy is: who owns and answers for a project, takedowns.
-pub const POLICY: &str = "https://playhorizon.dev/mods/policy";
-
-/// Whether the Horizon project made `p` (the mod policy's "Official": author Horizon, source in
-/// the horizon-rust organisation).
-pub fn official(p: &index::Project) -> bool {
-    p.authors == ["Horizon"] && p.source.starts_with("https://github.com/horizon-rust/")
+/// Whether the Horizon project made `p`: never in Horizon Clean, which reads no registry of
+/// Horizon's (a local test index lists only its maker's projects).
+pub fn official(_: &index::Project) -> bool {
+    false
 }
 
 /// Whether the registry's project `id` is Horizon's own ([`official`]), by the index already read
@@ -322,7 +312,7 @@ pub fn trust_and_capabilities(
         "Made by Horizon".to_owned()
     } else {
         format!(
-            "Made by {}. Not made or endorsed by the Horizon project ({POLICY})",
+            "Made by {}. Not made or endorsed by the Horizon project",
             p.authors.join(", ")
         )
     }];
@@ -378,7 +368,7 @@ fn project_of(p: &index::Project) -> Option<Project> {
         summary: p.summary.clone(),
         author: p.authors.join(", "),
         downloads: p.downloads,
-        page: format!("{SITE}/{}", p.id),
+        page: String::new(),
         icon: p.icon.clone(),
         license: p.license.clone(),
         kind: kind_of(&p.kind)?,
@@ -655,10 +645,6 @@ impl Source for Registry {
                 Link {
                     label: "Page".into(),
                     url: project.page.clone(),
-                },
-                Link {
-                    label: "Report".into(),
-                    url: format!("{REPORT}&title={}", p.id),
                 },
             ]
             .into_iter()

@@ -134,7 +134,7 @@
   "How bright white looks in the world. Auto: your desktop's white.": "Наскільки яскравим виглядає білий у світі. Авто: білий вашого робочого стола.",
   "Auto: tries it where your CPU limits the frame, keeps it if frames get faster.": "Авто: пробує там, де кадр обмежує CPU, і лишає, якщо кадри стають швидшими.",
   "Sharpens the upscaled picture. Higher: crisper edges, more shimmer.": "Загострює збільшене зображення. Вище: чіткіші краї, більше мерехтіння.",
-  "horizon.plain.official": "Офіційний Horizon із лаунчером, модами та оновленнями: playhorizon.dev",
+  "horizon.plain.official": "Офіційний Horizon із лаунчером, модами та оновленнями: github.com/YKKULTRA/horizon-clean",
   "horizon.shader_options.profile": "Профіль",
   "horizon.agent.copy_details": "Копіювати дані з’єднання",
   "horizon.multiplayer.join": "Приєднатися",

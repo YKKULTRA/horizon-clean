@@ -20,7 +20,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Where cosmetics are bought and the founder set is claimed: the website's shop.
-pub const SHOP_URL: &str = "https://playhorizon.dev/shop";
+/// Horizon Clean: none. The Wardrobe and Shop are never offered (`wardrobe_shown`).
+pub const SHOP_URL: &str = "";
 
 /// Why a request to the service failed, in words for the player.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,10 +57,10 @@ impl Error {
                     "The shop isn't selling right now. Nothing was charged."
                 }
                 // Paddle sells where the player is: the founder set is claimed through its free
-                // checkout, which the Shop opens on playhorizon.dev (`Error::use_checkout`).
+                // checkout, which the Shop opens on Horizon's website (`Error::use_checkout`).
                 "use_checkout" => {
                     "Where you are, the founder set is claimed through a free checkout on \
-                     playhorizon.dev. Claim it from the Shop: it opens the checkout for you."
+                     Horizon's website. Claim it from the Shop: it opens the checkout for you."
                 }
                 "not_offered_here" => "The founder set can't be claimed from your country.",
                 _ => "Paddle couldn't start the checkout. Nothing was charged.",
@@ -438,12 +439,10 @@ pub struct Service {
 }
 
 impl Service {
-    /// The service the game asks too (`HORIZON_COSMETICS_API` overrides it).
+    /// `HORIZON_COSMETICS_API`, else none: Horizon Clean never contacts Horizon's service, so
+    /// every request fails before it leaves.
     pub fn live() -> Self {
-        Self::at(
-            &std::env::var("HORIZON_COSMETICS_API")
-                .unwrap_or_else(|_| horizon_cosmetics::API.to_owned()),
-        )
+        Self::at(&std::env::var("HORIZON_COSMETICS_API").unwrap_or_default())
     }
 
     pub fn at(base: &str) -> Self {

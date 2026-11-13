@@ -8,7 +8,7 @@ use horizon_launcher::browser::images;
 use horizon_launcher::instances::{self, Instance, Kind as InstanceKind};
 use std::sync::Arc;
 
-/// The loaders' logos as the launcher mockup on playhorizon.dev shows them, each its project's
+/// The loaders' logos as the launcher mockup on Horizon's website shows them, each its project's
 /// own: see THIRD_PARTY_NOTICES.md.
 const FABRIC: &[u8] = include_bytes!("../assets/logos/fabric.png");
 const QUILT: &[u8] = include_bytes!("../assets/logos/quilt.png");

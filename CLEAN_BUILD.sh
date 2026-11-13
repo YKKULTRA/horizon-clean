@@ -41,6 +41,18 @@ printf '\n=== game build ===\n'
 # parts plugged in), which the launcher and players know as horizon-client.
 cargo build --locked --profile fast -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
 cp -f target/fast/horizon-official target/fast/horizon-client
+printf '\n=== no Horizon server in the programs ===\n'
+# FORK-AGENTS.md: the finished programs name no host of Horizon's website, however the source
+# spelled or assembled it (launcher/tests/clean_privacy.rs checks the source).
+site="playhorizon"
+site="$site.dev"
+for bin in launcher/target/release/horizon-launcher target/fast/horizon-client target/fast/horizon-ctl target/fast/horizon-prepare target/fast/horizon-server; do
+  if grep -a -q -F "$site" "$bin"; then
+    echo "$bin names $site: not installing it (FORK-AGENTS.md)" >&2
+    exit 1
+  fi
+done
+echo "none named"
 printf '\n=== executable smoke checks ===\n'
 launcher/target/release/horizon-launcher --version
 target/fast/horizon-client --help > "$state/client-help.txt"

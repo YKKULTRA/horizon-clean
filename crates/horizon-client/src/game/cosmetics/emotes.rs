@@ -8,7 +8,6 @@ use crate::game::Game;
 use crate::game::perspective::CameraType;
 use horizon_client::mobs::Mob;
 use horizon_client::mobs::anim::BodyPose;
-use horizon_cosmetics::account::OwnedEmote;
 use horizon_cosmetics::{Item, Playing, Slot};
 use horizon_hooks::players::PlayerModels;
 use std::sync::Arc;
@@ -23,10 +22,7 @@ pub(in crate::game) struct Emotes {
     /// Their names by locale, by id (the service's), when known.
     pub(in crate::game) names:
         std::collections::HashMap<String, std::collections::BTreeMap<String, String>>,
-    /// The account's emotes on their way from the service, and when they last came.
-    pub(in crate::game) loading: Option<std::sync::mpsc::Receiver<Result<Vec<OwnedEmote>, String>>>,
-    pub(in crate::game) loaded: Option<std::time::Instant>,
-    /// `owned` was read from `HORIZON_COSMETICS_LOCAL`'s folder.
+    /// `owned` was read from the cosmetics folder (`cosmetics::folder`).
     local_read: bool,
     playing: Option<Playing>,
     /// The camera the emote pulled back from, put back when it ends (unless the player chose
@@ -113,14 +109,11 @@ fn read_folder(dir: &std::path::Path) -> Vec<Arc<Item>> {
 }
 
 impl Game<'_> {
-    /// The emotes the wheel offers: a local folder's (`HORIZON_COSMETICS_LOCAL`), else those the
-    /// account owns.
+    /// The emotes the wheel offers: the cosmetics folder's (`cosmetics::folder`), read once.
     pub(in crate::game) fn owned_emotes(&mut self) -> &[Arc<Item>] {
         if !self.cosmetics.emotes.local_read {
             self.cosmetics.emotes.local_read = true;
-            if let Some(dir) = std::env::var_os("HORIZON_COSMETICS_LOCAL") {
-                self.cosmetics.emotes.owned = read_folder(std::path::Path::new(&dir));
-            }
+            self.cosmetics.emotes.owned = read_folder(&super::folder());
         }
         &self.cosmetics.emotes.owned
     }
@@ -250,24 +243,6 @@ impl Game<'_> {
 
     /// Once a tick: my emote (the others' are `cosmetics::Seat::tick`'s, a hook's).
     pub(in crate::game) fn tick_emotes(&mut self) {
-        if let Some(done) = self
-            .cosmetics
-            .emotes
-            .loading
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        {
-            self.cosmetics.emotes.loading = None;
-            if let Ok(owned) = done {
-                self.cosmetics.emotes.loaded = Some(std::time::Instant::now());
-                self.cosmetics.emotes.names.clear();
-                self.cosmetics.emotes.owned.clear();
-                for (item, names) in owned {
-                    self.cosmetics.emotes.names.insert(item.id.clone(), names);
-                    self.cosmetics.emotes.owned.push(Arc::new(item));
-                }
-            }
-        }
         self.tick_emote();
     }
 }

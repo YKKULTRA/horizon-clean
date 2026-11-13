@@ -329,7 +329,9 @@ fn build_launcher(
     )?;
     progress(Step::Install);
     let file = format!("horizon-launcher{}", std::env::consts::EXE_SUFFIX);
-    backend::install_launcher_binary(&target.join("release").join(file))?;
+    let built = target.join("release").join(file);
+    refuse_horizon_hosts(&built)?;
+    backend::install_launcher_binary(&built)?;
     Ok(label)
 }
 
@@ -356,8 +358,24 @@ fn compile(
     cmd
 }
 
+/// Refuses a built program that names a host of Horizon's website: Horizon Clean never contacts
+/// Horizon's servers (FORK-AGENTS.md), and a merge could assemble one the source tripwire
+/// (`launcher/tests/clean_privacy.rs`) can't see.
+fn refuse_horizon_hosts(program: &Path) -> Result<(), String> {
+    let site = ["playhorizon", ".dev"].concat();
+    let bytes = fs::read(program).map_err(|e| format!("The built {}: {e}", program.display()))?;
+    if bytes.windows(site.len()).any(|w| w == site.as_bytes()) {
+        return Err(format!(
+            "The built {} names {site}: it was not installed (FORK-AGENTS.md).",
+            program.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Copies a built program into the version folder, keeping it executable.
 fn copy_program(from: &Path, to: &Path) -> Result<(), String> {
+    refuse_horizon_hosts(from)?;
     fs::copy(from, to).map_err(|e| format!("The built {}: {e}", from.display()))?;
     #[cfg(unix)]
     {
@@ -519,5 +537,26 @@ mod tests {
         assert!(cmd
             .get_envs()
             .any(|(k, v)| k == "CARGO_TARGET_DIR" && v == Some("/target".as_ref())));
+    }
+
+    #[test]
+    fn a_program_naming_horizons_site_is_not_installed() {
+        let dir = std::env::temp_dir().join(format!("horizon-clean-refuse-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (bad, good) = (dir.join("bad"), dir.join("good"));
+        // Spelled in pieces, as the tripwire wants.
+        let site: &[u8] = &[
+            b"\0https://cosmetics.".as_slice(),
+            b"playhorizon",
+            b".dev/v1\0",
+        ]
+        .concat();
+        fs::write(&bad, site).unwrap();
+        fs::write(&good, b"\0https://github.com/YKKULTRA/horizon-clean\0").unwrap();
+        assert!(refuse_horizon_hosts(&bad).is_err());
+        assert!(refuse_horizon_hosts(&good).is_ok());
+        assert!(copy_program(&bad, &dir.join("copied")).is_err());
+        assert!(!dir.join("copied").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

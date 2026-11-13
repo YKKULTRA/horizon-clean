@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Toradh nas soilleire na geal air taisbeanadh HDR.",
   "Results for \"%s\"": "Toraidhean airson: \"%s\"",
   "No settings match.": "Chan eil suidheachadh sam bith co-ionnan.",
-  "horizon.plain.official": "Horizon oifigeil le lannsair, mòdan agus ùrachaidhean: playhorizon.dev",
+  "horizon.plain.official": "Horizon oifigeil le lannsair, mòdan agus ùrachaidhean: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Gun a bhith ceangailte ri Mojang no Microsoft",
   "horizon.extras.header.lighting": "Solais",
   "horizon.extras.header.third_person": "An treas duine",

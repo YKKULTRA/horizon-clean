@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Dalje më e ndritshme se e bardhë në një ekran HDR.",
   "Results for \"%s\"": "Rezultatet për \"%s\"",
   "No settings match.": "Asnjë cilësim nuk përputhet.",
-  "horizon.plain.official": "Horizon zyrtar me lëshues, moda dhe përditësime: playhorizon.dev",
+  "horizon.plain.official": "Horizon zyrtar me lëshues, moda dhe përditësime: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Nuk është i lidhur me Mojang ose Microsoft",
   "horizon.extras.header.lighting": "Ndriçimi",
   "horizon.extras.header.third_person": "Personi i tretë",

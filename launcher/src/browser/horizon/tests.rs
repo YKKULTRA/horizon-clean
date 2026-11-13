@@ -81,10 +81,10 @@ fn native_registry_entries_are_mods_that_say_they_run_native_code() {
 
 #[test]
 fn only_horizons_own_projects_go_without_the_not_endorsed_line() {
+    // Horizon Clean: no project is Horizon's own, whatever it says.
     let mut p = sample().projects[0].clone();
     p.authors = vec!["Horizon".into()];
-    p.source = "https://github.com/horizon-rust/horizon-mod-zoom".into();
-    assert!(official(&p));
+    assert!(!official(&p));
     p.source = "https://github.com/someone/horizon-mod-zoom".into();
     assert!(!official(&p), "the name alone doesn't make it official");
     p.authors = vec!["levzzz5154".into()];
@@ -99,8 +99,10 @@ fn only_horizons_own_projects_say_they_come_from_horizon() {
     index.projects[0].source = "https://github.com/levzzz5154/horizon-mod-zoom".into();
     assert!(!official_in(Some(&index), &id), "a contributor's project");
     index.projects[0].authors = vec!["Horizon".into()];
-    index.projects[0].source = "https://github.com/horizon-rust/horizon-mod-zoom".into();
-    assert!(official_in(Some(&index), &id));
+    assert!(
+        !official_in(Some(&index), &id),
+        "Horizon Clean: none is Horizon's own"
+    );
     assert!(!official_in(Some(&index), "not_listed"));
     assert!(!official_in(None, &id), "no index read yet");
 }
@@ -165,7 +167,7 @@ fn searches_by_kind_and_words() {
     );
     let p = hud(&index);
     assert_eq!(p.support(), super::super::Support::Works);
-    assert_eq!(p.page, "https://playhorizon.dev/mods/coords_hud");
+    assert_eq!(p.page, "");
 }
 
 #[test]
@@ -312,6 +314,8 @@ fn a_registry_data_pack_is_checked_then_goes_into_a_world() {
 
 #[test]
 fn screenshots_are_the_gallery_from_the_registry_only() {
+    // Horizon Clean loads no image from Horizon's registry pages (its GitHub Pages), so a
+    // project listed there shows no gallery, as one listing a tracker's image doesn't.
     let mut p = sample().projects[0].clone();
     assert!(gallery_of(&p).is_empty());
     let pages = "https://horizon-rust.github.io/horizon-mods/screenshots/coords_hud";
@@ -321,7 +325,7 @@ fn screenshots_are_the_gallery_from_the_registry_only() {
         format!("{pages}/a.jpg"),
     ];
     let urls: Vec<String> = gallery_of(&p).into_iter().map(|i| i.url).collect();
-    assert_eq!(urls, [format!("{pages}/b.png"), format!("{pages}/a.jpg")]);
+    assert!(urls.is_empty(), "{urls:?}");
 }
 
 #[test]
@@ -591,10 +595,8 @@ fn ratings_keep_only_what_is_well_formed() {
     );
     assert!(parse_ratings("not json").is_empty());
     assert!(parse_ratings(r#"{"projects": []}"#).is_empty());
-    assert_eq!(
-        rate_url("zoom"),
-        "https://playhorizon.dev/api/mods/auth/login?back=/mods/zoom"
-    );
+    // Horizon Clean: ratings were Horizon's website, so there is nowhere to rate.
+    assert_eq!(rate_url("zoom"), "");
 }
 
 #[test]

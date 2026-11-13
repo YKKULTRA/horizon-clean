@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Saída máis brillante que o branco nunha pantalla HDR.",
   "Results for \"%s\"": "Resultados para \"%s\"",
   "No settings match.": "Non coincide ningunha configuración.",
-  "horizon.plain.official": "Horizon oficial con iniciador, modificacións e actualizacións: playhorizon.dev",
+  "horizon.plain.official": "Horizon oficial con iniciador, modificacións e actualizacións: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Non está afiliado a Mojang ou Microsoft",
   "horizon.extras.header.lighting": "Iluminación",
   "horizon.extras.header.third_person": "Terceira persoa",

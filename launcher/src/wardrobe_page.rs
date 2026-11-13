@@ -472,8 +472,10 @@ impl Launcher {
 
     /// Whether the top bar has this page (and the Shop): while cosmetics are on
     /// (`horizon_cosmetics::enabled`). Horizon Clean never polls the service's shop window for it.
+    /// Never: the Wardrobe and Shop are pages of Horizon's cosmetics service, which Horizon Clean
+    /// never contacts (FORK-AGENTS.md). The game's own cosmetics come from a local folder.
     pub(super) fn wardrobe_shown(&self) -> bool {
-        horizon_cosmetics::enabled()
+        false
     }
 
     /// The account the page is for: the selected one.
@@ -816,9 +818,7 @@ impl Launcher {
                 .map(|s| (s, false)),
             status: match state.as_str() {
                 "offline" => Status::Offline,
-                "failed" => {
-                    Status::Failed("cosmetics.playhorizon.dev · 503 · 2026-11-02 21:40".into())
-                }
+                "failed" => Status::Failed("cosmetics service · 503 · 2026-11-02 21:40".into()),
                 _ => Status::Ready,
             },
             busy: false,
@@ -1189,7 +1189,7 @@ impl Launcher {
     }
 
     /// The Wardrobe's one way to the Shop tab, a plain secondary button (the Shop has the
-    /// cosmetics to try on and buy; paying happens on playhorizon.dev).
+    /// cosmetics to try on and buy; paying happens on Horizon's website).
     fn shop_link(&self, id: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
         let label = "Get more cosmetics";
         button(id, label, Kind::Secondary, &self.theme).on_click(cx.listener(

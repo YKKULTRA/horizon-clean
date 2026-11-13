@@ -283,11 +283,12 @@ pub const CURSEFORGE_SOON: &str = "CurseForge support is coming soon.";
 pub const SHADERS_ON_HORIZON: &str =
     "Horizon's shader packs are on Horizon's registry: pick Horizon.";
 
-/// The sources this launcher uses: Modrinth and Horizon's registry. CurseForge support is coming
+/// The sources this launcher uses: Modrinth. Horizon Clean has no Horizon registry (its index and
+/// files are Horizon's; FORK-AGENTS.md): [`horizon`] reads only a local test index. CurseForge support is coming
 /// soon: its API needs a paid key, so no search or install goes to it; `curseforge` is kept for
 /// then.
 pub fn sources() -> Vec<Box<dyn Source>> {
-    vec![Box::new(modrinth::Modrinth), Box::new(horizon::Registry)]
+    vec![Box::new(modrinth::Modrinth)]
 }
 
 /// The source of that id, when this launcher can use it.

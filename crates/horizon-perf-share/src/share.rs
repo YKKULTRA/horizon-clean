@@ -161,6 +161,12 @@ pub fn fetch(link: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn upload(endpoint: &str, bytes: &[u8], share: bool) -> Result<UploadReply, String> {
+    if endpoint.is_empty() {
+        return Err(
+            "Horizon Clean has no capture upload service: set HORIZON_PERF_CAPTURES to one you run"
+                .into(),
+        );
+    }
     if bytes.len() as u64 > MAX_BYTES {
         return Err("the capture exceeds 64 MiB".into());
     }

@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Ryškesnė nei balta išvestis HDR ekrane.",
   "Results for \"%s\"": "Rezultatai pagal „%s“",
   "No settings match.": "Jokie nustatymai neatitinka.",
-  "horizon.plain.official": "Oficialus Horizon su paleidimo priemone, modifikacijomis ir atnaujinimais: playhorizon.dev",
+  "horizon.plain.official": "Oficialus Horizon su paleidimo priemone, modifikacijomis ir atnaujinimais: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Nesusijęs su „Mojang“ ar „Microsoft“.",
   "horizon.extras.header.lighting": "Apšvietimas",
   "horizon.extras.header.third_person": "Trečiasis asmuo",

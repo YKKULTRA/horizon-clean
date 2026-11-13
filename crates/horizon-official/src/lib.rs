@@ -13,14 +13,13 @@ use horizon_platform::{pages, settings};
 
 /// Every Horizon part in the game, in the order its hooks run. Horizon Clean leaves out
 /// upstream's "I'm playing" ping and the official server it adds to the server list: both
-/// crates are deleted from this fork (FORK.md).
-const PARTS: [&dyn Hooks; 3] = [
+/// crates are deleted from this fork (FORK.md), and so is Open and Share for saved performance
+/// captures, which went to Horizon's website.
+const PARTS: [&dyn Hooks; 2] = [
     // Play with Friends: `friend:` addresses join through its tunnel.
     &horizon_friends::game::HOOKS,
     // "Playing Horizon" on the player's Discord profile.
     &horizon_discord::HOOKS,
-    // Open and Share for saved performance captures.
-    &horizon_perf_share::HOOKS,
 ];
 /// Their settings, in the player's settings files.
 const STORES: [&dyn settings::Store; 1] = [&horizon_discord::SETTING];

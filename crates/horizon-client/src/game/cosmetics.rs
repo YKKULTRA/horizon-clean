@@ -1,12 +1,10 @@
 //! Cosmetics on players ([docs/cosmetics.md](../../../../docs/cosmetics.md)): only Horizon
-//! clients draw them, off unless [`enabled`]. What another player wears comes
-//! from the cosmetics service by UUID (`horizon_cosmetics::Cosmetics`, its own thread); this file
-//! puts the items on the avatar's bones, on the GPU skin path when the renderer takes it.
+//! clients draw them, off unless [`enabled`]. This file puts the items on the avatar's bones, on
+//! the GPU skin path when the renderer takes it.
 //!
-//! Horizon Clean: other players' cosmetics show for everyone until the player chooses otherwise,
-//! and the game never signs in to the service by itself: no ownership check, no "Show me as a
-//! Horizon player" presence, no broadcast of the player's emotes (they play on this screen only).
-//! It signs in only when the player opens the emote wheel or changes "My cosmetics".
+//! Horizon Clean never contacts Horizon's cosmetics service (FORK-AGENTS.md): the player's own
+//! model wears the item files of a folder ([`folder`]), the emote wheel offers that folder's
+//! emotes, and no other player's cosmetics, emotes or Horizon mark are drawn or asked for.
 
 pub(super) mod emote_wheel;
 pub(super) mod emotes;
@@ -15,150 +13,32 @@ mod settings;
 
 use super::Game;
 use horizon_client::fast_hash::FxHashMap;
-use horizon_cosmetics::prefs::{self, Others};
+use horizon_cosmetics::prefs::Others;
 use horizon_cosmetics::{Item, Slot};
 use horizon_hooks::players::{
     Badge, Bone, CameraOverride, CameraView, Frame, Gear, Kind, Look, Mark, Mesh, NameDecoration,
     Pass, PlayerDraw, PlayerModel, PlayerModels, Quad, SpriteStore, Sprites,
 };
-use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
-
-/// Horizon's mark before a Horizon player's name, over their name tag and in the player list.
-const MARK: Mark = &horizon_cosmetics::mark::MARK;
 
 #[derive(Default)]
 pub(super) struct Cosmetics {
-    /// Item files from a folder (`HORIZON_COSMETICS_LOCAL`): mannequins wear them too.
-    local: bool,
     /// Emotes: those the wheel offers and the one playing (`cosmetics/emotes.rs`).
     emotes: emotes::Emotes,
     /// The emote wheel (`cosmetics/emote_wheel.rs`).
     wheel: emote_wheel::Wheel,
 }
 
-/// The emotes the signed-in account owns, for the wheel (none signed in: none).
-fn load_owned_emotes(
-    kept: &std::sync::Mutex<horizon_cosmetics::account::Kept>,
-) -> Result<Vec<horizon_cosmetics::account::OwnedEmote>, String> {
-    let Some(session) = horizon_client::auth::current() else {
-        return Ok(Vec::new());
-    };
-    let service = http();
-    let mut kept = kept
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    horizon_cosmetics::account::owned_emotes(
-        &mut kept,
-        &service,
-        &session.name,
-        |id| horizon_client::auth::join_server(&session, id).map_err(|e| format!("{e:?}")),
-        |path| horizon_cosmetics::Transport::get(&service, path),
-    )
-}
-
-/// The wait after another failure: 15 s, doubling to 10 minutes.
-fn backoff(last: Option<(Instant, Duration)>) -> Option<(Instant, Duration)> {
-    let wait = last.map_or(Duration::from_secs(15), |(_, w)| {
-        (w * 2).min(Duration::from_secs(600))
-    });
-    Some((Instant::now() + wait, wait))
-}
-
-/// The signed-in account's UUID as the service writes it, and the game folder.
-fn account() -> Option<(
-    Arc<horizon_client::auth::AuthSession>,
-    String,
-    std::path::PathBuf,
-)> {
-    let session = horizon_client::auth::current()?;
-    let uuid = format!("{:032x}", session.uuid);
-    Some((session, uuid, std::env::current_dir().ok()?))
-}
-
-fn http() -> horizon_cosmetics::Http {
-    let api =
-        std::env::var("HORIZON_COSMETICS_API").unwrap_or_else(|_| horizon_cosmetics::API.into());
-    horizon_cosmetics::Http::new(&api, &format!("Horizon/{}", env!("CARGO_PKG_VERSION")))
-}
-
-/// Sending "My cosmetics" (the account's switch): the wish it last looked at, the request on its
-/// way, and when to try again after a failure (15 s, doubling to 10 minutes).
-#[derive(Default)]
-struct AccountSync {
-    wish: Option<bool>,
-    sending: Option<Receiver<Result<(), String>>>,
-    retry: Option<(Instant, Duration)>,
-}
-
-impl AccountSync {
-    /// Takes the answer of the request on its way, if it came.
-    fn settle(&mut self) {
-        let Some(done) = self.sending.as_ref().and_then(|rx| rx.try_recv().ok()) else {
-            return;
-        };
-        self.sending = None;
-        match done {
-            Ok(()) => self.retry = None,
-            Err(_) => self.retry = backoff(self.retry),
-        }
-    }
-
-    /// Whether `wish` is to be sent now: it changed, or a failure's wait is over.
-    fn due(&self, wish: bool) -> bool {
-        let waited = self.retry.is_some_and(|(at, _)| Instant::now() >= at);
-        self.sending.is_none() && (self.wish != Some(wish) || waited)
-    }
-
-    /// Sends `wish` on a thread.
-    fn start(&mut self, wish: bool, send: fn(bool) -> Result<(), String>) {
-        self.wish = Some(wish);
-        let (tx, rx) = channel();
-        self.sending = Some(rx);
-        std::thread::Builder::new()
-            .name("Cosmetics account".into())
-            .spawn(move || {
-                let _ = tx.send(send(wish));
-            })
-            .ok();
-    }
-}
-
-/// Makes the service keep `wish` for the signed-in account, unless it already confirmed it
-/// (`prefs::confirmed`, in the game folder). An offline account has nothing to send.
-fn send_mine(wish: bool) -> Result<(), String> {
-    let Some((session, uuid, home)) = account() else {
-        return Ok(());
-    };
-    if prefs::confirmed(&home, &uuid).unwrap_or(true) == wish {
-        return Ok(());
-    }
-    let kept = horizon_cosmetics::account::set_visible(
-        &http(),
-        &session.name,
-        |id| horizon_client::auth::join_server(&session, id).map_err(|e| format!("{e:?}")),
-        wish,
-    )?;
-    prefs::set_confirmed(&home, &uuid, kept).map_err(|e| e.to_string())
-}
-
-impl Cosmetics {
-    fn client() -> (horizon_cosmetics::Cosmetics, bool) {
-        if let Some(dir) = std::env::var_os("HORIZON_COSMETICS_LOCAL") {
-            let local = horizon_cosmetics::Local::new(dir.into());
-            return (horizon_cosmetics::Cosmetics::new(local, None), true);
-        }
-        let api = std::env::var("HORIZON_COSMETICS_API")
-            .unwrap_or_else(|_| horizon_cosmetics::API.to_owned());
-        let agent = format!("Horizon/{}", env!("CARGO_PKG_VERSION"));
-        // Beside the downloaded skins (`assets/skins` in the game folder).
-        let cache = std::env::current_dir()
-            .unwrap_or_default()
-            .join("assets/cosmetics");
-        let http = horizon_cosmetics::Http::new(&api, &agent);
-        (horizon_cosmetics::Cosmetics::new(http, Some(cache)), false)
-    }
+/// The folder whose item files the player's own model wears and whose emotes the wheel offers:
+/// `HORIZON_COSMETICS_LOCAL`, else `cosmetics/` in the game folder. The player fills it.
+pub(super) fn folder() -> std::path::PathBuf {
+    std::env::var_os("HORIZON_COSMETICS_LOCAL")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join("cosmetics")
+        })
 }
 
 /// What the player whose UUID `uuid` gives wears, if the game shows it (`shown`:
@@ -248,18 +128,10 @@ pub(super) fn enabled() -> bool {
 }
 
 /// What the cosmetics' hooks keep for one splitscreen player (`horizon_hooks::seat`): the
-/// service's client, the emote feed and what the account tells the service.
+/// folder's items ([`folder`]) and how they are drawn.
 #[derive(Default)]
 struct Seat {
     client: Option<Arc<horizon_cosmetics::Cosmetics>>,
-    /// Item files from a folder (`HORIZON_COSMETICS_LOCAL`).
-    local: bool,
-    /// Show my cosmetics on its way to the service.
-    mine: AccountSync,
-    /// Which other players play an emote (`horizon_cosmetics::Feed`), started with the client.
-    feed: Option<horizon_cosmetics::Feed>,
-    /// The service's session for the emote wheel's reads (`load_owned_emotes`).
-    wheel_session: Arc<Mutex<horizon_cosmetics::account::Kept>>,
     /// What the game's settings and the player's emote say (`Game::cosmetics_say`).
     said: Said,
     /// Kept between ticks so a tick allocates nothing: the player models in view.
@@ -315,8 +187,6 @@ fn bone(b: horizon_cosmetics::Bone) -> Bone {
 struct Said {
     /// My emote pulled the camera back: when it started (the own model's age).
     pull: Option<f32>,
-    /// A folder's first emote, which mannequins play.
-    first: Option<Arc<Item>>,
 }
 
 /// One [`Seat`] per splitscreen player.
@@ -369,11 +239,9 @@ impl horizon_hooks::Hooks for Hooks {
         service(|s| s.name_decoration(model, sprites))
     }
 
-    fn player_mark(&self, uuid: u128) -> Option<Mark> {
-        service(|s| {
-            let client = s.client.as_ref().filter(|_| s.settings.marks)?;
-            client.frame().horizon(uuid).then_some(MARK)
-        })
+    /// Horizon Clean asks nobody who plays Horizon: no mark by anyone's name.
+    fn player_mark(&self, _: u128) -> Option<Mark> {
+        None
     }
 
     /// An emote pulls the camera back: it eases out over the emote's first quarter second.
@@ -394,13 +262,14 @@ impl horizon_hooks::Hooks for Hooks {
 }
 
 impl Seat {
-    /// How much of other players' cosmetics shows: the player's choice, else all of it.
+    /// How much of other players' cosmetics shows: none, whatever `horizon-extras.txt` says.
+    /// Horizon Clean has nowhere to ask what they wear and never asks.
     fn others(&self) -> Others {
-        Others::effective(self.settings.others)
+        Others::Hidden
     }
 
     /// Whether the cosmetics of the player's own model (`own`) or of another player show at all:
-    /// mine with Show my cosmetics on, others' unless hidden.
+    /// mine with Show my cosmetics on, others' never ([`Self::others`]).
     fn shows(&self, own: bool) -> bool {
         if own {
             self.settings.mine
@@ -409,65 +278,41 @@ impl Seat {
         }
     }
 
-    /// Once a frame: starts the service's client on first use, and sends "My cosmetics" when
-    /// the player changed it (one request, retried after a failure). Horizon Clean sends nothing
-    /// else: no ownership check, no presence, no emote.
+    /// Once a frame: reads the folder's items on first use. Nothing is sent anywhere.
     fn frame(&mut self) {
         if self.client.is_none() {
-            let (client, local) = Cosmetics::client();
-            self.client = Some(Arc::new(client));
-            self.local = local;
-            // Others' emotes come from the service only (a local folder has no one playing).
-            if !local {
-                self.feed = Some(horizon_cosmetics::Feed::new(http()));
-            }
-        }
-        // Item files from a folder (the art, the bench): nothing to tell the service.
-        if self.local {
-            return;
-        }
-        self.mine.settle();
-        if self.mine.due(self.settings.mine) {
-            self.mine.start(self.settings.mine, send_mine);
+            let local = horizon_cosmetics::Local::new(folder());
+            self.client = Some(Arc::new(horizon_cosmetics::Cosmetics::new(local, None)));
         }
     }
 
-    /// What goes by `m`'s name: Horizon's mark if they play Horizon (and the mark is on), the
-    /// name tag style they wear if cosmetics are shown for them (name tags only counts), and how
-    /// high what is drawn on their body gets (`body_top`). One look in the cache for all three.
+    /// What goes by the own model's name (others' show nothing): the name tag style it wears
+    /// and how high what is drawn on its body gets (`body_top`).
     fn name_decoration(
         &mut self,
         m: &PlayerModel,
         sprites: &dyn Sprites,
     ) -> Option<NameDecoration> {
         let own = m.kind == Kind::Own;
-        let (styles, marks) = (self.shows(own), self.settings.marks);
-        if !(styles || marks) {
+        if !self.shows(own) {
             return None;
         }
         let uuid = self.uuid_of(m)?;
-        let mut frame = self.client.as_ref()?.frame();
-        let mark = (marks && frame.horizon(uuid)).then_some(MARK);
-        let worn = if styles { frame.worn(uuid) } else { None };
-        drop(frame);
-        let others = if self.others() == Others::Shown {
-            Others::Shown
-        } else {
-            Others::NameTags
-        };
-        let top = body_top(others, own, worn.as_ref(), |slot| covered(m.gear, slot))
-            .filter(|_| !m.invisible);
+        let worn = self.client.as_ref()?.frame().worn(uuid);
+        let top = body_top(self.others(), own, worn.as_ref(), |slot| {
+            covered(m.gear, slot)
+        })
+        .filter(|_| !m.invisible);
         let badge = worn.and_then(|w| self.badge(&w, sprites));
-        Some(NameDecoration::new(mark, badge, top))
+        Some(NameDecoration::new(None, badge, top))
     }
 
-    /// The UUID the service knows `m` by: a player's, or a mannequin's id with local items.
+    /// The UUID the folder's items are asked for by `m`: a player's, or a mannequin's id with local items.
     fn uuid_of(&self, m: &PlayerModel) -> Option<u128> {
         match m.kind {
             Kind::Own => own_uuid(m.uuid, self.solo, self.settings.solo, || {
                 horizon_client::auth::current().map(|s| s.uuid)
             }),
-            Kind::Mannequin if self.local => Some(u128::from(m.id)),
             Kind::Player => m.uuid,
             _ => None,
         }
@@ -619,129 +464,26 @@ impl Seat {
                 seen.push(m);
             }
         });
-        self.play_others(models, &mut seen);
+        self.play_others(models, &seen);
         self.models = seen;
     }
 
-    fn play_others(&self, models: &mut dyn PlayerModels, view: &mut Vec<PlayerModel>) {
-        let shown = self.others() == Others::Shown;
-        // Items from a folder (the art, the bench): every mannequin plays its first emote, again
-        // and again.
-        if self.local && shown {
-            let Some(first) = &self.said.first else {
-                return;
-            };
-            for m in view.iter().filter(|m| m.kind == Kind::Mannequin) {
-                let age = m.age as f32;
-                let now = emotes::pose_playing(models.body_pose(m.id));
-                if now.is_none_or(|p| p.at(age).is_none()) {
-                    let playing = horizon_cosmetics::Playing {
-                        item: first.clone(),
-                        // Out of step, so a crowd doesn't move as one.
-                        start: age - (m.id % 40) as f32,
-                        stop: None,
-                    };
-                    emotes::set_model_playing(models, m.id, Some(playing));
-                }
-            }
-            return;
-        }
-        let (Some(feed), Some(client)) = (&self.feed, &self.client) else {
-            return;
-        };
-        if !shown {
-            feed.ask([]);
-            for m in view.iter() {
-                emotes::set_model_playing(models, m.id, None);
-            }
-            return;
-        }
-        let mut frame = client.frame();
-        view.retain(|m| m.kind == Kind::Player && m.uuid.is_some_and(|u| frame.horizon(u)));
-        drop(frame);
-        feed.ask(view.iter().filter_map(|m| m.uuid));
-        let now = Instant::now();
+    /// Other players and mannequins play no Horizon emote: nothing is asked about them.
+    fn play_others(&self, models: &mut dyn PlayerModels, view: &[PlayerModel]) {
         for m in view.iter() {
-            let Some(uuid) = m.uuid else { continue };
-            let seen = feed.playing(uuid);
-            let age = m.age as f32;
-            let mut next = emotes::pose_playing(models.body_pose(m.id)).cloned();
-            match (seen, &mut next) {
-                (Some(seen), Some(p)) if Arc::ptr_eq(&p.item, &seen.item) => {
-                    if m.moved && p.stop.is_none() {
-                        p.stop = Some(age);
-                    }
-                }
-                (Some(seen), slot) if !m.moved => {
-                    let ticks = now.duration_since(seen.started).as_secs_f32() * 20.0;
-                    *slot = Some(horizon_cosmetics::Playing {
-                        item: seen.item,
-                        start: age - ticks,
-                        stop: None,
-                    });
-                }
-                (_, Some(p)) if p.stop.is_none() => p.stop = Some(age),
-                _ => {}
-            }
-            emotes::set_model_playing(models, m.id, next.filter(|p| p.at(age).is_some()));
+            emotes::set_model_playing(models, m.id, None);
         }
     }
 }
 
 impl Game<'_> {
-    /// Hands the hooks what the player's emote says (allocating only when it changes).
+    /// Hands the hooks what the player's emote says.
     pub(super) fn cosmetics_say(&mut self) {
         if !enabled() {
             return;
         }
-        let first = if self.cosmetics.local {
-            service(|s| s.said.first.is_none())
-                .then(|| self.owned_emotes().first().cloned())
-                .flatten()
-        } else {
-            None
-        };
         let pull = self.cosmetics.emotes.pull();
-        service(|s| {
-            let said = &mut s.said;
-            said.pull = pull;
-            if first.is_some() {
-                said.first = first;
-            }
-        });
-    }
-
-    /// Once a frame, after the hooks: what the game reads of them (whether items come from a
-    /// folder).
-    pub(super) fn cosmetics_frame(&mut self) {
-        if !enabled() {
-            return;
-        }
-        self.cosmetics.local = service(|s| s.local);
-    }
-
-    /// Asks the service which emotes the account owns, for the wheel: when it opens, at most
-    /// every 10 minutes (a folder's emotes need no asking; an offline account has none).
-    pub(super) fn refresh_owned_emotes(&mut self) {
-        const AGAIN: Duration = Duration::from_secs(600);
-        let e = &mut self.cosmetics.emotes;
-        if self.cosmetics.local
-            || !enabled()
-            || horizon_client::auth::current().is_none()
-            || e.loading.is_some()
-            || e.loaded.is_some_and(|at| at.elapsed() < AGAIN)
-        {
-            return;
-        }
-        let (tx, rx) = channel();
-        e.loading = Some(rx);
-        let kept = service(|s| s.wheel_session.clone());
-        std::thread::Builder::new()
-            .name("Cosmetics emotes owned".into())
-            .spawn(move || {
-                let _ = tx.send(load_owned_emotes(&kept));
-            })
-            .ok();
+        service(|s| s.said.pull = pull);
     }
 }
 
@@ -749,6 +491,7 @@ impl Game<'_> {
 mod tests {
     use super::*;
     use horizon_client::mobs::anim::BodyPose;
+    use std::time::{Duration, Instant};
 
     /// A name tag style with a 1×1 mark.
     const TAG: &str = r##"{"format": 1, "id": "tag", "slot": "name_tag", "parts": [],
@@ -821,18 +564,19 @@ mod tests {
         seat: &Seat,
         patience: Duration,
     ) -> (Option<horizon_cosmetics::Worn>, Vec<String>) {
-        other_player_from(Service::default(), seat, patience)
+        worn_from(Service::default(), seat.shows(false), patience)
     }
 
-    fn other_player_from(
+    /// What the player of [`OTHER`] wears from `service` when `shown`, as [`other_player`].
+    fn worn_from(
         service: Service,
-        seat: &Seat,
+        shown: bool,
         patience: Duration,
     ) -> (Option<horizon_cosmetics::Worn>, Vec<String>) {
         let client = horizon_cosmetics::Cosmetics::new(service.clone(), None);
         let deadline = Instant::now() + patience;
         let worn = loop {
-            let worn = worn_of(&client, seat.shows(false), || Some(OTHER));
+            let worn = worn_of(&client, shown, || Some(OTHER));
             if worn.is_some() || Instant::now() >= deadline {
                 break worn;
             }
@@ -843,27 +587,20 @@ mod tests {
     }
 
     #[test]
-    fn others_show_until_the_player_chooses_owner_or_not() {
-        // No line (Horizon Clean): the other player's style shows, nothing about the account
-        // was asked, and only what they wear was.
-        let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
-        let (worn, asked) = other_player(&seat_of(None), long);
-        assert_eq!(
-            worn.map(|w| w.iter().map(|i| i.id.clone()).collect::<Vec<_>>()),
-            Some(vec!["tag".to_owned()])
-        );
-        assert_eq!(
-            asked[0],
-            format!("POST /v1/worn {{\"players\":[\"{OTHER:032x}\"]}}")
-        );
-        assert!(
-            asked
-                .iter()
-                .all(|a| a.starts_with("POST /v1/worn ") || a.starts_with("GET /v1/items/"))
-        );
-        // Hidden by choice: nothing drawn and nothing asked.
-        let (worn, asked) = other_player(&seat_of(Some(Others::Hidden)), short);
-        assert!(worn.is_none() && asked.is_empty());
+    fn others_are_never_drawn_or_asked_about_whatever_the_line_says() {
+        // Horizon Clean: another player's cosmetics never show, and nothing is asked about them.
+        let short = Duration::from_millis(300);
+        for others in [
+            None,
+            Some(Others::Shown),
+            Some(Others::NameTags),
+            Some(Others::Hidden),
+        ] {
+            let seat = seat_of(others);
+            assert!(!seat.shows(false), "{others:?}");
+            let (worn, asked) = other_player(&seat, short);
+            assert!(worn.is_none() && asked.is_empty(), "{others:?}");
+        }
     }
 
     #[test]
@@ -952,44 +689,40 @@ mod tests {
         // by the avatar's 0.9375.
         let star = 0.9375 * (1.501 + 20.0 / 16.0);
         let both: &'static [(&str, &str)] = &[("tag", TAG), ("crown", CROWN)];
-        let shown = seat_of(Some(Others::Shown));
-        let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
-        let top_of = |seat: &Seat, patience| {
-            let (worn, _) = other_player_from(Service(Arc::default(), both), seat, patience);
-            body_top(seat.others(), false, worn.as_ref(), |_| false)
+        // The player's own model: no other player's cosmetics are drawn (Horizon Clean).
+        let seat = seat_of(None);
+        let long = Duration::from_secs(10);
+        let top_of = |service| {
+            let (worn, _) = worn_from(service, true, long);
+            body_top(seat.others(), true, worn.as_ref(), |_| false)
         };
         // No cosmetics drawn on the body (a name tag style only): vanilla's height exactly.
-        let (worn, _) = other_player(&shown, long);
+        let (worn, _) = worn_from(Service::default(), true, long);
         assert!(worn.is_some());
         assert_eq!(
-            tag(body_top(shown.others(), false, worn.as_ref(), |_| false)),
+            tag(body_top(seat.others(), true, worn.as_ref(), |_| false)),
             VANILLA
         );
         // A small hat under the tag: vanilla's height too.
         assert_eq!(cosmetic_lift(10.0, 1.0), 0.0);
         // The crown: the whole tag just over the star.
-        let crowned = tag(top_of(&shown, long));
+        let crowned = tag(top_of(Service(Arc::default(), both)));
         let bottom = crowned - 10.0 * unit;
         assert!(
             bottom > star && bottom < star + 2.0 * unit,
             "{bottom} over {star}"
         );
         // A helmet over it: vanilla's height.
-        let (worn, _) = other_player_from(Service(Arc::default(), both), &shown, long);
-        let helmet = body_top(shown.others(), false, worn.as_ref(), |slot| {
+        let (worn, _) = worn_from(Service(Arc::default(), both), true, long);
+        let helmet = body_top(seat.others(), true, worn.as_ref(), |slot| {
             slot == Slot::Head
         });
         assert_eq!(tag(helmet), VANILLA);
-        // Others' cosmetics on name tags only, or hidden: nothing on the body, vanilla's height.
-        for others in [Others::NameTags, Others::Hidden] {
-            let seat = seat_of(Some(others));
-            let patience = if others == Others::Hidden {
-                short
-            } else {
-                long
-            };
-            assert_eq!(tag(top_of(&seat, patience)), VANILLA, "{others:?}");
-        }
+        // Another player's body: nothing drawn, vanilla's height.
+        assert_eq!(
+            tag(body_top(seat.others(), false, worn.as_ref(), |_| false)),
+            VANILLA
+        );
     }
 
     /// Player models as the hooks see them, with the pose laid over each.
@@ -1010,47 +743,6 @@ mod tests {
                 *p = pose;
             }
         }
-    }
-
-    #[test]
-    fn with_a_folder_mannequins_play_its_first_emote_out_of_step_and_players_do_not() {
-        let item = Arc::new(
-            Item::parse(
-                br#"{"format": 1, "id": "up", "slot": "emote", "parts": [],
-                    "emote": {"length": 20, "blend": 0, "tracks": [
-                      {"part": "right_arm", "keys": [{"t": 10, "rotation": [0, 0, 90]}]}]}}"#,
-            )
-            .unwrap(),
-        );
-        let mut service = Seat {
-            local: true,
-            said: Said {
-                first: Some(item.clone()),
-                ..Said::default()
-            },
-            ..seat_of(Some(Others::Shown))
-        };
-        let model = |id, kind, uuid| (PlayerModel::new(id, kind, uuid, 50, false), None);
-        let mut view = View(vec![
-            model(1, Kind::Own, None),
-            model(41, Kind::Mannequin, None),
-            model(2, Kind::Player, Some(7)),
-        ]);
-        service.tick(&mut view);
-        let playing = emotes::pose_playing(view.0[1].1.as_ref()).expect("the mannequin plays");
-        assert!(Arc::ptr_eq(&playing.item, &item));
-        // Out of step by its id: 50 - 41 % 40.
-        assert_eq!(playing.start, 49.0);
-        assert!(view.0[0].1.is_none() && view.0[2].1.is_none());
-        // Still playing: the same pose stays.
-        let first = view.0[1].1.clone().unwrap();
-        service.tick(&mut view);
-        assert!(Arc::ptr_eq(&first, view.0[1].1.as_ref().unwrap()));
-        // Others' cosmetics not shown: a new mannequin plays nothing.
-        service.settings.others = Some(Others::NameTags);
-        view.0.push(model(3, Kind::Mannequin, None));
-        service.tick(&mut view);
-        assert!(view.0[3].1.is_none());
     }
 
     /// A player model as `player_layers` draws on it: one bone, the sprites it is given; logs

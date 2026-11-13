@@ -14,7 +14,7 @@ fn no_source_reaches_telemetry() {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     // Spelled in pieces so this file doesn't trip itself.
     let forbidden = [
-        ["telemetry", ".playhorizon.dev"].concat(),
+        ["telemetry.playhorizon", ".dev"].concat(),
         ["/v1", "/live"].concat(),
         ["/v1", "/batch"].concat(),
         ["horizon", "_telemetry"].concat(),
@@ -66,6 +66,106 @@ fn no_source_reaches_telemetry() {
     assert!(!repo
         .join(["crates/horizon", "-official-servers"].concat())
         .exists());
+}
+
+/// Tripwire for upstream merges: Horizon Clean never contacts Horizon's servers in any form
+/// (FORK-AGENTS.md). No source, translation, build script or package file names a host of
+/// Horizon's website (cosmetics, perf viewer and upload, mod pages and ratings, docs, shop), and
+/// nothing outside test data names Horizon's GitHub (the mod registry, the release and build
+/// repositories: builds come from YKKULTRA/horizon-clean and YKKULTRA/horizon-mixins). A merge
+/// that brings one back, quietly or not, fails here. `crates/horizon-mods` is the mod file format
+/// library: its registry file host only checks an index nothing reads any more.
+#[test]
+fn no_source_names_a_horizon_server() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    // Spelled in pieces so this file doesn't trip itself.
+    let site = ["playhorizon", ".dev"].concat();
+    let github = [
+        ["github.com/", "horizon-rust"].concat(),
+        ["horizon-rust", ".github.io"].concat(),
+        ["githubusercontent.com/", "horizon-rust"].concat(),
+        ["\"horizon", "-rust/"].concat(),
+        ["ludovic111", ".github.io"].concat(),
+    ];
+    let mut files = Vec::new();
+    for dir in [
+        "launcher/src",
+        "launcher/tests",
+        "launcher/lang",
+        "crates",
+        "xtask",
+        "packaging",
+    ] {
+        shipped(&repo.join(dir), &mut files);
+    }
+    for file in [
+        "CLEAN_BUILD.sh",
+        "RUN_CLEAN.sh",
+        "PACKAGE_CLEAN.sh",
+        "Cargo.toml",
+        "launcher/Cargo.toml",
+    ] {
+        files.push(repo.join(file));
+    }
+    assert!(
+        files.len() > 1000,
+        "the scan found the sources: {}",
+        files.len()
+    );
+    let mut found = Vec::new();
+    for file in &files {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        let path = file.to_string_lossy().replace('\\', "/");
+        if text.contains(&site) {
+            found.push(format!("{path}: {site}"));
+        }
+        let test_data = path.contains("/tests/")
+            || path.ends_with("tests.rs")
+            || path.contains("/crates/horizon-mods/");
+        for word in github.iter().filter(|_| !test_data) {
+            if text.contains(word.as_str()) {
+                found.push(format!("{path}: {word}"));
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "a Horizon server is named again:\n{}",
+        found.join("\n")
+    );
+    assert!(!repo
+        .join(["crates/horizon", "-mod-registry"].concat())
+        .exists());
+}
+
+/// What ships or builds under `dir`: Rust sources, manifests, scripts, package files and
+/// translations (JSON only in `lang` folders and packaging: the game's asset JSON is data).
+fn shipped(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        if path.is_dir() {
+            if name != "target" && name != ".git" {
+                shipped(&path, out);
+            }
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        let text_file = matches!(ext, "rs" | "toml" | "sh" | "ps1" | "kvp" | "txt" | "yml");
+        let json = ext == "json"
+            && (dir.ends_with("lang") || path.components().any(|c| c.as_os_str() == "packaging"));
+        if text_file || json {
+            out.push(path);
+        }
+    }
 }
 
 /// Rust sources and manifests under `dir`, build output left out.
@@ -145,4 +245,10 @@ fn upstream_updates_and_server_promotion_stay_disabled() {
     let links = serde_json::to_value(backend::links()).unwrap();
     let keys: Vec<&String> = links.as_object().unwrap().keys().collect();
     assert_eq!(keys, ["discord", "website"]);
+    // No Discord button (Horizon's server), and the website is ours.
+    assert_eq!(links["discord"], "");
+    assert_eq!(
+        links["website"],
+        "https://github.com/YKKULTRA/horizon-clean"
+    );
 }

@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Spilgtāka par baltu izvadi HDR displejā.",
   "Results for \"%s\"": "Rezultāti vaicājumam \"%s\"",
   "No settings match.": "Neviens iestatījumi neatbilst.",
-  "horizon.plain.official": "Oficiālais Horizon ar palaidēju, modifikācijām un atjauninājumiem: playhorizon.dev",
+  "horizon.plain.official": "Oficiālais Horizon ar palaidēju, modifikācijām un atjauninājumiem: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Nav saistīts ar Mojang vai Microsoft",
   "horizon.extras.header.lighting": "Apgaismojums",
   "horizon.extras.header.third_person": "Trešā persona",

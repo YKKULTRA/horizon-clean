@@ -326,7 +326,7 @@ mod tests {
             assert!(local(host), "{host}");
         }
         for host in [
-            "playhorizon.dev",
+            "horizon.example",
             "api.minecraftservices.com",
             "10.0.0.1",
             "127.example.com",

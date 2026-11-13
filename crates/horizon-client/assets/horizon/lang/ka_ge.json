@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "თეთრზე ნათელი გამომავალი HDR ეკრანზე.",
   "Results for \"%s\"": "შედეგები \"%s\"-ისთვის",
   "No settings match.": "პარამეტრები არ ემთხვევა.",
-  "horizon.plain.official": "ოფიციალური Horizon გამშვებით, მოდიფიკაციებითა და განახლებებით: playhorizon.dev",
+  "horizon.plain.official": "ოფიციალური Horizon გამშვებით, მოდიფიკაციებითა და განახლებებით: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "არ არის დაკავშირებული Mojang-თან ან Microsoft-თან",
   "horizon.extras.header.lighting": "განათება",
   "horizon.extras.header.third_person": "მესამე პირი",

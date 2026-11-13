@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "Valgest heledam väljund HDR-ekraanil.",
   "Results for \"%s\"": "Tulemused päringule \"%s\"",
   "No settings match.": "Ükski seade ei sobi.",
-  "horizon.plain.official": "Ametlik Horizon koos käivitaja, modide ja uuendustega: playhorizon.dev",
+  "horizon.plain.official": "Ametlik Horizon koos käivitaja, modide ja uuendustega: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Ei ole seotud Mojangi ega Microsoftiga",
   "horizon.extras.header.lighting": "Valgustus",
   "horizon.extras.header.third_person": "Kolmas isik",

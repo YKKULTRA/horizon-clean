@@ -384,7 +384,7 @@
   "Brighter-than-white output on an HDR display.": "A fehérnél világosabb kimenet HDR kijelzőn.",
   "Results for \"%s\"": "Találatok a következőre: \"%s\"",
   "No settings match.": "Egyetlen beállítás sem egyezik.",
-  "horizon.plain.official": "Hivatalos Horizon indítóval, modokkal és frissítésekkel: playhorizon.dev",
+  "horizon.plain.official": "Hivatalos Horizon indítóval, modokkal és frissítésekkel: github.com/YKKULTRA/horizon-clean",
   "horizon.title.not_affiliated": "Nem áll kapcsolatban a Mojanggal vagy a Microsofttal",
   "horizon.extras.header.lighting": "Világítás",
   "horizon.extras.header.third_person": "Harmadik személy",

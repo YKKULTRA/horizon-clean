@@ -4,7 +4,7 @@
 //! account's own player in 3D (drag to turn), with its items for a look or the pack, Buy and
 //! Gift. Nothing here asks for attention: the tab has no badge, the page never opens by itself,
 //! and a catalogue that doesn't load says so in one quiet line. Buying starts Paddle's checkout on
-//! the service and opens playhorizon.dev/shop/pay in the browser (`horizon_launcher::shop::pay_url`);
+//! the service and opens Horizon's pay page in the browser (`horizon_launcher::shop::pay_url`);
 //! no card is typed here. The founder set is claimed the same way, or at once where Paddle
 //! doesn't sell (`Claim::here`).
 //!
