@@ -4,40 +4,44 @@ An unofficial fork of [Horizon](https://github.com/horizon-rust/horizon) (Minecr
 
 There are no prebuilt downloads: everyone compiles it on their own computer (below).
 
-Base: upstream commit `4aa6854a886183440256f4f4a4a9d1ed853227a1` (the `upstream` branch). `main` is that base plus this fork's changes.
+Base: upstream commit `441f49d57e344bd56b90fd4af5c4e443ff3937c9` (2026-11-13, launcher 0.2.63; recorded in `CLEAN_VERSION`). `main` is upstream merged with this fork's changes.
 
 ## What is removed
 
-In the game:
+Upstream now builds its game in layers: an engine, a platform, and Horizon's own parts plugged in by the executable players get (`horizon-official`, shipped as `horizon-client`). This fork builds that same executable with two parts left out and their crates deleted:
 
-- The "I'm playing" ping: upstream's game sends `POST /v1/live` to `telemetry.playhorizon.dev` once a minute, without asking. The heartbeat thread is gone.
-- Performance summaries and crash reports queued for upload. The outbox never writes, whatever an old consent file says. Ordinary local crash files and benchmark reports you ask for stay on your computer.
+- The "I'm playing" ping (`POST /v1/live` to upstream's telemetry server once a minute, without asking).
 - The official server that upstream adds to your multiplayer list by itself. Servers you added are not touched.
 
-The telemetry code itself is deleted, not just switched off: the telemetry crate and its ingest server, the game's heartbeat and performance hooks, the launcher's `data` command and the official-server code. The hardware probes a benchmark you start writes into its local report live on in `crates/horizon-hardware`. `launcher/tests/clean_privacy.rs` fails if a telemetry host, endpoint or crate comes back.
+Also deleted, not just switched off:
 
-In the launcher:
+- The telemetry crate and its ingest server: the consent file, the outbox of performance summaries and crash reports, the uploads.
+- The game's hooks that fed them (session timings, crash reports kept for upload, benchmark reports kept for upload). Crash files and benchmark reports you ask for stay local files.
+- In the launcher: the data-collection question and settings, the report upload, the `data` command, "N playing now" and the official server's player count, the sponsor banner and card (Sculk), the sidebar promotion and the sponsor prompts.
 
-- The data-collection question, its settings, the report upload module and the `data` command.
-- "N playing now" and the official server's player count.
-- The sponsor banner and card (Sculk), the sidebar promotion and the sponsor/patch-notes prompts.
+Turned off:
+
+- **Cosmetics** (upstream's newer feature: capes, emotes, the launcher's Wardrobe and Shop). With them on, a signed-in account tells upstream's cosmetics service at start and every hour that it plays Horizon ("Show me as a Horizon player", on by default upstream), and the launcher asks that service for its shop every half hour. Here they are off, and nothing contacts the service. `HORIZON_COSMETICS=1` turns them on for a run, if you want them.
+- **Upstream's GitHub mirror** (on playhorizon.dev), which upstream's launcher falls back to when GitHub rate-limits it. Never asked here; `HORIZON_GITHUB_MIRROR` names one of your own.
 - Polling the release list at startup and every so often, and fetching `links.json` from the internet.
-- Self-update and automatic game updates, so an upstream build never silently replaces this one.
-- Hardware probing and memory sampling in ordinary sessions (a benchmark you start still measures, locally).
-- Every game it launches gets `HORIZON_TELEMETRY_URL=off` and `HORIZON_NO_HEARTBEAT=1`, after per-instance overrides, so even an unmodified upstream build stays silent.
+- Updating installed mods by itself when the launcher opens (upstream: on). Settings has the switch.
+- Self-update and automatic game updates from releases, so an upstream build never silently replaces this one.
+- Discord Rich Presence ("Playing Horizon" on your profile) is off by default; turn it on in Horizon Settings › Extras.
+
+Every game the launcher starts also gets `HORIZON_TELEMETRY_URL=off` and `HORIZON_NO_HEARTBEAT=1`, after per-instance overrides, so even an unmodified upstream build you import stays silent.
+
+`launcher/tests/clean_privacy.rs` fails if a telemetry host, endpoint or crate comes back, or cosmetics turn on by default. Upstream's own address check (`python3 tools/check_addresses.py`) lists every built-in outside address; none is a telemetry, sponsor or official-server address.
 
 ## Exploit Preventer (on by default)
 
 A switch on the Horizon Settings page (`exploitPreventer` in `horizon-extras.txt`). With it on, a server learns what an unmodified vanilla client would tell it, and nothing else:
 
 - **Sign translation exploit** (MC-265322, the fix NikOverflow's [ExploitPreventer](https://github.com/NikOverflow/ExploitPreventer) makes for the Java game). A server can put translation keys and key binds on a sign or an item's name, then read back what the client resolved through the sign editor or the anvil's rename box. Those lines now resolve only from vanilla's own strings and your resource packs': Horizon's and mods' strings come back as their keys, as from a vanilla client. A `keybind` component names vanilla's default key for a vanilla key mapping (never your own binding), and anything else comes back as its name.
-- **Brand:** the client says `vanilla` in `minecraft:brand` instead of `horizon`, and so does a LAN world it hosts.
+- **Brand:** upstream's client now says `vanilla` first and answers `horizon` to any server that says `horizon` itself, so any server can still ask. With the switch on the client never answers `horizon`, and a LAN world it hosts says `vanilla` too.
 - **Local requests through resource packs:** a remote server's resource pack (and every redirect, and any DNS name) may not connect to this computer or its local network: loopback, private and link-local ranges, IPv6 unique-local, 100.64.0.0/10 (Tailscale and carrier NAT). The check is in the resolver, and the download connects only to the addresses that check passed, so nothing connects before it and a second DNS answer can't swap in a local one. A server counts as on your own computer or network (and may then use local URLs) only by the address the game's connection actually reached, never by looking its name up again: otherwise a DNS name answering a public address to the game and a local one to the check (DNS rebinding), or an SRV record sending the game elsewhere than the name's own address, would lift the limit.
 - **Fingerprinting through the pack cache:** each account downloads server packs into its own `downloads/<account UUID>/`, so a server can't recognise you across accounts by what is already cached.
 
-Also changed: Discord Rich Presence ("Playing Horizon" on your profile) is off by default; turn it on in Horizon Settings.
-
-With the switch on, Horizon-only features that look at the brand don't see a Horizon client: a Horizon LAN host treats you as vanilla (no native-mod messages, no quiet commands from it), and a host with "Horizon clients only" turns you away. Turn the switch off for those.
+With the switch on, Horizon-only features that look at the brand don't see a Horizon client: a Horizon server or LAN host treats you as vanilla (none of its protocol extensions, no native-mod messages, no quiet commands from it), and a host with "Horizon clients only" turns you away. Turn the switch off for those.
 
 Not covered yet, so a server can still tell Horizon from vanilla in these ways:
 
@@ -46,13 +50,13 @@ Not covered yet, so a server can still tell Horizon from vanilla in these ways:
 - Plugin channels a mod registers on purpose (as with the Java mod, these are left alone).
 - Saved worlds record `horizon` among their server brands in `level.dat`.
 
+## Also fixed here
+
+- A resource pack with model or texture files whose names are not valid identifiers (capitals, spaces) no longer fails every item model: those files are skipped with a warning, as vanilla does.
+
 ## What still uses the network
 
-Only what you use: Microsoft/Xbox sign-in, Mojang assets and Java downloads, multiplayer, skins, mod registries and their CDNs, release browsing when you open it, log sharing to mclo.gs when you click it, and optional Tailscale/friends networking. Java mods and other programs you run have their own network behaviour; this fork is not a firewall.
-
-## Not changed yet
-
-The launcher's manual release downloads and `horizon-server update` still use upstream's repository (`horizon-rust/horizon`). They install upstream's code, not this fork's. The launcher still starts those builds with telemetry turned off (above).
+Only what you use: Microsoft/Xbox sign-in, Mojang assets and Java downloads, multiplayer (the launcher's server list asks the servers you listed for their player counts when it opens, as the game's does), skins, mod registries and their CDNs (the mod browser reads upstream's mod index on GitHub and playhorizon.dev when you open it), Play with Friends (public STUN servers and optional Tailscale), Update (GitHub, this repository), log sharing to mclo.gs and performance-capture sharing to playhorizon.dev when you click them. Java mods and other programs you run have their own network behaviour; this fork is not a firewall.
 
 ## Updating (from source)
 
@@ -63,15 +67,19 @@ The launcher's **Versions** page has a **Horizon Clean** row with an **Update** 
 3. Installs it as its own version, `clean-<commit>`, reuses the Minecraft files another installed version already prepared, and selects it. Instances that played a clean build move to it; the one before stays for going back, older ones are removed.
 4. When the launcher itself was built from another commit, compiles the launcher from the same snapshot and puts it in place of the running one; start the launcher again to use it.
 
-Settings has "Install new versions automatically" (off by default): when on, this runs every time the launcher opens.
+"Install new versions automatically" (Versions and Settings, off by default): when on, this runs every time the launcher opens.
 
-Version labels say what you run: the launcher shows `<upstream launcher it is based on>-clean+<commit>` (for example `0.2.33-clean+abc1234`), Update's games are `clean-<12-digit commit>`, a packaged build is `clean-<7-digit commit>`. `CLEAN_VERSION` records the upstream commit and launcher version this fork is based on. Agents and contributors: read [FORK-AGENTS.md](FORK-AGENTS.md).
+Version labels say what you run: the launcher shows `<upstream launcher it is based on>-clean+<commit>` (for example `0.2.63-clean+abc1234`), Update's games are `clean-<12-digit commit>`, a packaged build is `clean-<7-digit commit>`. Agents and contributors: read [FORK-AGENTS.md](FORK-AGENTS.md).
 
-The computer still needs a C compiler and the ALSA and udev headers (see Build). Native mods build on this repository's code too, on the clean build an instance plays; mods made for a newer upstream Nightly than this fork's base may not apply until this fork catches up.
+The launcher's release list, `horizon-server update` and native mods' source all point at this repository, which publishes no release: nothing installs upstream's builds unless you import one yourself.
+
+The computer still needs a C compiler and the ALSA and udev headers (see Build). Native mods build on this repository's code too, on the clean build an instance plays; mods made for a newer upstream than this fork's base may not apply until this fork catches up.
+
+Horizon Clean's own texts in the launcher (the Update row and its messages) are in English only: upstream's launcher now has 86 languages.
 
 ## Build (Linux x86-64)
 
-You need Rust stable (1.85 or newer), Python 3.10+, JDK 25 (for preparing the game's files from your Minecraft), a C compiler, and the ALSA and udev headers (`libasound2-dev libudev-dev` on Debian/Ubuntu, `alsa-lib systemd-libs` on Arch).
+You need Rust stable (1.95 or newer), Python 3.10+, JDK 25 (for preparing the game's files from your Minecraft), a C compiler, and the ALSA and udev headers (`libasound2-dev libudev-dev` on Debian/Ubuntu, `alsa-lib systemd-libs` on Arch).
 
 ```sh
 git clone https://github.com/YKKULTRA/horizon-clean
@@ -85,23 +93,28 @@ bash PACKAGE_CLEAN.sh    # a portable folder in ../dist/horizon-clean
 
 `run-clean` keeps accounts, settings, saves and prepared files in its own `userdata/` folder. It imports nothing from other launchers and installs no menu entry or service.
 
-Sign-in uses Horizon's own public Microsoft app ID (configuration, not a secret). Set `HORIZON_MSA_CLIENT_ID` to use an Azure app of your own. Microsoft sign-in has not been tested on this fork yet.
+### Microsoft sign-in
+
+`CLEAN_BUILD.sh` builds the launcher with Horizon's own Microsoft app ID unless `HORIZON_MSA_CLIENT_ID` names another. Upstream's `docs/forking.md` now says that ID is for Horizon's own builds only: forks should register their own Azure app and get Mojang's approval for it, and upstream may rotate or revoke its ID, which would stop sign-in in builds that use it. Set `HORIZON_MSA_CLIENT_ID` to an app of your own to be independent of that.
 
 ## Verification
 
-On Linux x86-64 with this source:
+On Linux x86-64 with this source (the merge of upstream `441f49d`):
 
-- `cargo test --locked -p horizon-telemetry`: 36 passed, 1 ignored (upstream's).
-- `cargo test --locked --release --lib --bins --tests` in `launcher/`: 430 passed, 3 ignored (upstream's).
-- Clippy with warnings denied on `horizon-telemetry` and the launcher.
-- The game, `horizon-ctl`, `horizon-prepare` and `horizon-server` build, and each starts.
-- Privacy regression tests (`crates/horizon-telemetry/tests/consent_gating.rs`, `launcher/tests/clean_privacy.rs`) bind a real local listener and call every former telemetry transport with an explicit URL and all-enabled legacy consent: no connection is made.
+- Both workspaces compile with every target and no warning; Clippy with warnings denied passes on the launcher and on the game crates this fork touches.
+- Launcher: 671 unit tests, 118 of the program's and 10 integration tests pass, 7 ignored (upstream's and this fork's lang tool). They include the tripwire in `launcher/tests/clean_privacy.rs`.
+- Game: `horizon-client-lib` 2,800 passed, `horizon-client` 1,419 passed (636 ignored: upstream's, they need prepared Minecraft files), the smaller crates this fork touches all pass. `horizon-client-render`: 2,272 passed and 5 failed: two crash-report tests that only pass in a build with debug info (all 11 crash tests pass in one), and three GPU tests (HDR menu blur, two of frame generation) whose results were just outside their tolerance on the Intel integrated GPU they ran on, in code this fork does not change. They were not re-run on upstream's own source.
+- Upstream's layer check and address check pass; the address check lists 67 built-in hosts, none of them a telemetry, sponsor, mirror or official-server address.
+- The built game and launcher programs contain no telemetry host, `/v1/live`, `/v1/batch`, official-server or partner address (a search of their strings).
+- `CLEAN_BUILD.sh` passes end to end: the tests and lints above, the game, `horizon-ctl`, `horizon-prepare` and `horizon-server` build, and each starts.
 
-This is not a full security audit or a gameplay test. Sign-in, the first preparation of Minecraft's files, rendering and joining a server have not been exercised yet.
+Not exercised after this merge: the game's window and gameplay, Microsoft sign-in, the first preparation of Minecraft's files, joining a server.
+
+This is not a full security audit or a gameplay test.
 
 ## Upstream
 
-Syncing with upstream happens by hand: `main` is rebased onto a newer upstream commit, then the privacy tests run again before it is pushed.
+Syncing with upstream happens by hand, when the owner asks: upstream's `main` is merged into a branch, this fork's changes are kept, the checks above run again, and only then does it reach `main` ([FORK-AGENTS.md](FORK-AGENTS.md) has the steps).
 
 ## License
 

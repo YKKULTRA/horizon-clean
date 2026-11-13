@@ -23,12 +23,15 @@ pub const BRANCH: &str = "main";
 const PREFIX: &str = "clean-";
 /// In a version folder Update made: what it was built from.
 pub const RECORD: &str = "horizon-clean.json";
-/// The programs of a release folder, built together (game-build.yml).
-const PROGRAMS: [(&str, &str); 4] = [
-    ("horizon-client", "horizon-client"),
-    ("horizon-client", "horizon-ctl"),
-    ("horizon-prepare", "horizon-prepare"),
-    ("horizon-server", "horizon-server"),
+/// The programs of a release folder: (the crate, its program, the name it is installed under).
+/// As upstream's releases build them (game-build.yml): the game is `horizon-official`, the
+/// platform's game with this fork's in-game parts plugged in, known to the launcher and players
+/// as `horizon-client`.
+const PROGRAMS: [(&str, &str, &str); 4] = [
+    ("horizon-official", "horizon-official", "horizon-client"),
+    ("horizon-client-lib", "horizon-ctl", "horizon-ctl"),
+    ("horizon-prepare", "horizon-prepare", "horizon-prepare"),
+    ("horizon-server", "horizon-server", "horizon-server"),
 ];
 /// The sources a release folder takes beside the programs (xtask's `ARCHIVED`), and the notices.
 const ARCHIVED: [&str; 6] = [
@@ -259,9 +262,12 @@ fn build_game(
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
     let built = target.join(profile.name());
-    for (_, program) in PROGRAMS {
-        let file = format!("{program}{}", std::env::consts::EXE_SUFFIX);
-        copy_program(&built.join(&file), &folder.join(&file))?;
+    for (_, program, installed) in PROGRAMS {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        copy_program(
+            &built.join(format!("{program}{suffix}")),
+            &folder.join(format!("{installed}{suffix}")),
+        )?;
     }
     for path in ARCHIVED {
         let from = stage.join(path);
@@ -340,7 +346,7 @@ fn compile(
         .env("CARGO_TERM_PROGRESS_WIDTH", "100");
     cmd.args(["--locked", "--profile", profile.name()]);
     let mut package = "";
-    for (crate_name, program) in PROGRAMS {
+    for (crate_name, program, _) in PROGRAMS {
         if crate_name != package {
             cmd.args(["-p", crate_name]);
             package = crate_name;
@@ -366,7 +372,7 @@ fn copy_program(from: &Path, to: &Path) -> Result<(), String> {
 fn follow(version: &str) -> Result<(), String> {
     let mut settings = backend::Settings::load();
     settings.selected = Some(version.to_owned());
-    settings.save();
+    settings.save()?;
     for instance in instances::list() {
         if instance
             .version
@@ -489,6 +495,7 @@ mod tests {
     fn the_build_compiles_the_release_folders_programs() {
         let rust = rust_toolchain::Toolchain {
             dir: std::path::PathBuf::from("/rust"),
+            host: rust_toolchain::host().expect("a host the launcher builds on"),
         };
         let cmd = compile(
             &rust,
@@ -504,7 +511,7 @@ mod tests {
         assert!(
             line.ends_with(
                 "build --manifest-path /stage/Cargo.toml --locked --profile release \
-                 -p horizon-client --bin horizon-client --bin horizon-ctl \
+                 -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl \
                  -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server"
             ),
             "{line}"

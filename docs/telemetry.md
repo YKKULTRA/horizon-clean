@@ -7,7 +7,7 @@ is collected, queued or sent.
 
 What remains is local only:
 
-- `crates/horizon-hardware`: the hardware probes (OS, CPU, memory, drive, GPU memory) that a
+- `crates/horizon-system`: the hardware probes (OS, CPU, memory, drive, GPU memory) that a
   benchmark you start writes into its local report.
 - Crash reports, written as files on your computer and never uploaded.
 

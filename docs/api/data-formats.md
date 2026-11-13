@@ -8,8 +8,8 @@ and worlds. Each entry names its version field, its documentation and its level 
 | Format | Where | Version | Level | Documented in |
 | --- | --- | --- | --- | --- |
 | Benchmark report | the benchmark's output, the local log | `"format": "horizon-benchmark-report"`, `"version": 1` | stable | [benchmark-report.md](../benchmark-report.md) |
-| Content mod package | `.hmod`: a zip with `horizon-mod.toml`, `assets/`, `data/` | the manifest's `api` | preview | [mods.md](../mods.md#the-manifest), [mod-index.md](mod-index.md) |
-| Native mod package | `.hnmod`: a zip with `horizon-native.json` and the bundle's `.rs` and `.toml` files | `schema` | experimental | [native-mods.md](../native-mods.md) |
+| Content mod package | `.hmod`: a zip with `horizon-mod.toml`, `assets/`, `data/` | the manifest's `api` | preview | [mod-files.md](mod-files.md), [mods.md](../mods.md#the-manifest), [mod-index.md](mod-index.md) |
+| Native mod package | `.hnmod`, or a `.hmod` with native code: a zip with `horizon-native.json` and the bundle's `.rs` and `.toml` files | `schema` | experimental | [mod-files.md](mod-files.md), [native-mods.md](../native-mods.md) |
 | Mods turned on | `horizon-mods.txt` | none | preview | [mods.md](../mods.md#playing-with-mods) |
 | Horizon settings | `horizon-graphics.txt`, `horizon-extras.txt` (`key:value`, as `options.txt`) | none: unknown keys fall back to defaults | preview | [graphics.md](../graphics.md), [extras.md](../extras.md#options-storage) |
 | Server settings | `server.toml` | its keys | stable | [server-reference.md](server-reference.md) |
@@ -38,3 +38,5 @@ Worlds are vanilla's format, so any tool that reads a 26.3 world reads a Horizon
 
 - Benchmark report version 1. (Horizon Clean: the telemetry batch and consent formats are gone.)
 - Content mods can declare mob effects in `data/<id>/horizon/mob_effect/<name>.json` (`category`, `color`).
+- Content mods can declare fluids in `data/<id>/horizon/fluid/<name>.json` (`template`, NeoForge's `FluidType` numbers,
+  `bucket`, `block`, `still`, `flowing`, `overlay`, `tint`).

@@ -165,9 +165,10 @@ fn the_system_language_is_the_first_one_the_launcher_has() {
     assert_eq!(Language::parse("tr_TR.UTF-8"), Some(Language::Turkish));
     assert_eq!(Language::parse("pl_PL.UTF-8"), Some(Language::Polish));
     assert_eq!(Language::pick(["fr-CH", "en-US"]), Language::French);
-    assert_eq!(Language::pick(["it-IT", "ru_RU.UTF-8"]), Language::Russian);
-    assert_eq!(Language::pick(["it-IT", "zh-Hans-CN"]), Language::Chinese);
-    assert_eq!(Language::pick(["it-IT", "ja"]), Language::Japanese);
+    assert_eq!(Language::pick(["it-IT", "ja"]), Language::Italian);
+    assert_eq!(Language::pick(["tlh", "ru_RU.UTF-8"]), Language::Russian);
+    assert_eq!(Language::pick(["tlh", "zh-Hans-CN"]), Language::Chinese);
+    assert_eq!(Language::pick(["tlh", "ja"]), Language::Japanese);
     assert_eq!(Language::pick(["de-CH", "ru_RU.UTF-8"]), Language::German);
     assert_eq!(Language::pick(["de-DE", "ja"]), Language::German);
     assert_eq!(Language::pick(["de-DE", "zh-Hans-CN"]), Language::German);
@@ -176,7 +177,7 @@ fn the_system_language_is_the_first_one_the_launcher_has() {
         Language::pick(["pt-BR", "en-US"]),
         Language::PortugueseBrazil
     );
-    assert_eq!(Language::pick(["ko", "it-IT"]), Language::English);
+    assert_eq!(Language::pick(["ko", "it-IT"]), Language::Korean);
     assert_eq!(Language::pick(["uk-UA", "ru-RU"]), Language::Ukrainian);
     assert_eq!(Language::parse("uk_UA.UTF-8"), Some(Language::Ukrainian));
     assert_eq!(
@@ -184,7 +185,10 @@ fn the_system_language_is_the_first_one_the_launcher_has() {
         Some(Language::PortugueseBrazil)
     );
     assert_eq!(Language::parse("pt-BR"), Some(Language::PortugueseBrazil));
-    assert_eq!(Language::parse("pt-PT"), None); // Explicit check: pt-PT won't alias pt-BR
+    assert_eq!(Language::parse("pt-PT"), Some(Language::Portuguese)); // European Portuguese now has its own table
+    assert_eq!(Language::parse("it_IT.UTF-8"), Some(Language::Italian));
+    assert_eq!(Language::pick(["nb-NO", "en-US"]), Language::Norwegian);
+    assert_eq!(Language::parse("nn_NO.UTF-8"), Some(Language::Norwegian));
     assert_eq!(Language::pick([]), Language::English);
     assert_eq!(Language::parse("FR"), Some(Language::French));
     assert_eq!(Language::parse("french"), None);
@@ -230,4 +234,47 @@ fn polish_entries_are_valid_and_keep_placeholders() {
         assert!(!said.trim().is_empty(), "empty Polish string: {en:?}");
         assert_eq!(holes(en), holes(said), "Polish: {en:?}");
     }
+}
+
+/// Horizon Clean: after a merge from upstream, takes out of every lang file the strings this
+/// fork's launcher no longer has (the sponsor, data collection, the official server...), so the
+/// tests above pass on upstream's files again. The files keep upstream's order and lines:
+/// `HORIZON_CLEAN_PRUNE_LANG=1 cargo test --release --lib prune_lang_files -- --ignored`.
+#[test]
+#[ignore = "rewrites launcher/lang/*.json: run it by hand after a merge from upstream"]
+fn prune_lang_files() {
+    if std::env::var_os("HORIZON_CLEAN_PRUNE_LANG").is_none() {
+        return;
+    }
+    let (_, all) = strings();
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("lang");
+    let mut removed = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let table: HashMap<String, String> = serde_json::from_str(&text).unwrap();
+        // One `"English": "said",` a line between the braces.
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"{"), "{}", path.display());
+        assert_eq!(lines.last(), Some(&"}"), "{}", path.display());
+        let entries = &lines[1..lines.len() - 1];
+        assert_eq!(entries.len(), table.len(), "{}", path.display());
+        let kept: Vec<&str> = entries
+            .iter()
+            .map(|line| line.trim_end().trim_end_matches(','))
+            .filter(|line| {
+                let one: HashMap<String, String> =
+                    serde_json::from_str(&format!("{{{line}}}")).unwrap();
+                one.keys().all(|key| all.contains(key))
+            })
+            .collect();
+        removed += entries.len() - kept.len();
+        if kept.len() != entries.len() {
+            std::fs::write(&path, format!("{{\n{}\n}}\n", kept.join(",\n"))).unwrap();
+        }
+    }
+    println!("removed {removed} lines");
 }

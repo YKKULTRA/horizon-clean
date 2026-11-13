@@ -26,14 +26,17 @@ if [[ -n "${HORIZON_BUILD_WAIT_CMD:-}" ]]; then
     done
 fi
 printf '\n=== hardware probes and benchmark report ===\n'
-cargo test --locked -p horizon-hardware -p horizon-bench
+cargo test --locked -p horizon-system -p horizon-bench
 printf '\n=== launcher build and tests (the privacy tripwire is launcher/tests/clean_privacy.rs) ===\n'
 (cd launcher && cargo test --locked --release --lib --bins --tests)
 printf '\n=== lints ===\n'
-cargo clippy --locked -p horizon-hardware -p horizon-bench --all-targets -- -D warnings
+cargo clippy --locked -p horizon-system -p horizon-bench --all-targets -- -D warnings
 (cd launcher && cargo clippy --locked --release --lib --bins --tests -- -D warnings)
 printf '\n=== game build ===\n'
-cargo build --locked --profile fast -p horizon-client --bin horizon-client --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+# As upstream's releases: the game is horizon-official (the platform's game with this fork's in-game
+# parts plugged in), which the launcher and players know as horizon-client.
+cargo build --locked --profile fast -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+cp -f target/fast/horizon-official target/fast/horizon-client
 printf '\n=== executable smoke checks ===\n'
 launcher/target/release/horizon-launcher --version
 target/fast/horizon-client --help > "$state/client-help.txt"

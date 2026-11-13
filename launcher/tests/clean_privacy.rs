@@ -20,6 +20,12 @@ fn no_source_reaches_telemetry() {
         ["horizon", "_telemetry"].concat(),
         ["horizon", "-telemetry"].concat(),
         ["heartbeat", "::start"].concat(),
+        // Upstream's later crates for the same things: the ping, and the official server it adds
+        // to the server list.
+        ["horizon", "_heartbeat"].concat(),
+        ["horizon", "-heartbeat"].concat(),
+        ["horizon", "_official_servers"].concat(),
+        ["horizon", "-official-servers"].concat(),
     ];
     let mut files = Vec::new();
     for dir in ["launcher/src", "launcher/tests", "crates"] {
@@ -47,6 +53,12 @@ fn no_source_reaches_telemetry() {
         .exists());
     assert!(!repo
         .join(["crates/horizon", "-telemetry-server"].concat())
+        .exists());
+    assert!(!repo
+        .join(["crates/horizon", "-heartbeat"].concat())
+        .exists());
+    assert!(!repo
+        .join(["crates/horizon", "-official-servers"].concat())
         .exists());
 }
 
@@ -115,6 +127,7 @@ fn upstream_updates_and_server_promotion_stay_disabled() {
         name: "test".into(),
         body: String::new(),
         date: String::new(),
+        time: String::new(),
         asset: Some(("http://127.0.0.1:9/should-not-fetch".into(), 0)),
         prerelease: false,
         nightly: None,
@@ -122,6 +135,9 @@ fn upstream_updates_and_server_promotion_stay_disabled() {
     let error = backend::self_update(&release, |_| panic!("no update may start")).unwrap_err();
     assert!(error.contains("disabled"));
     assert!(!backend::Settings::parse(r#"{"install_new_versions":true}"#).auto_install());
+    // Cosmetics (the hourly "Horizon player" presence, the Wardrobe and the Shop) stay off unless
+    // a run asks for them.
+    const { assert!(!horizon_cosmetics::ON_BY_DEFAULT) };
     // The sidebar's links are the only ones: no sponsor, no server to promote.
     let links = serde_json::to_value(backend::links()).unwrap();
     let keys: Vec<&String> = links.as_object().unwrap().keys().collect();

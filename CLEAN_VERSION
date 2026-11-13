@@ -1,4 +1,4 @@
 # Horizon Clean: the upstream Horizon this fork is based on. A sync with upstream updates both.
 # Read by CLEAN_BUILD.sh, PACKAGE_CLEAN.sh and the launcher's Update (launcher/src/clean_update.rs).
-upstream_commit=4aa6854a886183440256f4f4a4a9d1ed853227a1
-upstream_launcher=0.2.33
+upstream_commit=441f49d57e344bd56b90fd4af5c4e443ff3937c9
+upstream_launcher=0.2.63

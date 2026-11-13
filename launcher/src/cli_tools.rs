@@ -17,6 +17,8 @@ const NOT_TOOLS: &[&str] = &[
     "native-build",
     // Horizon Clean's Update from source compiles and installs a new game: the player's button.
     "update-clean",
+    // It installs a program nothing signed: the player's decision.
+    "import-build",
     // They install native code nobody reviewed, and say it first: the player's decision.
     "mods add-github",
     "mods update-github",

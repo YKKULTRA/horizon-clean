@@ -37,6 +37,7 @@ impl Launcher {
             what.push(format!(
                 "Horizon {}",
                 horizon_launcher::nightly::label(tag)
+                    .or_else(|| horizon_launcher::build_import::label(tag))
                     .unwrap_or_else(|| tag.trim_start_matches('v').to_string())
             ));
         }
@@ -169,14 +170,14 @@ impl Launcher {
             PlayPress::Nothing => play = disabled(play),
             PlayPress::Play => {
                 play = play.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.picker_open = false;
+                    this.picker.open = false;
                     this.play();
                     cx.notify();
                 }))
             }
             PlayPress::PrepareThenPlay => {
                 play = play.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.picker_open = false;
+                    this.picker.open = false;
                     this.play_when_prepared = this.selected().cloned();
                     this.prepare(backend::MinecraftFrom::Install);
                     cx.notify();
@@ -205,7 +206,7 @@ impl Launcher {
                     .child(label(tr("Folder").to_string()))
                     .on_click(move |_, _, cx| {
                         let _ = std::fs::create_dir_all(&home);
-                        cx.open_with_system(&home);
+                        crate::glass_toast::open(cx, &home);
                     })
             }))
     }
@@ -235,7 +236,7 @@ impl Launcher {
             .flex_none()
             .flex_col()
             .gap(px(8.))
-            .w(px(320.))
+            .w(px(360.))
             .p(px(20.));
         if let Some(line) = summary {
             card = card
@@ -246,6 +247,7 @@ impl Launcher {
                         .font_weight(FontWeight::BOLD)
                         .child(
                             horizon_launcher::nightly::label(tag)
+                                .or_else(|| horizon_launcher::build_import::label(tag))
                                 .unwrap_or_else(|| tag.trim_start_matches('v').to_string()),
                         ),
                 )
