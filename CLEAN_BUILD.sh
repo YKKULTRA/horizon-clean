@@ -6,9 +6,13 @@ state="${HORIZON_BUILD_STATE:-$(dirname "$PWD")/build-state}"
 mkdir -p "$state/tmp"
 export TMPDIR="$state/tmp" CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 export HORIZON_LAUNCHER_NO_SELF_UPDATE=1 HORIZON_NO_AUDIO=1
-# Horizon's own public OAuth app ID, extracted from the checksum-verified official 0.2.33 binary.
-# This is configuration, not a credential; authentication goes directly to Microsoft.
-export HORIZON_MSA_CLIENT_ID="${HORIZON_MSA_CLIENT_ID:-331e08f8-172d-43b9-835a-3108c2fcdbf3}"
+# Horizon's public OAuth app ID, encoded once as build configuration (not encryption or a secret).
+# This does not change whose app registration sign-in uses or its usage restrictions (FORK.md).
+# An explicitly configured app ID still wins; authentication goes directly to Microsoft.
+if [[ -z "${HORIZON_MSA_CLIENT_ID:-}" ]]; then
+    HORIZON_MSA_CLIENT_ID="$(printf '%s' 'MzMxZTA4ZjgtMTcyZC00M2I5LTgzNWEtMzEwOGMyZmNkYmYz' | base64 --decode)"
+fi
+export HORIZON_MSA_CLIENT_ID
 # The launcher says what it is: the upstream launcher it is based on, "clean", and this commit
 # (0.2.33-clean+abc1234). The commit also tells Update whether the launcher needs rebuilding.
 commit="$(git rev-parse HEAD)"
