@@ -1,5 +1,5 @@
 //! Native mods (docs/native-mods.md): mixin bundles that
-//! levzzz5154's horizon-mixins (MIT, <https://github.com/horizon-rust/horizon-mixins>) applies to
+//! levzzz5154's horizon-mixins (MIT; Horizon Clean's copy, <https://github.com/YKKULTRA/horizon-mixins>) applies to
 //! Horizon's source, which the launcher then compiles into a game of its own with its portable Rust
 //! ([`rust_toolchain`]). Unlike `.hmod` mods they are not sandboxed: their code runs with the
 //! player's rights.
@@ -43,8 +43,10 @@ use source::{
 pub use isolate::LeftOut;
 
 const PREFIX: &str = "native-";
-/// horizon-mixins, for bundles that don't name the revision they were tested with.
-const MIXINS_GIT: &str = "https://github.com/horizon-rust/horizon-mixins";
+/// Horizon Clean's copy of horizon-mixins, never Horizon's own GitHub (FORK-AGENTS.md), and below
+/// the revision for bundles that don't name the one they were tested with.
+const MIXINS_REPO: &str = "YKKULTRA/horizon-mixins";
+const MIXINS_GIT: &str = "https://github.com/YKKULTRA/horizon-mixins";
 pub const MIXINS_REV: &str = "5a64af938ec86b00d53d16a408aabc0038fb3e57";
 /// The features of the release's own game (game-build.yml).
 const FEATURES: &str = "horizon-client/mods";
@@ -2299,7 +2301,7 @@ fn pipeline(
         |b| b.mixins.as_ref(),
         || Ok(MIXINS_REV.into()),
         Some(MIXINS_REV),
-        |r| committed("horizon-rust/horizon-mixins", r),
+        |r| committed(MIXINS_REPO, r),
     )?;
     let version = version_for(
         &revision,
