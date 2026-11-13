@@ -37,13 +37,6 @@ pub(in crate::game) struct Emotes {
 }
 
 impl Emotes {
-    /// The emote to tell the service about, while it plays: its id and whether it loops.
-    pub(in crate::game) fn sending(&self) -> Option<(&str, bool)> {
-        let p = self.playing.as_ref().filter(|p| p.stop.is_none())?;
-        let looping = p.item.emote.as_ref().is_some_and(|e| e.looping);
-        Some((&p.item.id, looping))
-    }
-
     /// When the emote that pulled the camera back started (the own model's age), while it plays.
     pub(in crate::game) fn pull(&self) -> Option<f32> {
         self.camera_from.and(self.playing.as_ref()).map(|p| p.start)

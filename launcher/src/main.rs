@@ -328,12 +328,6 @@ struct Launcher {
     wardrobe_reload: bool,
     /// The Shop page's basket and choices (`wardrobe_page/shop.rs`).
     shop: wardrobe_page::Shop,
-    /// The cosmetics service's last word on the founder set's window (`GET /v1/shop`): whether
-    /// the top bar has the Wardrobe page with cosmetics off (`wardrobe_shown`).
-    shop_status: Option<horizon_launcher::wardrobe::Claim>,
-    /// The selected account's own answer on it from its last Wardrobe visit, kept on disk (a
-    /// preview the service grants it, its claim).
-    shop_kept: Option<horizon_launcher::wardrobe::Claim>,
     /// Work the look out again on the next frame (a launcher theme put on or taken off).
     restyle: bool,
     /// Why the last picture for Home's background was refused.
@@ -622,8 +616,6 @@ impl Launcher {
             wardrobe_marks: Default::default(),
             wardrobe_reload: false,
             shop: Default::default(),
-            shop_status: None,
-            shop_kept: None,
             // The first draw takes the launcher theme from Settings.
             restyle: true,
             background_error: None,
@@ -761,11 +753,6 @@ impl Launcher {
         this.load_auth_statuses(true);
         this.releases = Load::Ready(backend::local_releases());
         this.mods_auto_update();
-        // Horizon Clean: the cosmetics service is asked for its shop only with cosmetics turned
-        // on for this run (`HORIZON_COSMETICS=1`).
-        if horizon_cosmetics::enabled() {
-            this.watch_shop(cx);
-        }
         // Horizon Clean: only when the player turned on automatic updates.
         if this.settings.auto_update_clean() {
             this.update_clean();

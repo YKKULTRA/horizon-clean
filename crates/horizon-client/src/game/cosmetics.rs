@@ -3,9 +3,10 @@
 //! from the cosmetics service by UUID (`horizon_cosmetics::Cosmetics`, its own thread); this file
 //! puts the items on the avatar's bones, on the GPU skin path when the renderer takes it.
 //!
-//! Other players' cosmetics show by default only to an account that owns one (asked of the
-//! service once a run, `OwnerCheck`): anyone else sees a vanilla game and the game asks nothing
-//! about other players, until the player chooses otherwise in the settings.
+//! Horizon Clean: other players' cosmetics show for everyone until the player chooses otherwise,
+//! and the game never signs in to the service by itself: no ownership check, no "Show me as a
+//! Horizon player" presence, no broadcast of the player's emotes (they play on this screen only).
+//! It signs in only when the player opens the emote wheel or changes "My cosmetics".
 
 pub(super) mod emote_wheel;
 pub(super) mod emotes;
@@ -37,38 +38,6 @@ pub(super) struct Cosmetics {
     wheel: emote_wheel::Wheel,
 }
 
-/// The emote the player plays, told to the service: the last wish sent (`Some(None)`: stopped),
-/// the wish waiting, the request on its way, and the session kept for it.
-#[derive(Default)]
-struct EmoteOut {
-    sent: Option<Option<String>>,
-    /// When a looping emote is said again (`/v1/emote` keeps one a minute).
-    again: Option<Instant>,
-    sending: Option<Receiver<Result<(), String>>>,
-    retry: Option<(Instant, Duration)>,
-    kept: Arc<std::sync::Mutex<horizon_cosmetics::account::Kept>>,
-}
-
-/// Tells the service the player plays `emote` (`None`: stopped).
-fn send_emote(
-    kept: &std::sync::Mutex<horizon_cosmetics::account::Kept>,
-    emote: Option<&str>,
-) -> Result<(), String> {
-    let Some(session) = horizon_client::auth::current() else {
-        return Ok(());
-    };
-    let mut kept = kept
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    horizon_cosmetics::account::play_emote(
-        &mut kept,
-        &http(),
-        &session.name,
-        |id| horizon_client::auth::join_server(&session, id).map_err(|e| format!("{e:?}")),
-        emote,
-    )
-}
-
 /// The emotes the signed-in account owns, for the wheel (none signed in: none).
 fn load_owned_emotes(
     kept: &std::sync::Mutex<horizon_cosmetics::account::Kept>,
@@ -87,19 +56,6 @@ fn load_owned_emotes(
         |id| horizon_client::auth::join_server(&session, id).map_err(|e| format!("{e:?}")),
         |path| horizon_cosmetics::Transport::get(&service, path),
     )
-}
-
-/// Whether the signed-in account owns a cosmetic: the answer kept from the last run first
-/// (`prefs::owned`), then the service's, asked once a run and retried after a failure like Show my
-/// cosmetics. Not known yet, or no session: not owning.
-#[derive(Default)]
-struct OwnerCheck {
-    started: bool,
-    owns: bool,
-    /// The service answered this run.
-    known: bool,
-    asking: Option<Receiver<Result<bool, String>>>,
-    retry: Option<(Instant, Duration)>,
 }
 
 /// The wait after another failure: 15 s, doubling to 10 minutes.
@@ -121,68 +77,43 @@ fn account() -> Option<(
     Some((session, uuid, std::env::current_dir().ok()?))
 }
 
-/// Asks the service whether the signed-in account owns a cosmetic and keeps the answer in the
-/// game folder. An offline account owns none and asks nothing.
-fn check_owner() -> Result<bool, String> {
-    let Some((session, uuid, home)) = account() else {
-        return Ok(false);
-    };
-    let owns = horizon_cosmetics::account::owns(&http(), &session.name, |id| {
-        horizon_client::auth::join_server(&session, id).map_err(|e| format!("{e:?}"))
-    })?;
-    if let Err(e) = prefs::set_owned(&home, &uuid, owns) {
-        log::warn!("Cosmetics: the ownership answer is not saved: {e}");
-    }
-    Ok(owns)
-}
-
 fn http() -> horizon_cosmetics::Http {
     let api =
         std::env::var("HORIZON_COSMETICS_API").unwrap_or_else(|_| horizon_cosmetics::API.into());
     horizon_cosmetics::Http::new(&api, &format!("Horizon/{}", env!("CARGO_PKG_VERSION")))
 }
 
-/// Sending one of the account's switches: the wish it last looked at, the request on its way,
-/// when to try again after a failure (15 s, doubling to 10 minutes), and when to say an unchanged
-/// wish again.
+/// Sending "My cosmetics" (the account's switch): the wish it last looked at, the request on its
+/// way, and when to try again after a failure (15 s, doubling to 10 minutes).
 #[derive(Default)]
 struct AccountSync {
     wish: Option<bool>,
     sending: Option<Receiver<Result<(), String>>>,
     retry: Option<(Instant, Duration)>,
-    again: Option<Instant>,
 }
 
 impl AccountSync {
-    /// Takes the answer of the request on its way, if it came; `every`: how long a sent `true`
-    /// stands before it is sent again.
-    fn settle(&mut self, every: Option<Duration>) {
+    /// Takes the answer of the request on its way, if it came.
+    fn settle(&mut self) {
         let Some(done) = self.sending.as_ref().and_then(|rx| rx.try_recv().ok()) else {
             return;
         };
         self.sending = None;
         match done {
-            Ok(()) => {
-                self.retry = None;
-                self.again = every
-                    .filter(|_| self.wish == Some(true))
-                    .map(|e| Instant::now() + e);
-            }
+            Ok(()) => self.retry = None,
             Err(_) => self.retry = backoff(self.retry),
         }
     }
 
-    /// Whether `wish` is to be sent now: it changed, a failure's wait is over, or `again` is due.
+    /// Whether `wish` is to be sent now: it changed, or a failure's wait is over.
     fn due(&self, wish: bool) -> bool {
-        let timer = self.retry.map(|(at, _)| at).or(self.again);
-        self.sending.is_none()
-            && (self.wish != Some(wish) || timer.is_some_and(|at| Instant::now() >= at))
+        let waited = self.retry.is_some_and(|(at, _)| Instant::now() >= at);
+        self.sending.is_none() && (self.wish != Some(wish) || waited)
     }
 
     /// Sends `wish` on a thread.
     fn start(&mut self, wish: bool, send: fn(bool) -> Result<(), String>) {
         self.wish = Some(wish);
-        self.again = None;
         let (tx, rx) = channel();
         self.sending = Some(rx);
         std::thread::Builder::new()
@@ -192,21 +123,6 @@ impl AccountSync {
             })
             .ok();
     }
-}
-
-/// Tells the service whether the signed-in account may be shown as a Horizon player (listed: it
-/// plays now). An offline account has nothing to send.
-fn send_listed(listed: bool) -> Result<(), String> {
-    let Some(session) = horizon_client::auth::current() else {
-        return Ok(());
-    };
-    horizon_cosmetics::account::set_listed(
-        &http(),
-        &session.name,
-        |id| horizon_client::auth::join_server(&session, id).map_err(|e| format!("{e:?}")),
-        listed,
-    )
-    .map(|_| ())
 }
 
 /// Makes the service keep `wish` for the signed-in account, unless it already confirmed it
@@ -278,9 +194,6 @@ fn own_uuid(
     }
 }
 
-/// How often a looping emote is said again (the service keeps one a minute).
-const LOOP_AGAIN: Duration = Duration::from_secs(30);
-
 /// The texture in the top-left corner of a skin slot's 64×64 RGBA.
 fn slot_image(item: &Item) -> Vec<u8> {
     let t = &item.texture;
@@ -327,9 +240,9 @@ fn body_top(
         .reduce(f32::max)
 }
 
-/// Whether cosmetics, emotes and the "Horizon player" presence run at all: the `horizon-extras`
-/// feature's gate for all three (docs/forking.md), then `horizon_cosmetics::enabled()`. The game
-/// asks this, never `horizon_cosmetics::enabled()` itself.
+/// Whether cosmetics and emotes run at all: the `horizon-extras` feature's gate for both
+/// (docs/forking.md), then `horizon_cosmetics::enabled()`. The game asks this, never
+/// `horizon_cosmetics::enabled()` itself.
 pub(super) fn enabled() -> bool {
     cfg!(feature = "horizon-extras") && horizon_cosmetics::enabled()
 }
@@ -343,14 +256,10 @@ struct Seat {
     local: bool,
     /// Show my cosmetics on its way to the service.
     mine: AccountSync,
-    /// Show me as a Horizon player: sent at start, on each change and every hour while on.
-    listed: AccountSync,
-    /// Whether the signed-in account owns a cosmetic.
-    owner: OwnerCheck,
     /// Which other players play an emote (`horizon_cosmetics::Feed`), started with the client.
     feed: Option<horizon_cosmetics::Feed>,
-    /// My emote on its way to the service.
-    emote_out: EmoteOut,
+    /// The service's session for the emote wheel's reads (`load_owned_emotes`).
+    wheel_session: Arc<Mutex<horizon_cosmetics::account::Kept>>,
     /// What the game's settings and the player's emote say (`Game::cosmetics_say`).
     said: Said,
     /// Kept between ticks so a tick allocates nothing: the player models in view.
@@ -406,8 +315,6 @@ fn bone(b: horizon_cosmetics::Bone) -> Bone {
 struct Said {
     /// My emote pulled the camera back: when it started (the own model's age).
     pull: Option<f32>,
-    /// My emote while it plays: its id and whether it loops.
-    playing: Option<(String, bool)>,
     /// A folder's first emote, which mannequins play.
     first: Option<Arc<Item>>,
 }
@@ -487,10 +394,9 @@ impl horizon_hooks::Hooks for Hooks {
 }
 
 impl Seat {
-    /// How much of other players' cosmetics shows: the player's choice, else all of it for an
-    /// account that owns a cosmetic and none for any other (a vanilla game).
+    /// How much of other players' cosmetics shows: the player's choice, else all of it.
     fn others(&self) -> Others {
-        Others::effective(self.settings.others, self.owner.owns)
+        Others::effective(self.settings.others)
     }
 
     /// Whether the cosmetics of the player's own model (`own`) or of another player show at all:
@@ -503,8 +409,9 @@ impl Seat {
         }
     }
 
-    /// Once a frame: starts the service's client on first use, asks whether the account owns a
-    /// cosmetic, and tells the service what the account shows.
+    /// Once a frame: starts the service's client on first use, and sends "My cosmetics" when
+    /// the player changed it (one request, retried after a failure). Horizon Clean sends nothing
+    /// else: no ownership check, no presence, no emote.
     fn frame(&mut self) {
         if self.client.is_none() {
             let (client, local) = Cosmetics::client();
@@ -515,96 +422,13 @@ impl Seat {
                 self.feed = Some(horizon_cosmetics::Feed::new(http()));
             }
         }
-        // Item files from a folder (the art, the bench): shown as to an owner, nothing asked.
+        // Item files from a folder (the art, the bench): nothing to tell the service.
         if self.local {
-            self.owner.owns = true;
             return;
         }
-        // Whether the account owns a cosmetic: what the last run learnt, then the service.
-        let o = &mut self.owner;
-        if !o.started {
-            o.started = true;
-            o.owns = account()
-                .is_some_and(|(_, uuid, home)| prefs::owned(&home, &uuid).unwrap_or(false));
-        }
-        if let Some(done) = o.asking.as_ref().and_then(|rx| rx.try_recv().ok()) {
-            o.asking = None;
-            match done {
-                Ok(owns) => (o.owns, o.known, o.retry) = (owns, true, None),
-                Err(_) => o.retry = backoff(o.retry),
-            }
-        }
-        // One sign-in at a time: Mojang keeps one joined server id per account.
-        let due = !o.known && o.retry.is_none_or(|(at, _)| Instant::now() >= at);
-        if due && o.asking.is_none() && self.mine.sending.is_none() && self.listed.sending.is_none()
-        {
-            let (tx, rx) = channel();
-            o.asking = Some(rx);
-            std::thread::Builder::new()
-                .name("Cosmetics account".into())
-                .spawn(move || {
-                    let _ = tx.send(check_owner());
-                })
-                .ok();
-        }
-        // Show my cosmetics: sent once per change of the wish, then retried until confirmed.
-        // Show me as a Horizon player: also said again every hour while on.
-        let every = horizon_cosmetics::account::PRESENCE_EVERY;
-        self.mine.settle(None);
-        self.listed.settle(Some(every));
-        // One sign-in at a time, as for the ownership check above.
-        let busy = self.owner.asking.is_some()
-            || self.mine.sending.is_some()
-            || self.listed.sending.is_some();
-        let said = &self.said;
-        if let Some(done) = self
-            .emote_out
-            .sending
-            .as_ref()
-            .and_then(|rx| rx.try_recv().ok())
-        {
-            self.emote_out.sending = None;
-            match done {
-                Ok(()) => self.emote_out.retry = None,
-                Err(_) => {
-                    self.emote_out.retry = backoff(self.emote_out.retry);
-                    self.emote_out.sent = None;
-                }
-            }
-        }
-        // My emote: only while I show myself as a Horizon player (playing one says so).
-        let playing = said.playing.as_ref();
-        let looping = playing.is_some_and(|(_, looping)| *looping);
-        let wish = playing
-            .map(|(id, _)| id.as_str())
-            .filter(|_| self.settings.listed);
-        let o = &mut self.emote_out;
-        let changed = o.sent.as_ref().map(Option::as_deref) != Some(wish);
-        let again = looping && o.again.is_some_and(|at| Instant::now() >= at);
-        let waited = o.retry.is_none_or(|(at, _)| Instant::now() >= at);
-        // Nothing sent yet and nothing playing: nothing to say (a failed send forgets what
-        // was sent: the service ends a one-shot by itself, a loop within a minute).
-        let quiet = wish.is_none() && o.sent.is_none();
-        let emote_due = !quiet && waited && (changed || again);
-        // One sign-in at a time, the emote's included.
-        if busy || o.sending.is_some() {
-        } else if emote_due {
-            let wish = wish.map(str::to_owned);
-            o.sent = Some(wish.clone());
-            o.again = looping.then(|| Instant::now() + LOOP_AGAIN);
-            let (tx, rx) = channel();
-            o.sending = Some(rx);
-            let kept = o.kept.clone();
-            std::thread::Builder::new()
-                .name("Cosmetics emote".into())
-                .spawn(move || {
-                    let _ = tx.send(send_emote(&kept, wish.as_deref()));
-                })
-                .ok();
-        } else if self.mine.due(self.settings.mine) {
+        self.mine.settle();
+        if self.mine.due(self.settings.mine) {
             self.mine.start(self.settings.mine, send_mine);
-        } else if self.listed.due(self.settings.listed) {
-            self.listed.start(self.settings.listed, send_listed);
         }
     }
 
@@ -877,14 +701,10 @@ impl Game<'_> {
         } else {
             None
         };
-        let playing = self.cosmetics.emotes.sending();
         let pull = self.cosmetics.emotes.pull();
         service(|s| {
             let said = &mut s.said;
             said.pull = pull;
-            if said.playing.as_ref().map(|(id, l)| (id.as_str(), *l)) != playing {
-                said.playing = playing.map(|(id, l)| (id.to_owned(), l));
-            }
             if first.is_some() {
                 said.first = first;
             }
@@ -915,7 +735,7 @@ impl Game<'_> {
         }
         let (tx, rx) = channel();
         e.loading = Some(rx);
-        let kept = service(|s| s.emote_out.kept.clone());
+        let kept = service(|s| s.wheel_session.clone());
         std::thread::Builder::new()
             .name("Cosmetics emotes owned".into())
             .spawn(move || {
@@ -988,11 +808,10 @@ mod tests {
 
     const OTHER: u128 = 0x1234;
 
-    /// A seat whose player chose `others` (None: no choice) and whose account `owns` a cosmetic.
-    fn seat_of(others: Option<Others>, owns: bool) -> Seat {
+    /// A seat whose player chose `others` (None: no choice).
+    fn seat_of(others: Option<Others>) -> Seat {
         let mut seat = Seat::default();
         seat.settings.others = others;
-        seat.owner.owns = owns;
         seat
     }
 
@@ -1024,14 +843,11 @@ mod tests {
     }
 
     #[test]
-    fn a_player_who_owns_none_sees_and_asks_nothing_until_they_choose() {
-        // No line, owns nothing: a vanilla game, and no request about the other player.
+    fn others_show_until_the_player_chooses_owner_or_not() {
+        // No line (Horizon Clean): the other player's style shows, nothing about the account
+        // was asked, and only what they wear was.
         let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
-        let (worn, asked) = other_player(&seat_of(None, false), short);
-        assert!(worn.is_none());
-        assert_eq!(asked, Vec::<String>::new());
-        // The service says this account owns a cosmetic: the other player's style shows.
-        let (worn, asked) = other_player(&seat_of(None, true), long);
+        let (worn, asked) = other_player(&seat_of(None), long);
         assert_eq!(
             worn.map(|w| w.iter().map(|i| i.id.clone()).collect::<Vec<_>>()),
             Some(vec!["tag".to_owned()])
@@ -1040,13 +856,13 @@ mod tests {
             asked[0],
             format!("POST /v1/worn {{\"players\":[\"{OTHER:032x}\"]}}")
         );
-        // A choice wins over ownership both ways.
         assert!(
-            other_player(&seat_of(Some(Others::Shown), false), long)
-                .0
-                .is_some()
+            asked
+                .iter()
+                .all(|a| a.starts_with("POST /v1/worn ") || a.starts_with("GET /v1/items/"))
         );
-        let (worn, asked) = other_player(&seat_of(Some(Others::Hidden), true), short);
+        // Hidden by choice: nothing drawn and nothing asked.
+        let (worn, asked) = other_player(&seat_of(Some(Others::Hidden)), short);
         assert!(worn.is_none() && asked.is_empty());
     }
 
@@ -1136,7 +952,7 @@ mod tests {
         // by the avatar's 0.9375.
         let star = 0.9375 * (1.501 + 20.0 / 16.0);
         let both: &'static [(&str, &str)] = &[("tag", TAG), ("crown", CROWN)];
-        let shown = seat_of(Some(Others::Shown), false);
+        let shown = seat_of(Some(Others::Shown));
         let (short, long) = (Duration::from_millis(300), Duration::from_secs(10));
         let top_of = |seat: &Seat, patience| {
             let (worn, _) = other_player_from(Service(Arc::default(), both), seat, patience);
@@ -1166,7 +982,7 @@ mod tests {
         assert_eq!(tag(helmet), VANILLA);
         // Others' cosmetics on name tags only, or hidden: nothing on the body, vanilla's height.
         for others in [Others::NameTags, Others::Hidden] {
-            let seat = seat_of(Some(others), false);
+            let seat = seat_of(Some(others));
             let patience = if others == Others::Hidden {
                 short
             } else {
@@ -1212,7 +1028,7 @@ mod tests {
                 first: Some(item.clone()),
                 ..Said::default()
             },
-            ..seat_of(Some(Others::Shown), false)
+            ..seat_of(Some(Others::Shown))
         };
         let model = |id, kind, uuid| (PlayerModel::new(id, kind, uuid, 50, false), None);
         let mut view = View(vec![
@@ -1340,7 +1156,7 @@ mod tests {
             ..Canvas::default()
         };
         // Others' cosmetics hidden, no service: the player's own emote still shows.
-        let mut seat = seat_of(Some(Others::Hidden), false);
+        let mut seat = seat_of(Some(Others::Hidden));
         // Its texture not in the atlas yet: nothing drawn, the sprite asked for.
         seat.player_layers(&player, &mut canvas);
         assert!(canvas.drawn.is_empty());

@@ -8,10 +8,11 @@ disagree, this file wins. [FORK.md](FORK.md) is the public description of what t
 ## Rules
 
 1. **No telemetry, ever.** No pings, uploads, player counts, crash uploads, sponsor or "official server"
-   promotion, and nothing that reports the player or the account to upstream's services by itself (cosmetics'
-   "Horizon player" presence is why cosmetics are off). The code is gone, not switched off.
-   `launcher/tests/clean_privacy.rs` scans every source for telemetry hosts, endpoints and crates and fails if
-   one comes back. Never weaken that test to make a merge pass.
+   promotion, and nothing that reports the player or the account to upstream's services by itself: cosmetics
+   are on, but without their presence ("Show me as a Horizon player"), their ownership sign-in at start, their
+   emote broadcast and the launcher's shop polling. The code is gone, not switched off.
+   `launcher/tests/clean_privacy.rs` scans every source for telemetry hosts, endpoints and crates and the
+   cosmetics check-ins, and fails if one comes back. Never weaken that test to make a merge pass.
 2. **The Exploit Preventer stays on by default** (`crates/horizon-client-core/src/exploit_guard.rs`, the
    `exploitPreventer` switch in `horizon-extras.txt`). Servers must see a vanilla client: brand `vanilla` (no
    `horizon` answer to a server that says `horizon`), sign and anvil text resolved only from vanilla's and the
@@ -32,7 +33,7 @@ disagree, this file wins. [FORK.md](FORK.md) is the public description of what t
 | What | Where |
 |---|---|
 | Telemetry removed: the crates `horizon-telemetry`, `-telemetry-server`, `-heartbeat` (the ping) and `-official-servers` are deleted; the game's and launcher's users of them are gone (outbox, uploads, consent, `data` command, player counts, sponsor banner) | `git diff upstream main`; `crates/horizon-official/src/lib.rs` registers this fork's in-game parts (Play with Friends, Discord, capture sharing) |
-| Cosmetics off (the hourly "Horizon player" presence, the launcher's Wardrobe and Shop) | `crates/horizon-cosmetics/src/lib.rs` (`ON_BY_DEFAULT`), `launcher/src/main.rs` (`watch_shop` only when on) |
+| Cosmetics on, without presence, ownership sign-in, emote broadcast or shop polling; others' cosmetics shown by default | `crates/horizon-cosmetics/src/lib.rs` (`ON_BY_DEFAULT`), `account.rs`, `prefs.rs` (`Others::effective`), `crates/horizon-client/src/game/cosmetics.rs` (`Seat::frame`) and `cosmetics/settings.rs`, `launcher/src/wardrobe_page.rs` (`wardrobe_shown`) |
 | Discord presence off by default | `crates/horizon-discord/src/lib.rs` (`DEFAULT_ON`) |
 | Upstream's GitHub mirror never asked; mods' auto-update off by default | `launcher/src/github.rs` (`mirror_base`), `launcher/src/backend.rs` (`auto_updates_mods`) |
 | Exploit Preventer | `crates/horizon-client-core/src/exploit_guard.rs`, `component.rs` (`to_text_guarded`), `lang.rs` (`get_vanilla`), `crates/horizon-client-render/src/signs.rs`, `extras.rs` and `options_ui_pages.rs` (the switch), `crates/horizon-client/src/stations.rs` (`rename_box_name`), `net.rs` (brand answer, `peer_ip`), `server_packs/download.rs`, `game/server_packs.rs`, `lan/conn.rs` |

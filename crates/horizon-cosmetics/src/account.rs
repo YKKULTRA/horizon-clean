@@ -1,13 +1,14 @@
-//! What the game asks the service about its own account: whether it owns a cosmetic (`GET
-//! /v1/me`: no other player's cosmetics show for one that owns none, unless the player asks), and
-//! the settings it changes itself, "Show my cosmetics" (`PUT /v1/visible`) and "Show me as a
-//! Horizon player" (`POST /v1/presence`, also sent every `PRESENCE_EVERY` while on), and the
-//! emote its player plays (`POST /v1/emote`, with a session kept for it: `Kept`).
+//! What the game asks the service about its own account, and only when the player does
+//! something: "Show my cosmetics" (`PUT /v1/visible`, when the switch changes) and the emotes
+//! the account owns (`GET /v1/me`, when the emote wheel opens, with a session kept for it:
+//! `Kept`). Horizon Clean has no presence ("Show me as a Horizon player") and broadcasts no
+//! emote: the game never tells the service that its player plays Horizon, and it never signs in
+//! by itself.
 //!
 //! The game signs in the way an online-mode server checks a player: the service hands out a
 //! one-time server id, the game tells Mojang's session server it joins it (`join`, with the
 //! player's own Minecraft session), and the service asks Mojang. The Minecraft token goes to
-//! Mojang only; the service's session lives for this one call and is never kept.
+//! Mojang only.
 use serde_json::{Value, json};
 
 /// A request to the service: `method` on `path`, with the service's session if any.
@@ -39,28 +40,6 @@ impl Call for crate::Http {
         let bytes = crate::Http::read(request.send_bytes(body.to_string().as_bytes()))?;
         serde_json::from_slice(&bytes).map_err(|e| e.to_string())
     }
-}
-
-/// How often a running game tells the service its player plays Horizon (the service's
-/// `PRESENCE_EVERY`; it forgets them some hours after the last time).
-pub const PRESENCE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
-
-/// "Show me as a Horizon player": listed, other Horizon players see the mark by `name`'s name for
-/// a while (sent again every `PRESENCE_EVERY`); not listed, the service forgets it at once.
-pub fn set_listed(
-    service: &impl Call,
-    name: &str,
-    join: impl FnOnce(&str) -> Result<(), String>,
-    listed: bool,
-) -> Result<bool, String> {
-    let session = sign_in(service, name, join)?;
-    let answer = service.call(
-        "POST",
-        "/v1/presence",
-        Some(&session),
-        &json!({ "listed": listed }),
-    )?;
-    answer["listed"].as_bool().ok_or_else(|| "no answer".into())
 }
 
 /// A session of the service's own for the account `name`; `join` tells Mojang that account joins
@@ -96,8 +75,8 @@ fn sign_in_for(
     Ok((session, finish["expires_in"].as_u64().unwrap_or(3600)))
 }
 
-/// The service's session for an emote's start and stop, kept for the time the service gave less a
-/// minute: emotes come often, Mojang's `join` shouldn't each time.
+/// The service's session for the emote wheel's reads, kept for the time the service gave less a
+/// minute: the wheel opens often, Mojang's `join` shouldn't each time.
 #[derive(Default)]
 pub struct Kept {
     session: Option<(String, std::time::Instant)>,
@@ -139,26 +118,6 @@ impl Kept {
     }
 }
 
-/// Tells the service the player plays the owned emote `emote` now (`None`: stopped); only while
-/// they show themselves as a Horizon player (else the service answers 409).
-pub fn play_emote(
-    kept: &mut Kept,
-    service: &impl Call,
-    name: &str,
-    join: impl FnMut(&str) -> Result<(), String>,
-    emote: Option<&str>,
-) -> Result<(), String> {
-    kept.call(
-        service,
-        name,
-        join,
-        "POST",
-        "/v1/emote",
-        &json!({ "emote": emote }),
-    )
-    .map(|_| ())
-}
-
 /// An emote the account owns: its item and its names by locale (`en_us`, `fr_fr`...).
 pub type OwnedEmote = (crate::Item, std::collections::BTreeMap<String, String>);
 
@@ -196,18 +155,6 @@ pub fn owned_emotes(
     Ok(emotes)
 }
 
-/// Whether the account `name` owns at least one cosmetic (signed in as `set_visible` does).
-pub fn owns(
-    service: &impl Call,
-    name: &str,
-    join: impl FnOnce(&str) -> Result<(), String>,
-) -> Result<bool, String> {
-    let session = sign_in(service, name, join)?;
-    let me = service.call("GET", "/v1/me", Some(&session), &Value::Null)?;
-    let owned = me["owned"].as_array().ok_or("no answer")?;
-    Ok(!owned.is_empty())
-}
-
 /// Turns "Show my cosmetics" on or off for the account `name`; `join` tells Mojang that account
 /// joins the server id the service chose. Returns what the service now keeps.
 pub fn set_visible(
@@ -237,8 +184,6 @@ mod tests {
     struct Service {
         sent: RefCell<Vec<(String, String, Option<String>, Value)>>,
         joined: RefCell<Option<String>>,
-        /// What `GET /v1/me` lists as owned.
-        owned: Vec<&'static str>,
     }
 
     impl Call for Service {
@@ -263,15 +208,12 @@ mod tests {
                 "/v1/auth/finish" => Err("HTTP 401".into()),
                 "/v1/visible" if s == Some("svc") => Ok(json!({"visible": body["visible"]})),
                 "/v1/me" if s == Some("svc") => Ok(json!({
-                    "owned": self.owned,
                     "emotes": [
                         {"id": "wave", "hash": "h1", "names": {"en_us": "Wave", "fr_fr": "Coucou"}},
                         {"id": "gone", "hash": "h1", "names": {}},
                         {"id": "hat", "hash": "h1", "names": {}},
                     ],
                 })),
-                "/v1/presence" if s == Some("svc") => Ok(json!({"listed": body["listed"]})),
-                "/v1/emote" if s == Some("svc") => Ok(json!({"emote": body["emote"]})),
                 _ => Err("HTTP 401".into()),
             }
         }
@@ -300,32 +242,6 @@ mod tests {
     }
 
     #[test]
-    fn ownership_is_whether_the_accounts_own_list_has_anything() {
-        fn joined(service: &Service) -> impl FnOnce(&str) -> Result<(), String> + '_ {
-            move |id| {
-                *service.joined.borrow_mut() = Some(id.to_owned());
-                Ok(())
-            }
-        }
-        let none = Service::default();
-        assert_eq!(owns(&none, "Alex", joined(&none)), Ok(false));
-        let founder = Service {
-            owned: vec!["founder_visor"],
-            ..Service::default()
-        };
-        assert_eq!(owns(&founder, "Alex", joined(&founder)), Ok(true));
-        let sent = founder.sent.borrow();
-        assert_eq!(
-            sent.last()
-                .map(|c| (c.0.as_str(), c.1.as_str(), c.2.as_deref())),
-            Some(("GET", "/v1/me", Some("svc")))
-        );
-        drop(sent);
-        // Mojang refusing the join: no answer, so the game keeps the vanilla look.
-        assert!(owns(&founder, "Alex", |_| Err("403".into())).is_err());
-    }
-
-    #[test]
     fn mojang_refusing_stops_before_the_service_is_asked_to_trust_it() {
         let service = Service::default();
         let refused = set_visible(&service, "Alex", |_| Err("403".into()), false);
@@ -333,42 +249,6 @@ mod tests {
         assert_eq!(service.sent.borrow().len(), 1);
         // A join Mojang never saw: the service refuses the id.
         assert!(set_visible(&service, "Alex", |_| Ok(()), false).is_err());
-    }
-
-    #[test]
-    fn emotes_sign_in_once_and_again_only_when_the_session_is_gone() {
-        let service = Service::default();
-        let joins = std::cell::Cell::new(0);
-        let join = |id: &str| {
-            joins.set(joins.get() + 1);
-            *service.joined.borrow_mut() = Some(id.to_owned());
-            Ok(())
-        };
-        let mut kept = Kept::default();
-        for emote in [Some("wave_hello"), None, Some("wave_hello")] {
-            play_emote(&mut kept, &service, "Alex", join, emote).unwrap();
-        }
-        assert_eq!(joins.get(), 1);
-        let sent = service.sent.borrow();
-        let emotes: Vec<(&str, Option<&str>, &Value)> = sent
-            .iter()
-            .filter(|c| c.1 == "/v1/emote")
-            .map(|c| (c.0.as_str(), c.2.as_deref(), &c.3))
-            .collect();
-        assert_eq!(emotes.len(), 3);
-        assert_eq!(
-            emotes[0],
-            ("POST", Some("svc"), &json!({"emote": "wave_hello"}))
-        );
-        assert_eq!(emotes[1].2, &json!({"emote": null}));
-        drop(sent);
-        // The service forgot the session (a restart): one more sign-in, then the call.
-        kept.session = Some((
-            "stale".into(),
-            std::time::Instant::now() + std::time::Duration::from_secs(60),
-        ));
-        play_emote(&mut kept, &service, "Alex", join, Some("wave_hello")).unwrap();
-        assert_eq!(joins.get(), 2);
     }
 
     #[test]
@@ -405,18 +285,32 @@ mod tests {
     }
 
     #[test]
-    fn leaving_the_list_signs_in_the_same_way() {
+    fn the_wheel_signs_in_once_and_again_only_when_the_session_is_gone() {
         let service = Service::default();
+        let joins = std::cell::Cell::new(0);
         let join = |id: &str| {
+            joins.set(joins.get() + 1);
             *service.joined.borrow_mut() = Some(id.to_owned());
             Ok(())
         };
-        assert_eq!(set_listed(&service, "Alex", join, false), Ok(false));
+        let get = |_: &str| Err("HTTP 404".to_owned());
+        let mut kept = Kept::default();
+        for _ in 0..3 {
+            owned_emotes(&mut kept, &service, "Alex", join, get).unwrap();
+        }
+        assert_eq!(joins.get(), 1);
+        // The service forgot the session (a restart): one more sign-in, then the call.
+        kept.session = Some((
+            "stale".into(),
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        ));
+        owned_emotes(&mut kept, &service, "Alex", join, get).unwrap();
+        assert_eq!(joins.get(), 2);
+        // Nothing but sign-ins and the wheel's reads went out: no presence, no emote.
         let sent = service.sent.borrow();
-        assert_eq!(sent[2].1, "/v1/presence");
-        assert_eq!(
-            (sent[2].2.as_deref(), &sent[2].3),
-            (Some("svc"), &json!({"listed": false}))
-        );
+        assert!(sent.iter().all(|c| matches!(
+            c.1.as_str(),
+            "/v1/auth/start" | "/v1/auth/finish" | "/v1/me"
+        )));
     }
 }

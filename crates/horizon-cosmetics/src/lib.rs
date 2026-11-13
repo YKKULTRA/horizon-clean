@@ -46,11 +46,13 @@ pub use pose::{Pose, pose_matrix};
 /// and the game asks nothing about other players, as CONTRIBUTING.md asks), until the player
 /// chooses. `HORIZON_COSMETICS=0` turns everything off.
 ///
-/// Horizon Clean: off. With cosmetics on, a signed-in account tells the cosmetics service at
-/// start and every hour that it plays Horizon ("Show me as a Horizon player", on by default),
-/// and the launcher shows the Wardrobe and the Shop. `HORIZON_COSMETICS=1` turns them on for a
-/// run, the player's choice.
-pub const ON_BY_DEFAULT: bool = false;
+/// Horizon Clean: on, without upstream's "Show me as a Horizon player" check-in. The game never
+/// tells the service that the player plays Horizon (no presence, no emote broadcast) and asks
+/// nothing about the account by itself; it only asks what the players in view wear (`/v1/worn`,
+/// no sign-in) and which of them play an emote. Other players' cosmetics show for everyone,
+/// owner or not (`prefs::Others::effective`). `HORIZON_COSMETICS=0` turns everything off for a
+/// run.
+pub const ON_BY_DEFAULT: bool = true;
 
 /// The cosmetics service (`HORIZON_COSMETICS_API` overrides it).
 pub const API: &str = horizon_addresses::COSMETICS_API;

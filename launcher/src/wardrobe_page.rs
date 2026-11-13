@@ -1,6 +1,6 @@
-//! The Wardrobe page (top bar, between Servers and Versions), in the glass look, shown when the
-//! cosmetics service has a founder set to show (`horizon_launcher::shop`, `watch_shop`), or with
-//! `HORIZON_COSMETICS=1`: the signed-in Microsoft account's skin wearing its items in 3D
+//! The Wardrobe page (top bar, between Servers and Versions), in the glass look, shown while
+//! cosmetics are on (Horizon Clean: the default; upstream waits for the service's founder-set
+//! window, polled every half hour, which this fork never asks): the signed-in Microsoft account's skin wearing its items in 3D
 //! (`viewer`: drag to turn, scroll to zoom, a hovered card tries its item on), a
 //! row per slot, what the account owns for the chosen slot, the purchase history, one plain button
 //! to the Shop tab ("Get more cosmetics"; `shop.rs`: browsing, prices, the
@@ -470,59 +470,10 @@ impl Launcher {
         .detach();
     }
 
-    /// Whether the top bar has this page: the cosmetics switch is on, or the cosmetics service
-    /// has a founder set to show, whatever the switch says (`shop::in_top_bar`): its public
-    /// answer, or the selected account's own (a preview for it, a claim), from this visit or kept
-    /// on disk.
+    /// Whether the top bar has this page (and the Shop): while cosmetics are on
+    /// (`horizon_cosmetics::enabled`). Horizon Clean never polls the service's shop window for it.
     pub(super) fn wardrobe_shown(&self) -> bool {
-        let own = (self.wardrobe.as_ref())
-            .and_then(|w| w.saved.me.as_ref())
-            .map(|m| &m.claim)
-            .or(self.shop_kept.as_ref());
-        horizon_launcher::shop::in_top_bar(
-            horizon_cosmetics::forced(),
-            self.shop_status.as_ref(),
-            own,
-        )
-    }
-
-    /// Ask the cosmetics service whether there is something to show, at start and every half hour
-    /// (`GET /v1/shop`, no session, nothing about the player), and read the selected account's
-    /// own last answer from disk. Offline, the last answer stands.
-    pub(super) fn watch_shop(&self, cx: &mut Context<Self>) {
-        cx.spawn(async move |this, cx| loop {
-            let Ok(uuid) = this.update(cx, |this, _| this.wardrobe_account().map(|a| a.uuid))
-            else {
-                return;
-            };
-            let (public, kept) = cx
-                .background_executor()
-                .spawn(async move {
-                    let kept = uuid
-                        .and_then(|u| Saved::load(&dir(), &u).me)
-                        .map(|m| m.claim);
-                    (Service::live().shop().ok(), kept)
-                })
-                .await;
-            let gone = this.update(cx, |this, cx| {
-                if public.is_some() {
-                    this.shop_status = public;
-                }
-                this.shop_kept = kept;
-                // Taken away while shown (the window unset again): back Home.
-                if matches!(this.page, Page::Wardrobe | Page::Shop) && !this.wardrobe_shown() {
-                    this.go(Page::Play);
-                }
-                cx.notify();
-            });
-            if gone.is_err() {
-                return;
-            }
-            cx.background_executor()
-                .timer(Duration::from_secs(30 * 60))
-                .await;
-        })
-        .detach();
+        horizon_cosmetics::enabled()
     }
 
     /// The account the page is for: the selected one.
@@ -1061,16 +1012,8 @@ impl Launcher {
                 .get_or_bake(id, hash, scale, || Self::wardrobe_mark(i, scale))
                 .clone()
         });
-        // As the game draws it: Horizon's mark before the name (unless the game's "Show me as a
-        // Horizon player" is off), the style's badge after it.
-        let horizon = prefs::listed(&backend::game_home()).then(|| {
-            let scale = self.scale;
-            self.wardrobe_marks
-                .get_or_bake("horizon", "mark", scale, || {
-                    art::bake(&horizon_cosmetics::mark::texels(), 8, 8, 2., scale)
-                })
-                .clone()
-        });
+        // As the game draws it: the style's badge after the name. No Horizon mark before it:
+        // Horizon Clean never tells the service it plays Horizon, so other players don't see one.
         let name_tag = div()
             .flex()
             .items_center()
@@ -1078,7 +1021,6 @@ impl Launcher {
             .px(px(8.))
             .py(px(3.))
             .bg(gpui::rgba(0x0000_0066))
-            .children(horizon.map(|m| gpui::img(m).size(px(16.))))
             .child(
                 div()
                     .font_family(theme::MONO)
@@ -1228,7 +1170,7 @@ impl Launcher {
                     .child(player)
                     .child(owned),
             )
-            .child(self.wardrobe_switches(me.visible, !me.owned.is_empty(), cx))
+            .child(self.wardrobe_switches(me.visible, cx))
             .children(self.purchase_history(w.saved.catalogue.as_ref(), &me));
         let toast = w
             .toast
@@ -1418,9 +1360,8 @@ impl Launcher {
     }
 
     /// Show my cosmetics (the account's, on the service), and the game's two switches about
-    /// other players. Others' cosmetics not chosen yet show as the game shows them: hidden unless
-    /// the account `owns` a cosmetic.
-    fn wardrobe_switches(&self, visible: bool, owns: bool, cx: &mut Context<Self>) -> Div {
+    /// other players. Others' cosmetics not chosen yet show as the game shows them: shown.
+    fn wardrobe_switches(&self, visible: bool, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         let home = backend::game_home();
         let prefs = Prefs::load(&home);
@@ -1450,7 +1391,7 @@ impl Launcher {
                 cx.refresh_windows();
             }
         };
-        let hidden = Others::effective(prefs.others, owns) == Others::Hidden;
+        let hidden = Others::effective(prefs.others) == Others::Hidden;
         glass::plate(radius::PANEL)
             .flex()
             .flex_wrap()

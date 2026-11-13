@@ -27,8 +27,6 @@ pub(super) struct Settings {
     pub solo: bool,
     /// Horizon's mark before Horizon players' names (name tags, player list).
     pub marks: bool,
-    /// The service may say this player plays Horizon.
-    pub listed: bool,
 }
 
 impl Default for Settings {
@@ -39,18 +37,16 @@ impl Default for Settings {
             hide_fx: false,
             solo: false,
             marks: true,
-            listed: true,
         }
     }
 }
 
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 5] = [
     prefs::MINE,
     prefs::OTHERS,
     prefs::HIDE_FX,
     SOLO,
     prefs::MARKS,
-    prefs::LISTED,
 ];
 
 impl Settings {
@@ -68,7 +64,6 @@ impl Settings {
             prefs::HIDE_FX => self.hide_fx = flag(self.hide_fx),
             SOLO => self.solo = flag(self.solo),
             prefs::MARKS => self.marks = flag(self.marks),
-            prefs::LISTED => self.listed = flag(self.listed),
             _ => {}
         }
     }
@@ -83,7 +78,6 @@ impl Settings {
         line(prefs::HIDE_FX, text(self.hide_fx));
         line(SOLO, text(self.solo));
         line(prefs::MARKS, text(self.marks));
-        line(prefs::LISTED, text(self.listed));
     }
 }
 
@@ -112,22 +106,20 @@ impl Store for Lines {
 }
 
 /// The rows, top to bottom.
-const ROWS: [&str; 6] = [
+const ROWS: [&str; 5] = [
     "horizon.extras.cosmetics_mine",
     "horizon.extras.cosmetics_solo",
     "horizon.extras.cosmetics_others",
     "horizon.extras.cosmetics_hide_fx",
     "horizon.extras.horizon_marks",
-    "horizon.extras.horizon_me",
 ];
 
-const TOOLTIPS: [&str; 6] = [
+const TOOLTIPS: [&str; 5] = [
     "horizon.extras.cosmetics_mine.tooltip",
     "horizon.extras.cosmetics_solo.tooltip",
     "horizon.extras.cosmetics_others.tooltip",
     "horizon.extras.cosmetics_hide_fx.tooltip",
     "horizon.extras.horizon_marks.tooltip",
-    "horizon.extras.horizon_me.tooltip",
 ];
 
 /// The rows in the Extras page's Cosmetics group, while cosmetics are offered
@@ -159,7 +151,6 @@ impl Section {
             cycle(ROWS[2], others),
             toggle(ROWS[3], s.hide_fx),
             toggle(ROWS[4], s.marks),
-            toggle(ROWS[5], s.listed),
         ]);
     }
 
@@ -176,7 +167,6 @@ impl Section {
             }
             3 => s.hide_fx = !s.hide_fx,
             4 => s.marks = !s.marks,
-            5 => s.listed = !s.listed,
             _ => {}
         }
     }
@@ -236,7 +226,6 @@ mod tests {
             hide_fx: true,
             solo: true,
             marks: false,
-            listed: false,
         };
         let text = saved(&s);
         assert_eq!(loaded(&text), s);
@@ -259,20 +248,10 @@ mod tests {
     #[test]
     fn others_cycle_three_ways_from_what_the_row_shows() {
         let mut seat = Seat::default();
-        // Not chosen, nothing owned: Hidden, and forward wraps to Shown.
-        assert_eq!(seat.others(), Others::Hidden);
-        Section::act_on(&mut seat, 2, false);
-        assert_eq!(seat.settings.others, Some(Others::Shown));
-        Section::act_on(&mut seat, 2, true);
-        assert_eq!(seat.settings.others, Some(Others::Hidden));
-        Section::act_on(&mut seat, 2, true);
-        assert_eq!(seat.settings.others, Some(Others::NameTags));
-        // Owning one shows them by default, until the player chooses.
-        let mut owner = Seat::default();
-        owner.owner.owns = true;
-        assert_eq!(owner.others(), Others::Shown);
+        // Not chosen: Shown (Horizon Clean, owner or not), as the row says.
+        assert_eq!(seat.others(), Others::Shown);
         let mut rows = Vec::new();
-        Section::rows_of(&owner, &mut rows);
+        Section::rows_of(&seat, &mut rows);
         assert_eq!(
             rows[2],
             Row::Cycle {
@@ -281,5 +260,12 @@ mod tests {
             }
         );
         assert_eq!(rows.len(), TOOLTIPS.len());
+        // Forward from what it shows, then back the other way.
+        Section::act_on(&mut seat, 2, false);
+        assert_eq!(seat.settings.others, Some(Others::NameTags));
+        Section::act_on(&mut seat, 2, true);
+        assert_eq!(seat.settings.others, Some(Others::Shown));
+        Section::act_on(&mut seat, 2, true);
+        assert_eq!(seat.settings.others, Some(Others::Hidden));
     }
 }

@@ -26,6 +26,12 @@ fn no_source_reaches_telemetry() {
         ["horizon", "-heartbeat"].concat(),
         ["horizon", "_official_servers"].concat(),
         ["horizon", "-official-servers"].concat(),
+        // Cosmetics are on, without their check-ins: "Show me as a Horizon player" (the hourly
+        // presence) and the broadcast of the player's emotes. Others' emotes (`/v1/emotes`, the
+        // plural) are still asked for.
+        ["/v1", "/presence"].concat(),
+        ["\"/v1", "/emote\""].concat(),
+        ["PRESENCE", "_EVERY"].concat(),
     ];
     let mut files = Vec::new();
     for dir in ["launcher/src", "launcher/tests", "crates"] {
@@ -135,9 +141,6 @@ fn upstream_updates_and_server_promotion_stay_disabled() {
     let error = backend::self_update(&release, |_| panic!("no update may start")).unwrap_err();
     assert!(error.contains("disabled"));
     assert!(!backend::Settings::parse(r#"{"install_new_versions":true}"#).auto_install());
-    // Cosmetics (the hourly "Horizon player" presence, the Wardrobe and the Shop) stay off unless
-    // a run asks for them.
-    const { assert!(!horizon_cosmetics::ON_BY_DEFAULT) };
     // The sidebar's links are the only ones: no sponsor, no server to promote.
     let links = serde_json::to_value(backend::links()).unwrap();
     let keys: Vec<&String> = links.as_object().unwrap().keys().collect();

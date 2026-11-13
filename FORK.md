@@ -21,7 +21,6 @@ Also deleted, not just switched off:
 
 Turned off:
 
-- **Cosmetics** (upstream's newer feature: capes, emotes, the launcher's Wardrobe and Shop). With them on, a signed-in account tells upstream's cosmetics service at start and every hour that it plays Horizon ("Show me as a Horizon player", on by default upstream), and the launcher asks that service for its shop every half hour. Here they are off, and nothing contacts the service. `HORIZON_COSMETICS=1` turns them on for a run, if you want them.
 - **Upstream's GitHub mirror** (on playhorizon.dev), which upstream's launcher falls back to when GitHub rate-limits it. Never asked here; `HORIZON_GITHUB_MIRROR` names one of your own.
 - Polling the release list at startup and every so often, and fetching `links.json` from the internet.
 - Updating installed mods by itself when the launcher opens (upstream: on). Settings has the switch.
@@ -30,7 +29,20 @@ Turned off:
 
 Every game the launcher starts also gets `HORIZON_TELEMETRY_URL=off` and `HORIZON_NO_HEARTBEAT=1`, after per-instance overrides, so even an unmodified upstream build you import stays silent.
 
-`launcher/tests/clean_privacy.rs` fails if a telemetry host, endpoint or crate comes back, or cosmetics turn on by default. Upstream's own address check (`python3 tools/check_addresses.py`) lists every built-in outside address; none is a telemetry, sponsor or official-server address.
+`launcher/tests/clean_privacy.rs` fails if a telemetry host, endpoint or crate comes back, or the cosmetics check-ins below do. Upstream's own address check (`python3 tools/check_addresses.py`) lists every built-in outside address; none is a telemetry, sponsor or official-server address.
+
+## Cosmetics (on, without the check-ins)
+
+Upstream's cosmetics (hats, back items, shirts, shoulder pets, name tag styles, emotes, companions, trails, auras; the launcher's Wardrobe and Shop) are on, as upstream ships them, with what reports you to upstream taken out:
+
+- **No "Show me as a Horizon player".** Upstream signs your account in to its cosmetics service at start and then every hour to say you play Horizon, and the service answers anyone who asks about your UUID for 3 hours. That call, its switch and its hourly timer are deleted. Other players don't see Horizon's logo by your name.
+- **No ownership sign-in.** Upstream signs in once per game start to learn whether your account bought a cosmetic, only to decide whether to show other players' cosmetics. Here they show for everyone until you change *Other players' cosmetics*, so the game never signs in for that.
+- **No emote broadcast.** Upstream tells the service each emote you play (it refuses those without the check-in above). Your emotes play on your screen; other players' emotes still show.
+- **No shop polling.** Upstream's launcher asks the service every half hour whether its founder-set window is open, to decide whether to show the Wardrobe. Here the Wardrobe shows whenever cosmetics are on, and the service is asked only when you open the Wardrobe or the Shop.
+
+What still goes to upstream's cosmetics service (`cosmetics.playhorizon.dev`), with no sign-in unless you act: the UUIDs of the players the game draws (yours included, in third person or the inventory) to learn what they wear, and which of the Horizon players in view play an emote. The service sees your IP address and those UUIDs. A sign-in (through Mojang, as joining a server does) happens only when you open the emote wheel, change *My cosmetics*, or open the Wardrobe or the Shop. `HORIZON_COSMETICS=0` turns cosmetics off for a run, with no request at all; *Other players' cosmetics: Hidden* stops the requests about others.
+
+You wear what your account owns; items you haven't bought aren't unlocked.
 
 ## Exploit Preventer (on by default)
 
@@ -56,7 +68,7 @@ Not covered yet, so a server can still tell Horizon from vanilla in these ways:
 
 ## What still uses the network
 
-Only what you use: Microsoft/Xbox sign-in, Mojang assets and Java downloads, multiplayer (the launcher's server list asks the servers you listed for their player counts when it opens, as the game's does), skins, mod registries and their CDNs (the mod browser reads upstream's mod index on GitHub and playhorizon.dev when you open it), Play with Friends (public STUN servers and optional Tailscale), Update (GitHub, this repository), log sharing to mclo.gs and performance-capture sharing to playhorizon.dev when you click them. Java mods and other programs you run have their own network behaviour; this fork is not a firewall.
+Only what you use, plus cosmetics (above): Microsoft/Xbox sign-in, Mojang assets and Java downloads, multiplayer (the launcher's server list asks the servers you listed for their player counts when it opens, as the game's does), skins, mod registries and their CDNs (the mod browser reads upstream's mod index on GitHub and playhorizon.dev when you open it), Play with Friends (public STUN servers and optional Tailscale), Update (GitHub, this repository), log sharing to mclo.gs and performance-capture sharing to playhorizon.dev when you click them. Java mods and other programs you run have their own network behaviour; this fork is not a firewall.
 
 ## Updating (from source)
 
@@ -95,7 +107,7 @@ bash PACKAGE_CLEAN.sh    # a portable folder in ../dist/horizon-clean
 
 ### Microsoft sign-in
 
-`CLEAN_BUILD.sh` builds the launcher with Horizon's own Microsoft app ID unless `HORIZON_MSA_CLIENT_ID` names another. Upstream's `docs/forking.md` now says that ID is for Horizon's own builds only: forks should register their own Azure app and get Mojang's approval for it, and upstream may rotate or revoke its ID, which would stop sign-in in builds that use it. Set `HORIZON_MSA_CLIENT_ID` to an app of your own to be independent of that.
+`CLEAN_BUILD.sh` builds the launcher with Horizon's own Microsoft app ID unless `HORIZON_MSA_CLIENT_ID` names another. The default is stored as base64 and decoded at build time; this is encoding, not encryption, does not hide the ID in Git history, binaries or sign-in requests, and does not alter permission to use the registration. Upstream's `docs/forking.md` now says that ID is for Horizon's own builds only: forks should register their own Azure app and get Mojang's approval for it, and upstream may rotate or revoke its ID, which would stop sign-in in builds that use it. Set `HORIZON_MSA_CLIENT_ID` to an app of your own to be independent of that.
 
 ## Verification
 
