@@ -28,14 +28,17 @@ import subprocess
 import time
 
 try:
-    from . import lab, test_rust_parity as base
+    from . import fast_bins, lab, test_rust_parity as base
     from .test_dedicated_server_parity import Server, free_port, game_time
     from .test_server_world_gen_parity import escape
+    from .test_tick_order_parity import Console
 except ImportError:
+    import fast_bins
     import lab
     import test_rust_parity as base
     from test_dedicated_server_parity import Server, free_port, game_time
     from test_server_world_gen_parity import escape
+    from test_tick_order_parity import Console
 
 PLAYER = 'Tester'
 MESSAGE = re.compile(r'\[Server thread/INFO\]: (?:System chat: )?(.*)$')
@@ -70,18 +73,11 @@ def run_side(label, command, client_command, out):
     server = Server(command, directory, label)
     atexit.register(lambda: server.process.poll() is None and server.process.kill())
     client = None
-    serial = 0
+    console = Console(server)
 
     def reply(text):
-        nonlocal serial
-        serial += 1
-        marker = f'dragon_fight_barrier_{serial}'
-        start = len(server.lines)
-        server.console(text)
-        server.console(f'say {marker}')
-        server.wait_for(re.escape(f'[Server] {marker}') + '$', timeout=180)
-        return [m.group(1) for line in server.lines[start:] if (m := MESSAGE.search(line))
-                and not m.group(1).endswith(f'[Server] {marker}')]
+        lines = console.run([text], timeout=180)[0]
+        return [m.group(1) for line in lines if (m := MESSAGE.search(line))]
 
     def passed(text):
         return any('Test passed' in line for line in reply(text))
@@ -126,6 +122,7 @@ def run_side(label, command, client_command, out):
                                       stdout=log, stderr=subprocess.STDOUT)
             server.wait_for(rf'<{PLAYER}> summon the scene', timeout=180)
             reply('tick freeze')
+            reply('tick rate 200')
             reply('gamerule minecraft:spawn_mobs false')
             # The exit portal's column, every gateway's place and where the player stands.
             reply(END + 'forceload add -100 -100 99 99')
@@ -168,8 +165,7 @@ def main():
     if args.binary:
         binary = args.binary.resolve(strict=True)
     else:
-        subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client',
-                        '--bin', 'horizon-client'], cwd=lab.ROOT, check=True)
+        subprocess.run(fast_bins.command('horizon-client'), cwd=lab.ROOT, check=True)
         metadata = json.loads(subprocess.check_output(
             ['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
         binary = Path(metadata['target_directory']) / 'fast' / (

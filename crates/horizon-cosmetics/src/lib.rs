@@ -9,9 +9,9 @@
 //! style is a small mark and a line colour, with no model. This crate
 //! reads and checks items and poses them; the game draws them.
 
-pub mod account;
 mod emote;
-mod feed;
+mod emote_pose;
+pub mod emote_wheel;
 mod fetch;
 pub mod follow;
 mod fx;
@@ -27,8 +27,8 @@ pub use emote::{
     BODY, Ease, Emote, Key, MAX_ALL_KEYS, MAX_KEYS, MAX_LENGTH, MAX_MOVE, MAX_ROOT_MOVE,
     MAX_ROOT_TURN, MAX_TRACKS, MAX_TURN, Playing, Sample, Target, Track,
 };
-pub use feed::{Feed, POLL, Seen};
-pub use fetch::{BATCH, Clock, Cosmetics, Frame, Http, Local, Transport, Worn};
+pub use emote_pose::{apply_pose, replacement};
+pub use fetch::{BATCH, Clock, Cosmetics, Frame, Local, Transport, Worn};
 pub use fx::{
     Aura, Companion, From, HEAD, HEAD_CLEARANCE, MAX_AURA_RADIUS, MAX_COMPANION_ANCHOR,
     MAX_COMPANION_REACH, MAX_LAG, MAX_PARTICLE_SIZE, MAX_SPRITE, MAX_TRAIL_LIFETIME,

@@ -10,11 +10,14 @@ against vanilla's 24.
 ## The model
 
 **`chunk::LevelShape`** is one level's shape: `min_y`, `height`, `logical_height`, `sky_light`, checked as the
-dimension type codec checks them (`LevelShape::new`). **`LevelShapes`** holds a world's three.
+dimension type codec checks them (`LevelShape::new`). **`LevelShapes`** holds the three built-in levels
+and the world's extra levels in login order. As runtime levels open and close, the server keeps only
+the 64 most recently published nonempty lists of extra levels and any older lists still in use by readers.
+This is separate from the [cap on open levels](modding/src/how-to/world/runtime-levels.md#the-cap).
 
 - **Where it comes from.** A local world's shapes are its dimension types, its enabled data packs' over
   vanilla's, through the level stems that name them (`worldgen::overrides::WorldgenOverrides::level_height`,
-  read by `game/world_loading.rs`'s `level_shapes` when the world opens; the game keeps them in
+  read by `game/world/world_loading.rs`'s `level_shapes` when the world opens; the game keeps them in
   `Game.level_shapes`). A remote client takes a level's shape from the server's `minecraft:dimension_type`
   registry (`protocol::registry::DimensionType`, with its logical height). A type the codec refuses keeps the
   vanilla shape, with a warning.
@@ -34,7 +37,7 @@ dimension type codec checks them (`LevelShape::new`). **`LevelShapes`** holds a 
 | Light (`light.rs`) | the chunk's sections; the relighter the world's column (`LightWorld::layout`) |
 | World, streaming, meshing, renderer | `World::layout()`, the chunk's `min_y`, the renderer's layout |
 | Saves (`save.rs`) | `SaveDir.shape` (sections, `yPos`, heightmaps, light layers, far tiles) |
-| Network (`lan/`, `game/remote_chunks.rs`) | the level's shape on the host, the server's dimension type on the client |
+| Network (`lan/`, `game/network/remote_chunks.rs`) | the level's shape on the host, the server's dimension type on the client |
 | Section caches, generation glue, far terrain, minimap, flat worlds | the chunk's column, the generator's level range |
 | Gameplay (bounds, searches, commands, mobs) | `World::bottom_y`/`top_y` (the column), `World.shape`, `Game.level_shapes` |
 
@@ -54,7 +57,7 @@ of a vanilla server does.
 ## Checks
 
 - Unit tests: a 131-section chunk stores, lights, relights, saves, loads, encodes and random-ticks its whole
-  height; `tests/tall_column.rs` streams, lights and meshes a 131-section level to its top and remeshes after an
+  height; `crates/horizon-client/tests/tall_column.rs` streams, lights and meshes a 131-section level to its top and remeshes after an
   edit at y 1800.
 - `HORIZON_PARITY_DATAPACKS=tools/fixtures/tall_datapacks python3 tools/test_datapack_worldgen_parity.py`
   generates the fixture's 2096-high Overworld (`horizon_tall_test`, Horizon's own MIT pack, terrain from about

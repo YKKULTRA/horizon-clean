@@ -18,10 +18,11 @@ import subprocess
 import sys
 
 try:
-    from . import lab, test_rust_parity as base
+    from . import fast_bins, lab, test_rust_parity as base
     from .test_dedicated_server_parity import Server
     from .test_locator_bar_parity import Client, generate_world, server_dir
 except ImportError:
+    import fast_bins
     import lab
     import test_rust_parity as base
     from test_dedicated_server_parity import Server
@@ -68,6 +69,7 @@ def run_side(label, server_command, client_command, build, world):
     server = Server(server_command, directory, label)
     try:
         server.wait_for(r'Done \(')
+        server.console('tick rate 80')
         with (build / f'{label}-client.log').open('w') as log:
             client = Client(client_command, port, out, log)
             try:
@@ -75,7 +77,7 @@ def run_side(label, server_command, client_command, build, world):
                 client.tell('step joins')
                 for name, x in zip(PLAYERS, (0.5, 2.5)):
                     client.tell(f'join {name}')
-                    server.wait_for(rf'{name} joined the game', timeout=120)
+                    client.wait_join(server, name)
                     client.tell(f'fly {name} on')
                     client.tell(f'cmd {name} tp @s {x} 100 0.5')
                 client.wait(server, PLAYERS, STEP_TICKS)
@@ -131,17 +133,17 @@ def main():
     subprocess.run(['javac', '--release', str(lock['minecraft']['java_major']), '-proc:none', '-nowarn', '-sourcepath',
                     lab.ROOT / 'mods/horizon/src/test/java', '-cp', dependencies, '-d', classes, oracle],
                    cwd=lab.ROOT, check=True, capture_output=True)
-    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--bin', 'horizon-client'], cwd=lab.ROOT,
+    subprocess.run(fast_bins.command('horizon-client'), cwd=lab.ROOT,
                    check=True, capture_output=True)
     import json
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
     binary = Path(metadata['target_directory']) / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
+    horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     client = ['java', '-Xmx1g', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.LocatorBarClient']
 
-    world = generate_world(vanilla_server, build)
+    world = generate_world(vanilla_server, build, share=True)
     vanilla_all = run_side('vanilla', vanilla_server, client, build, world)
     horizon_all = run_side('horizon', horizon_server, client, build, world)
     errors = [l for l in vanilla_all + horizon_all if ' error ' in f' {l} ' or 'disconnected' in l]

@@ -1,5 +1,11 @@
-//! Local measurements only for an explicitly requested `horizon-launcher benchmark`.
-//! Ordinary launches do not probe hardware, aggregate metrics or write benchmark files.
+//! The launcher's own measurements, in the benchmark report format (docs/benchmark-report.md):
+//! start to the first frame, the release list fetch, installs and preparing, Play to the game's
+//! first frame, its memory, UI frame times and size. Horizon Clean: only for an explicitly
+//! requested `horizon-launcher benchmark`; ordinary launches do not probe hardware, aggregate
+//! metrics or write benchmark files. Nothing leaves the machine.
+//!
+//! `horizon-launcher benchmark` measures the same things on purpose: several starts (the first is
+//! the cold one), page switching, repeated release list fetches, idle CPU.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -437,10 +443,6 @@ fn binary_bytes() -> Option<f64> {
 mod tests {
     use super::*;
 
-    fn measured() -> Perf {
-        Perf::with_collection("test", true)
-    }
-
     #[test]
     fn ordinary_start_does_not_collect_or_write_benchmarks() {
         let mut perf = Perf::with_collection("session", false);
@@ -463,7 +465,7 @@ mod tests {
 
     #[test]
     fn performance_tracking_starts_without_hardware_probes() {
-        let mut perf = measured();
+        let mut perf = Perf::with_collection("test", true);
         perf.keep_local_log(false);
         assert!(perf.hardware.is_none());
         assert_eq!(perf.report.hardware.os, std::env::consts::OS);
@@ -473,7 +475,7 @@ mod tests {
 
     #[test]
     fn background_hardware_details_preserve_recorded_metrics() {
-        let mut perf = measured();
+        let mut perf = Perf::with_collection("test", true);
         perf.keep_local_log(false);
         perf.record("launcher.start_ms", 125.);
         let (sender, receiver) = mpsc::channel();
@@ -498,7 +500,7 @@ mod tests {
 
     #[test]
     fn the_first_frame_is_the_start_and_close_frames_are_ui_frames() {
-        let mut perf = measured();
+        let mut perf = Perf::with_collection("test", true);
         perf.keep_local_log(false);
         assert!(perf.frame(), "the first frame");
         assert!(!perf.frame());
@@ -520,7 +522,7 @@ mod tests {
 
     #[test]
     fn a_bench_window_waits_for_its_first_frame_then_switches_pages() {
-        let mut perf = measured();
+        let mut perf = Perf::with_collection("test", true);
         perf.keep_local_log(false);
         let mut bench = Bench {
             out: std::env::temp_dir().join("unused"),

@@ -12,7 +12,8 @@ Each server starts in offline mode in a folder holding a usercache.json with a l
 one, entries without a date, with a bad date, without an id, and not an object. The console then
 whitelists, ops, deops and bans players: the cached one in another case, the expired one, the account the
 service knows, names it doesn't know, a name too long to ask about. The server restarts in online mode,
-where a name nobody knows is no player at all, and stops. Compared exactly: the console's replies, the
+where a name nobody knows is no player at all. A final restart with a second JSON array after the
+cache checks whether the server still uses the first array. Compared exactly: the console's replies, the
 names asked of the service in order, and usercache.json, whitelist.json, ops.json and
 banned-players.json after each run (the dates the servers wrote are placeholders).
 
@@ -32,9 +33,10 @@ import time
 import urllib.parse
 
 try:
-    from . import lab, test_rust_parity as base
+    from . import fast_bins, lab, test_rust_parity as base
     from .test_dedicated_server_parity import Server, free_port
 except ImportError:
+    import fast_bins
     import lab
     import test_rust_parity as base
     from test_dedicated_server_parity import Server, free_port
@@ -192,10 +194,15 @@ def run_side(label, command, build, services):
         shutil.rmtree(directory)
     directory.mkdir(parents=True)
     (directory / 'eula.txt').write_text('eula=true\n')
-    (directory / 'usercache.json').write_text(json.dumps(SEEDED), encoding='utf-8')
+    cache = directory / 'usercache.json'
+    cache.write_text(json.dumps(SEEDED) + ' \r\n\t', encoding='utf-8')
     transcript = []
     run(label, command, build, services, OFFLINE, False, transcript)
     run(label, command, build, services, ONLINE, True, transcript)
+    # A rejected cache makes the same name miss and reach the profile service.
+    cache.write_text(json.dumps(SEEDED[:1]) + ' []', encoding='utf-8')
+    steps = [('op SEEDED', r'System chat: (Made|That player does not exist)')]
+    run(label, command, build, services, steps, True, transcript)
     return transcript
 
 
@@ -205,7 +212,7 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     report = build / 'report.json'
     report.unlink(missing_ok=True)
-    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--bin', 'horizon-client'], cwd=lab.ROOT,
+    subprocess.run(fast_bins.command('horizon-client'), cwd=lab.ROOT,
                    check=True, capture_output=True)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
@@ -215,7 +222,7 @@ def main():
     dependencies = os.pathsep.join(map(str, [jars['server'], *libraries]))
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', f'-Dminecraft.api.discovery.host={discovery}',
                       '-cp', dependencies, 'net.minecraft.server.Main', 'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
+    horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     os.environ['HORIZON_API_DISCOVERY'] = discovery
     try:
         vanilla = run_side('vanilla', vanilla_server, build, services)

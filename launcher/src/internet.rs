@@ -7,6 +7,9 @@ use super::*;
 use horizon_launcher::tailscale::{self, Api, Invite, Reach, State};
 use serde_json::Value;
 
+mod router_panel;
+pub(super) use router_panel::{quit, restart, stop_on_quit};
+
 /// How often Tailscale's state is read while the panel shows.
 const POLL: Duration = Duration::from_secs(10);
 /// How often the invitations and access controls are read again while the panel shows, so an
@@ -21,13 +24,15 @@ pub(super) enum Event {
     /// An action finished: what to tell the player, and whether to read invites and policy again.
     Done(Result<String, String>),
     Invited(Result<Invite, String>),
+    /// Linux sign-in started, then failed (its password prompt, say): what to tell the player.
+    SignInFailed(String),
 }
 
 pub(super) struct Internet {
     state: Option<State>,
     reading: bool,
     read: Option<Instant>,
-    /// The access token, once read from the keychain (None: not read yet; Some(None): none).
+    /// The access token, once read from storage (None: not read yet; Some(None): none).
     token: Option<Option<String>>,
     asking_token: bool,
     invites: Option<Result<Vec<Invite>, String>>,
@@ -67,6 +72,22 @@ impl Internet {
             tx,
             rx,
         }
+    }
+
+    fn forget_token(&mut self, store: &dyn account::SecretStore) {
+        if let Err(error) = store.delete(tailscale::TOKEN_KEY) {
+            self.message = Some(Err(error));
+            return;
+        }
+        self.token = Some(None);
+        self.invites = None;
+        self.policy = None;
+        self.fresh = None;
+        self.message = Some(Ok(
+            "The access token is forgotten. Delete it in Tailscale's admin \
+                             console too (Settings, Keys) if you won't use it again."
+                .into(),
+        ));
     }
 
     fn node(&self) -> Option<&tailscale::Node> {
@@ -147,7 +168,21 @@ impl Launcher {
                 }
                 self.internet_load();
             }
+            Event::SignInFailed(message) => i.message = Some(Err(message)),
         }
+    }
+
+    /// Opens Tailscale (or, on Linux, starts its sign-in): a failure after the start, which
+    /// the start itself cannot return, arrives as [`Event::SignInFailed`].
+    fn start_tailscale(&mut self) -> Result<(), String> {
+        let (failed_tx, failed_rx) = std::sync::mpsc::channel();
+        let tx = self.internet.tx.clone();
+        std::thread::spawn(move || {
+            if let Ok(message) = failed_rx.recv() {
+                let _ = tx.send(Event::SignInFailed(message));
+            }
+        });
+        tailscale::open_app(&failed_tx)
     }
 
     /// Reads the invitations and the access controls (needs the token and a running Tailscale).
@@ -184,20 +219,6 @@ impl Launcher {
         };
         self.internet.token = Some(Some(token));
         self.internet_load();
-    }
-
-    fn forget_token(&mut self) {
-        let _ = account::keychain().delete(tailscale::TOKEN_KEY);
-        let i = &mut self.internet;
-        i.token = Some(None);
-        i.invites = None;
-        i.policy = None;
-        i.fresh = None;
-        i.message = Some(Ok(
-            "The access token is forgotten. Delete it in Tailscale's admin \
-                             console too (Settings, Keys) if you won't use it again."
-                .into(),
-        ));
     }
 
     pub(super) fn invite_friend(&mut self) {
@@ -315,7 +336,7 @@ impl Launcher {
                 let open = button("ts-open", "Open Tailscale", Kind::Secondary, &t)
                     .bg(t.plate)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        if let Err(e) = tailscale::open_app() {
+                        if let Err(e) = this.start_tailscale() {
                             this.internet.message = Some(Err(e));
                         }
                         this.internet.read = None;
@@ -336,7 +357,7 @@ impl Launcher {
                         match &auth_url {
                             Some(url) => cx.open_url(url),
                             None => {
-                                if let Err(e) = tailscale::open_app() {
+                                if let Err(e) = this.start_tailscale() {
                                     this.internet.message = Some(Err(e));
                                 }
                             }
@@ -349,10 +370,10 @@ impl Launcher {
                         "Tailscale is installed. Sign in with your own account in Tailscale (Horizon never sees it), then come back here.",
                     )))
                     .when(cfg!(target_os = "linux"), |d| {
-                        d.child(line(trf(
-                            "On Linux, run `{cmd}` in a terminal and open the link it prints.",
-                            &[("cmd", tailscale::LINUX_LOGIN)],
-                        )))
+                        d.child(line(
+                            tr("On Linux, Sign in asks for your password to start Tailscale, then opens its sign-in page.")
+                                .into(),
+                        ))
                     })
                     .child(div().flex().gap(px(8.)).child(sign_in).child(check));
                 return self.internet_message(panel);
@@ -394,8 +415,6 @@ impl Launcher {
         panel = panel.child(where_);
         panel = panel.child(
             div()
-                .border_t_1()
-                .border_color(t.rule)
                 .pt(px(12.))
                 .flex()
                 .flex_col()
@@ -450,7 +469,7 @@ impl Launcher {
                 .child(act(
                     button("ts-open", "Open Tailscale", Kind::Secondary, t).on_click(cx.listener(
                         |this, _: &ClickEvent, _, cx| {
-                            if let Err(e) = tailscale::open_app() {
+                            if let Err(e) = this.start_tailscale() {
                                 this.internet.message = Some(Err(e));
                             }
                             this.internet.read = None;
@@ -467,7 +486,7 @@ impl Launcher {
                             match &auth_url {
                                 Some(url) => cx.open_url(url),
                                 None => {
-                                    if let Err(e) = tailscale::open_app() {
+                                    if let Err(e) = this.start_tailscale() {
                                         this.internet.message = Some(Err(e));
                                     }
                                 }
@@ -487,6 +506,7 @@ impl Launcher {
                 let text = address.clone();
                 let copy = ui::icon_button(
                     "ts-copy",
+                    tr("Copy"),
                     if copied { "tick-02" } else { "copy-01" },
                     36.,
                     17.,
@@ -589,8 +609,12 @@ impl Launcher {
                             .child(link("ts-keys", "Make a token", tailscale::KEYS)),
                     )
                     .child(line(
-                        tr("Settings, Keys, Generate access token. It's kept in this computer's keychain and only sent to Tailscale.")
-                            .into(),
+                        if cfg!(target_os = "macos") {
+                            tr("Settings, Keys, Generate access token. Horizon saves it in the encrypted secrets file and only sends it to Tailscale.")
+                        } else {
+                            tr("Settings, Keys, Generate access token. It's kept in this computer's keychain and only sent to Tailscale.")
+                        }
+                        .into(),
                     ));
             } else {
                 d = d.child(div().flex().gap(px(8.)).child(machines).child(
@@ -651,7 +675,7 @@ impl Launcher {
         }
         match self.internet.invites.clone() {
             Some(Ok(list)) if !list.is_empty() => {
-                let mut rows = div().flex().flex_col().border_t_1().border_color(t.rule);
+                let mut rows = div().flex().flex_col();
                 for (n, inv) in list.into_iter().enumerate() {
                     let who = match (&inv.accepted_by, &inv.email) {
                         (Some(by), _) => format!("Shared with {by}"),
@@ -833,10 +857,22 @@ impl Launcher {
         d.child(div().flex().child(
             button("ts-forget", tr("Forget the access token"), Kind::Ghost, &t).on_click(
                 cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.forget_token();
+                    this.internet.forget_token(account::keychain());
                     cx.notify();
                 }),
             ),
         ))
     }
+}
+
+#[test]
+fn failed_token_deletion_shows_the_error_and_keeps_forget_available() {
+    let dir = tempfile::tempdir().unwrap();
+    // A directory in place of the lock file makes deletion fail.
+    std::fs::create_dir(dir.path().join("secrets.lock")).unwrap();
+    let mut panel = Internet::new();
+    panel.token = Some(Some("saved".into()));
+    panel.forget_token(&account::FileStore::new(dir.path().join("secrets.json")));
+    assert!(matches!(panel.message, Some(Err(_))));
+    assert_eq!(panel.token().as_deref(), Some("saved"));
 }

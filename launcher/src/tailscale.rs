@@ -4,7 +4,7 @@
 //!
 //! The launcher never signs in for anyone and never uses Funnel: signing in happens in Tailscale's own app
 //! or page, and the access token is one the player makes in the admin console and pastes here (it is
-//! kept in the system keychain). `HORIZON_LAUNCHER_TAILSCALE` (the CLI) and `HORIZON_TAILSCALE_API` (the
+//! kept in the launcher secrets file on macOS and the system keychain elsewhere). `HORIZON_LAUNCHER_TAILSCALE` (the CLI) and `HORIZON_TAILSCALE_API` (the
 //! API's address) point the tests at stand-ins.
 use serde_json::{json, Value};
 use std::path::PathBuf;
@@ -17,7 +17,7 @@ pub const ADMIN: &str = "https://login.tailscale.com/admin";
 pub const KEYS: &str = "https://login.tailscale.com/admin/settings/keys";
 /// The access controls page.
 pub const ACCESS: &str = "https://login.tailscale.com/admin/acls/file";
-/// The keychain entry of the player's API access token.
+/// The storage key for the player's API access token.
 pub const TOKEN_KEY: &str = "tailscale-api-token";
 
 /// Where to download Tailscale for this system.
@@ -30,9 +30,6 @@ pub fn install_url() -> &'static str {
         "https://tailscale.com/download/linux"
     }
 }
-
-/// The command that signs this computer in on Linux (it opens a link to finish in the browser).
-pub const LINUX_LOGIN: &str = "sudo tailscale up --operator=$USER";
 
 /// The `tailscale` command, wherever the installer put it.
 pub fn cli() -> Option<PathBuf> {
@@ -180,16 +177,16 @@ pub fn parse_status(v: &Value) -> State {
     }
 }
 
-/// Opens the Tailscale app, where the player signs in (macOS and Windows; Linux has no app).
-pub fn open_app() -> Result<(), String> {
+/// Opens the Tailscale app, where the player signs in (macOS and Windows). Linux has no app:
+/// there [`linux_sign_in`] starts the sign-in and reports a failure after it started (a
+/// dismissed password prompt, say) on `failed`, keeping the sign-in itself asynchronous.
+pub fn open_app(failed: &std::sync::mpsc::Sender<String>) -> Result<(), String> {
     let result = if cfg!(target_os = "macos") {
         Command::new("open").args(["-a", "Tailscale"]).status()
     } else if cfg!(windows) {
         Command::new(r"C:\Program Files\Tailscale\tailscale-ipn.exe").status()
     } else {
-        return Err(format!(
-            "Run `{LINUX_LOGIN}` in a terminal and open the link it prints."
-        ));
+        return linux_sign_in(failed);
     };
     match result {
         Ok(s) if s.success() => Ok(()),
@@ -197,6 +194,79 @@ pub fn open_app() -> Result<(), String> {
             Err("Tailscale's app didn't open: start it from your applications.".into())
         }
     }
+}
+
+/// Linux: runs `tailscale up --operator=<player>` as root through pkexec (the desktop's own
+/// password prompt), so this computer joins and the player may use the CLI from then on, and
+/// opens the sign-in link it prints in the browser. Returns once it started; it ends when the
+/// sign-in is finished.
+fn linux_sign_in(failed: &std::sync::mpsc::Sender<String>) -> Result<(), String> {
+    let cli = cli().ok_or_else(|| crate::i18n::tr("Tailscale isn't installed."))?;
+    let user = std::env::var("USER")
+        .map_err(|_| crate::i18n::tr("Your user name isn't known (USER is unset)."))?;
+    let mut child = Command::new("pkexec")
+        .arg(cli)
+        .arg("up")
+        .arg(format!("--operator={user}"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            crate::i18n::trf(
+                "The system's password prompt (pkexec) didn't start: {error}",
+                &[("error", &e.to_string())],
+            )
+        })?;
+    let stderr = child.stderr.take();
+    let failed = failed.clone();
+    std::thread::spawn(move || {
+        // Read to the end, so the command never writes into a closed pipe.
+        let diagnostic = stderr.map_or_else(String::new, |stderr| {
+            read_sign_in(stderr, |url| {
+                Command::new("xdg-open").arg(url).spawn().is_ok()
+            })
+        });
+        let problem = match child.wait() {
+            Ok(status) if status.success() => return,
+            Ok(status) if diagnostic.is_empty() => status.to_string(),
+            Ok(status) => format!("{status}: {diagnostic}"),
+            Err(e) => e.to_string(),
+        };
+        let _ = failed.send(crate::i18n::trf(
+            "Tailscale's sign-in didn't finish: {problem}",
+            &[("problem", &problem)],
+        ));
+    });
+    Ok(())
+}
+
+/// Reads all that `tailscale up` prints, a line that isn't UTF-8 included, and gives `open` the
+/// sign-in link until it opened once. Returns the last line: the diagnostic if the sign-in then
+/// fails (a dismissed password prompt, say), which the caller shows instead of discarding it.
+fn read_sign_in(output: impl std::io::Read, mut open: impl FnMut(&str) -> bool) -> String {
+    use std::io::BufRead;
+    let mut opened = false;
+    let mut diagnostic = String::new();
+    for line in std::io::BufReader::new(output)
+        .split(b'\n')
+        .map_while(Result::ok)
+    {
+        let line = String::from_utf8_lossy(&line);
+        // A link with a byte that isn't UTF-8 in it is no link to open.
+        if let Some(url) = line
+            .split_whitespace()
+            .find(|w| w.starts_with("https://") && !w.contains(char::REPLACEMENT_CHARACTER))
+        {
+            if !opened {
+                opened = open(url);
+            }
+        }
+        if !line.trim().is_empty() {
+            diagnostic = line.trim().to_string();
+        }
+    }
+    diagnostic
 }
 
 // ----- The API --------------------------------------------------------------------------------------

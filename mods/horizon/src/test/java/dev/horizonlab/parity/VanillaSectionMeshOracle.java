@@ -2,8 +2,6 @@ package dev.horizonlab.parity;
 
 import com.google.gson.*;
 import com.mojang.blaze3d.platform.NativeImage;
-import com.mojang.blaze3d.vertex.QuadInstance;
-import com.mojang.blaze3d.vertex.VertexConsumer;
 import com.mojang.serialization.JsonOps;
 import java.io.*;
 import java.nio.charset.StandardCharsets;
@@ -227,6 +225,11 @@ public final class VanillaSectionMeshOracle {
         }
     }
     private static String layer(ChunkSectionLayer layer) { return layer.name().toLowerCase(Locale.ROOT); }
+    /** 26.4 keeps one tint colour per quad and the shade/AO brightness as per-vertex
+     * bytes; recombine them into the single per-vertex colour 26.3 reported. */
+    private static int shadedColor(int color, int brightness) {
+        return ARGB.multiply(color, ARGB.color(brightness, brightness, brightness));
+    }
     private static Object scene(JsonObject row, Models models, FluidStateModelSet fluids, HolderLookup.RegistryLookup<Biome> biomeLookup) {
         var scene = new Scene();
         var light = row.getAsJsonArray("light");
@@ -258,9 +261,9 @@ public final class VanillaSectionMeshOracle {
             int slot = Arrays.asList(FLUID_SPRITES).indexOf(recorder.sprite);
             for (int i = 0; i < 4; i++) {
                 var p = quad.position(i); long uv = quad.packedUV(i);
-                float u = Float.intBitsToFloat((int) (uv >>> 32));
-                recorder.vertex(p.x() + x, p.y() + y, p.z() + z, instance.getColor(i),
-                    slot < 0 ? u : u * STRIP - 2 * slot, Float.intBitsToFloat((int) uv), instance.getLightCoordsWithEmission(i, emission));
+                float u = net.minecraft.client.model.geom.builders.UVPair.unpackU(uv);
+                recorder.vertex(p.x() + x, p.y() + y, p.z() + z, shadedColor(instance.getColor(), instance.getBrightness(i) & 0xFF),
+                    slot < 0 ? u : u * STRIP - 2 * slot, net.minecraft.client.model.geom.builders.UVPair.unpackV(uv), instance.getLightCoordsWithEmission(i, emission));
             }
         };
         int baseY = row.get("section_y").getAsInt() * 16;
@@ -270,21 +273,15 @@ public final class VanillaSectionMeshOracle {
             recorder.block = pos.immutable();
             var fluid = state.getFluidState();
             if (!fluid.isEmpty()) {
-                fluidRenderer.tesselate(scene, pos, sectionLayer -> new VertexConsumer() {
-                    public void addVertex(float x, float y, float z, int color, float u, float v, int overlay, int light, float nx, float ny, float nz) {
+                fluidRenderer.tesselate(scene, pos, (sectionLayer, x, y, z, quad, color, brightness, lightCoords) -> {
+                    for (int i = 0; i < 4; i++) {
+                        var p = quad.position(i); long uv = quad.packedUV(i);
+                        float u = net.minecraft.client.model.geom.builders.UVPair.unpackU(uv);
                         int slot = (int) Math.floor(u * STRIP / 2.0f);
                         recorder.kind = "fluid"; recorder.layer = layer(sectionLayer); recorder.sprite = FLUID_SPRITES[slot];
-                        recorder.vertex(x, y, z, color, u * STRIP - 2 * slot, v, light);
+                        recorder.vertex(p.x() + x, p.y() + y, p.z() + z,
+                            ARGB.scaleRGB(color, (brightness & 0xFF) / 255.0F), u * STRIP - 2 * slot, net.minecraft.client.model.geom.builders.UVPair.unpackV(uv), lightCoords);
                     }
-                    public VertexConsumer addVertex(float x, float y, float z) { throw new AssertionError(); }
-                    public VertexConsumer setColor(int r, int g, int b, int a) { throw new AssertionError(); }
-                    public VertexConsumer setColor(int color) { throw new AssertionError(); }
-                    public VertexConsumer setUv(float u, float v) { throw new AssertionError(); }
-                    public VertexConsumer setUv1(int u, int v) { throw new AssertionError(); }
-                    public VertexConsumer setUv2(int u, int v) { throw new AssertionError(); }
-                    public VertexConsumer setUv3(float u, float v) { throw new AssertionError(); }
-                    public VertexConsumer setNormal(float x, float y, float z) { throw new AssertionError(); }
-                    public VertexConsumer setLineWidth(float width) { throw new AssertionError(); }
                 }, state, fluid);
             }
             if (state.getRenderShape() == RenderShape.MODEL) {
@@ -323,15 +320,16 @@ public final class VanillaSectionMeshOracle {
         LeavesBlock.setCutoutLeaves(true);
         GrassColor.init(colormap("grass")); FoliageColor.init(colormap("foliage")); DryFoliageColor.init(colormap("dry_foliage"));
         COLORS = BlockColors.createDefault();
-        if (args[0].equals("facts")) {
-            try (var output = Files.newBufferedWriter(Path.of(args[1]))) {
+        boolean factsOnly = args[0].equals("facts");
+        if (factsOnly || args.length == 4) {
+            try (var output = Files.newBufferedWriter(Path.of(factsOnly ? args[1] : args[3]))) {
                 int id = 0;
                 for (var state : Block.BLOCK_STATE_REGISTRY) {
                     if (Block.getId(state) != id) throw new AssertionError("state registry order");
                     output.write(JSON.toJson(facts(state, id++))); output.newLine();
                 }
             }
-            return;
+            if (factsOnly) return;
         }
         var rows = new ArrayList<JsonObject>();
         try (var input = Files.newBufferedReader(Path.of(args[0]))) {

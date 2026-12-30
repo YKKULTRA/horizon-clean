@@ -16,9 +16,12 @@ use alloc::vec::Vec;
 use super::{
     ast::StructLayout,
     error::{Error, ErrorKind},
-    Span,
+    Nesting, Result, Span,
 };
-use crate::{proc::Alignment, Handle, Scalar, Type, TypeInner, UniqueArena};
+use crate::{
+    proc::Alignment, valid::MAX_TYPE_SIZE, FastHashMap, Handle, Scalar, Type, TypeInner,
+    UniqueArena,
+};
 
 /// Struct with information needed for defining a struct member.
 ///
@@ -40,13 +43,23 @@ pub struct TypeAlignSpan {
 /// The functions returns a [`TypeAlignSpan`] which has a `ty` member this
 /// should be used as the struct member type because for example arrays may have
 /// to change the stride and as such need to have a different type.
-pub fn calculate_offset(
+///
+/// When the layout rewrites the type (a padded stride or offset, or a
+/// two-row std140 matrix becoming an array of columns), `value_types`
+/// records the in-memory type against the declared type it came from, at
+/// every level of nesting. A whole-value load of the in-memory type has to
+/// be rebuilt part by part into the declared type; the two are not
+/// interchangeable in the IR.
+pub(super) fn calculate_offset(
     mut ty: Handle<Type>,
     meta: Span,
     layout: StructLayout,
     types: &mut UniqueArena<Type>,
+    value_types: &mut FastHashMap<Handle<Type>, Handle<Type>>,
     errors: &mut Vec<Error>,
-) -> TypeAlignSpan {
+    nesting: Nesting,
+) -> Result<TypeAlignSpan> {
+    let declared = ty;
     // When using the std430 storage layout, shader storage blocks will be laid out in buffer storage
     // identically to uniform and shader storage blocks using the std140 layout, except
     // that the base alignment and stride of arrays of scalars and vectors in rule 4 and of
@@ -70,9 +83,9 @@ pub fn calculate_offset(
         // 4. If the member is an array of scalars or vectors, the base alignment and array
         // stride are set to match the base alignment of a single array element, according
         // to rules (1), (2), and (3), and rounded up to the base alignment of a vec4.
-        // TODO: Matrices array
         TypeInner::Array { base, size, .. } => {
-            let info = calculate_offset(base, meta, layout, types, errors);
+            let nesting = nesting.descend(meta)?;
+            let info = calculate_offset(base, meta, layout, types, value_types, errors, nesting)?;
 
             let name = types[ty].name.clone();
 
@@ -85,10 +98,15 @@ pub fn calculate_offset(
             };
 
             let span = match size {
-                crate::ArraySize::Constant(size) => size.get() * stride,
+                crate::ArraySize::Constant(size) => size.get().checked_mul(stride),
                 crate::ArraySize::Pending(_) => unreachable!(),
-                crate::ArraySize::Dynamic => stride,
-            };
+                crate::ArraySize::Dynamic => Some(stride),
+            }
+            .filter(|span| *span <= MAX_TYPE_SIZE)
+            .ok_or(Error {
+                kind: ErrorKind::TypeTooLarge,
+                meta,
+            })?;
 
             let ty_span = types.get_span(ty);
             ty = types.insert(
@@ -119,10 +137,6 @@ pub fn calculate_offset(
             // See comment at the beginning of the function
             if StructLayout::Std430 != layout {
                 align = align.max(Alignment::MIN_UNIFORM);
-            }
-
-            // See comment on the error kind
-            if StructLayout::Std140 == layout {
                 // Do the f16 test first, as it's more specific
                 if scalar == Scalar::F16 {
                     errors.push(Error {
@@ -133,7 +147,37 @@ pub fn calculate_offset(
                         meta,
                     });
                 }
-                if rows == crate::VectorSize::Bi {
+                if layout == StructLayout::Std140Uniform
+                    && rows == crate::VectorSize::Bi
+                    && scalar == Scalar::F32
+                {
+                    // A matrix in the IR has no stride field. Use the equivalent
+                    // array of columns in memory, including inside arrays and
+                    // structs. GLSL arrays are anonymous; naming this one for its
+                    // value type keeps it distinct from a real vec2[C] in the
+                    // type arena; `value_types` lets Context recover the
+                    // matrix on load.
+                    let base = types.insert(
+                        Type {
+                            name: None,
+                            inner: TypeInner::Vector { size: rows, scalar },
+                        },
+                        meta,
+                    );
+                    ty = types.insert(
+                        Type {
+                            name: Some(alloc::format!("mat{}x2", columns as u32)),
+                            inner: TypeInner::Array {
+                                base,
+                                size: crate::ArraySize::Constant(
+                                    core::num::NonZeroU32::new(columns as u32).unwrap(),
+                                ),
+                                stride: align.round_up(rows as u32 * scalar.width as u32),
+                            },
+                        },
+                        meta,
+                    );
+                } else if rows == crate::VectorSize::Bi {
                     errors.push(Error {
                         kind: ErrorKind::UnsupportedMatrixWithTwoRowsInStd140 {
                             columns: columns as u8,
@@ -146,13 +190,15 @@ pub fn calculate_offset(
             (align, align * columns as u32)
         }
         TypeInner::Struct { ref members, .. } => {
+            let nesting = nesting.descend(meta)?;
             let mut span = 0;
             let mut align = Alignment::ONE;
             let mut members = members.clone();
             let name = types[ty].name.clone();
 
             for member in members.iter_mut() {
-                let info = calculate_offset(member.ty, meta, layout, types, errors);
+                let info =
+                    calculate_offset(member.ty, meta, layout, types, value_types, errors, nesting)?;
 
                 let member_alignment = info.align;
                 span = member_alignment.round_up(span);
@@ -161,10 +207,22 @@ pub fn calculate_offset(
                 member.ty = info.ty;
                 member.offset = span;
 
-                span += info.span;
+                span = span
+                    .checked_add(info.span)
+                    .filter(|span| *span <= MAX_TYPE_SIZE)
+                    .ok_or(Error {
+                        kind: ErrorKind::TypeTooLarge,
+                        meta,
+                    })?;
             }
 
             span = align.round_up(span);
+            if span > MAX_TYPE_SIZE {
+                return Err(Error {
+                    kind: ErrorKind::TypeTooLarge,
+                    meta,
+                });
+            }
 
             let ty_span = types.get_span(ty);
             ty = types.insert(
@@ -186,5 +244,9 @@ pub fn calculate_offset(
         }
     };
 
-    TypeAlignSpan { ty, align, span }
+    if ty != declared {
+        value_types.insert(ty, declared);
+    }
+
+    Ok(TypeAlignSpan { ty, align, span })
 }

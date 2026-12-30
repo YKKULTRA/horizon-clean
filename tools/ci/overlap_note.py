@@ -46,7 +46,7 @@ IGNORED = re.compile(r"(?:^|/)(?:Cargo\.lock|Cargo\.toml|lib\.rs|mod\.rs|main\.r
 HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,\d+)? @@ ?(.*)$")
 # A hunk that only adds lines whose first real one (past blanks, comments and attributes) declares an item: new code.
 SKIP_LINE = re.compile(r"^\+\s*(?:$|//|#\[|#(?!\[)|@)")
-NEW_ITEM = re.compile(r"^\+\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern)\s+)*"
+NEW_ITEM = re.compile(r"^\+\s*(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern(?:\s+\"[^\"]*\")?)\s+)*"
                       r"(?:fn|def|class|impl|struct|enum|trait|mod|macro_rules!)\b")
 # Functions only: an `impl`, `class` or `mod` header would make every change in a big block the same "function".
 NAME = re.compile(r"\b(?:fn|def)\s+([^\s(<{:]+)")
@@ -155,7 +155,10 @@ def gh(*args: str) -> str:
 def git(*args: str, check: bool = True) -> str:
     r = subprocess.run(["git", *SAFE_GIT, *args], capture_output=True, text=True)
     if check and r.returncode != 0:
-        raise RuntimeError(f"git {args[0]}: {r.stderr.strip()[:300]}")
+        i = 0
+        while i + 1 < len(args) and args[i] == "-c":  # name the subcommand, not a leading -c pair
+            i += 2
+        raise RuntimeError(f"git {args[i] if i < len(args) else ''}: {r.stderr.strip()[:300]}")
     return r.stdout
 
 
@@ -227,15 +230,19 @@ def fill_functions(pulls: list[Pull], base: str = "origin/main") -> None:
         held = present([p.head for p in pulls])
         missing = [p.head for p in pulls if p.head and p.head not in held]
         if missing:  # a bare `git fetch origin` would fetch every branch
-            git("fetch", "--quiet", "--no-tags", "origin", *missing, check=False)
+            # Fail closed: a head that cannot be fetched (force-pushed away since the API read, a network or
+            # blob failure) must abort the run, not read as "changes no functions" and clear a true note.
+            git("fetch", "--quiet", "--no-tags", "origin", *missing)
             held = present([p.head for p in pulls])
 
         def diff(p: Pull) -> str:
             files = [x for x in p.files if not IGNORED.search(x)]
-            if p.head not in held or not files:
-                return ""  # force-pushed away, or only lists and manifests
+            if not files:
+                return ""  # only lists and manifests
+            if p.head not in held:
+                raise RuntimeError(f"head {p.head} of #{p.number} could not be fetched")
             return git(*attrs, "diff", "-U0", "--no-color", "--no-ext-diff", "--no-textconv", f"{base}...{p.head}",
-                       "--", *files, check=False)
+                       "--", *files)
 
         # Each diff fetches its own blobs from the server: in parallel, the waits overlap.
         with ThreadPoolExecutor(max_workers=8) as pool:
@@ -261,15 +268,18 @@ class Api:
     def __init__(self, repo: str):
         self.repo = repo
 
-    def own_note(self, n: int) -> int | None:
+    def own_note(self, n: int) -> list[int]:
+        """Every marker comment this bot wrote on the pull request, in the order GitHub lists them."""
         raw = gh("api", "--paginate", f"repos/{self.repo}/issues/{n}/comments?per_page=100", "--jq",
                  f'.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("{MARKER}"))) | .id')
-        ids = raw.split()
-        return int(ids[0]) if ids else None
+        return [int(value) for value in raw.split()]
 
-    def write(self, n: int, comment: int | None, text: str) -> None:
-        if comment:
-            gh("api", "-X", "PATCH", f"repos/{self.repo}/issues/comments/{comment}", "-f", f"body={text}")
+    def write(self, n: int, comments: list[int], text: str) -> None:
+        """Edit the one note in place; delete the extras two racing runs may have created (AGENTS.md: one comment)."""
+        if comments:
+            gh("api", "-X", "PATCH", f"repos/{self.repo}/issues/comments/{comments[0]}", "-f", f"body={text}")
+            for extra in comments[1:]:
+                gh("api", "-X", "DELETE", f"repos/{self.repo}/issues/comments/{extra}")
         else:
             gh("api", f"repos/{self.repo}/issues/{n}/comments", "-f", f"body={text}")
 
@@ -285,7 +295,7 @@ def event() -> int:
     text = note(compare(me, pulls))
     api = Api(repo)
     existing = api.own_note(number)
-    if text is None and existing is None:
+    if text is None and not existing:
         return 0
     api.write(number, existing, text or CLEARED)
     return 0

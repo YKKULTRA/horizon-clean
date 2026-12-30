@@ -4,9 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
+use horizon_shader_api::bundled::{BUNDLED, Bundled};
 use horizon_shader_api::{OptionKind, OptionPage, PackOption};
 
 pub const DIR: &str = "shaderpacks";
+/// Where the built-in packs are written, under `shaderpacks`: a hidden folder, so not listed
+/// itself.
+const BUILT_IN: &str = ".built-in";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -30,6 +34,8 @@ pub struct Entry {
     pub values: Vec<f64>,
     /// Its options page's `[[pages]]`; empty for one page of every option.
     pub pages: Vec<OptionPage>,
+    /// A Horizon pack that declares `[ray_tracing]`.
+    pub traces: bool,
 }
 
 impl Entry {
@@ -80,17 +86,89 @@ impl Entry {
     }
 }
 
+/// The packs the Shader Packs page lists: those in `dir` ([`scan`]) and the built-in ones, but
+/// for one whose id an installed pack has.
+pub fn list(dir: &Path) -> Vec<Entry> {
+    // Declared: a pack this build refuses has its id too, and `resolve` gives it that pack.
+    let installed: Vec<_> = horizon_files(dir)
+        .iter()
+        .filter_map(|file| horizon_shader_api::Pack::declared_id(&dir.join(file)))
+        .collect();
+    let built_in = BUNDLED
+        .iter()
+        .filter(|pack| !installed.iter().any(|id| id == pack.id))
+        .filter_map(|pack| place(dir, pack));
+    listed(dir, built_in.collect())
+}
+
+/// The Horizon packs installed in `dir`, by file name. One whose name isn't UTF-8 can't be picked.
+fn horizon_files(dir: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut files: Vec<_> = entries
+        .filter_map(|e| {
+            let file = e.file_name().to_str()?.to_owned();
+            (!file.starts_with('.') && horizon_shader_api::package::is_pack(&e.path()))
+                .then_some(file)
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Writes the built-in `pack` where the loader reads it: a file, as every pack is, so its
+/// options, checks and errors work the same. `None` where the folder can't be written.
+fn place(dir: &Path, pack: &Bundled) -> Option<PathBuf> {
+    use std::sync::{Mutex, PoisonError};
+    // Packed once a run, compared every time: another build of the game may have written its own.
+    static PACKED: Mutex<Vec<(&str, Vec<u8>)>> = Mutex::new(Vec::new());
+    let folder = dir.join(BUILT_IN);
+    let path = folder.join(format!("{}.{}", pack.id, horizon_shader_api::EXTENSION));
+    let mut packed = PACKED.lock().unwrap_or_else(PoisonError::into_inner);
+    let bytes = match packed.iter().find(|(id, _)| *id == pack.id) {
+        Some((_, bytes)) => Ok(bytes.clone()),
+        None => pack.pack().and_then(|p| p.package()).inspect(|bytes| {
+            packed.push((pack.id, bytes.clone()));
+        }),
+    };
+    let written = bytes.and_then(|bytes| {
+        if std::fs::read(&path).is_ok_and(|there| there == bytes) {
+            return Ok(());
+        }
+        let partial = folder.join(format!("{}.{}.tmp", pack.id, std::process::id()));
+        std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::write(&partial, bytes))
+            .and_then(|()| std::fs::rename(&partial, &path))
+            .map_err(|e| e.to_string())
+    });
+    if let Err(e) = written {
+        log::warn!("built-in shader pack {}: {e}", pack.id);
+        return None;
+    }
+    Some(path)
+}
+
 /// The packs in `dir`, Horizon's first, each kind by title. A missing folder has none.
 pub fn scan(dir: &Path) -> Vec<Entry> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
+    listed(dir, Vec::new())
+}
+
+fn listed(dir: &Path, built_in: Vec<PathBuf>) -> Vec<Entry> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten();
     let mut paths: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     paths.sort();
+    let built_in_from = paths.len();
+    paths.extend(built_in);
     let mut keys = std::collections::HashSet::new();
     let mut packs: Vec<Entry> = paths
         .iter()
-        .filter_map(|p| entry(p))
+        .enumerate()
+        .filter_map(|(i, p)| {
+            let mut entry = entry(p)?;
+            if i >= built_in_from {
+                entry.file = format!("{BUILT_IN}/{}", entry.file);
+            }
+            Some(entry)
+        })
         .filter(|e| keys.insert(e.key.clone()))
         .collect();
     for pack in &mut packs {
@@ -117,9 +195,18 @@ fn entry(path: &Path) -> Option<Entry> {
         // Its manifest's name; a pack that can't be read is still listed, under its file
         // name: picking it says why in the chat.
         let manifest = horizon_shader_api::Pack::read_manifest(path).ok();
-        let (key, title, options, pages) = manifest.map_or_else(
-            || (file.clone(), file.clone(), Vec::new(), Vec::new()),
-            |m| (format!("horizon:{}", m.id), m.name, m.options, m.pages),
+        let (key, title, options, pages, traces) = manifest.map_or_else(
+            || (file.clone(), file.clone(), Vec::new(), Vec::new(), false),
+            |m| {
+                let traces = m.ray_tracing.is_some();
+                (
+                    format!("horizon:{}", m.id),
+                    m.name,
+                    m.options,
+                    m.pages,
+                    traces,
+                )
+            },
         );
         return Some(Entry {
             key,
@@ -129,6 +216,7 @@ fn entry(path: &Path) -> Option<Entry> {
             options,
             values: Vec::new(),
             pages,
+            traces,
         });
     }
     let zip = path.is_file()
@@ -143,13 +231,16 @@ fn entry(path: &Path) -> Option<Entry> {
         options: Vec::new(),
         values: Vec::new(),
         pages: Vec::new(),
+        traces: false,
     })
 }
 
 /// Resolves a saved identity, migrating a legacy native filename when its manifest or the
 /// launcher's `<id>-<version>.hshader` name identifies it. Duplicate IDs use the first filename
 /// in lexical order, matching `scan`; versions are free-form strings, not ordered versions.
-/// An absent arbitrary old filename cannot be attributed to a manifest safely.
+/// An absent arbitrary old filename cannot be attributed to a manifest safely. A saved identity
+/// whose pack this build refuses (another API line) keeps that pack's path, so loading it says
+/// why; a pack that reads comes first.
 pub fn resolve(dir: &Path, picked: &str) -> (String, PathBuf) {
     if picked.is_empty() {
         return (String::new(), dir.join(picked));
@@ -158,23 +249,17 @@ pub fn resolve(dir: &Path, picked: &str) -> (String, PathBuf) {
     if direct.exists() && !horizon_shader_api::package::is_pack(&direct) {
         return (picked.to_owned(), direct);
     }
-    let mut native: Vec<_> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let path = e.path();
-            let file = path.file_name()?.to_str()?.to_owned();
-            if file.starts_with('.') || !horizon_shader_api::package::is_pack(&path) {
-                return None;
-            }
-            Some((file, horizon_shader_api::Pack::read_manifest(&path).ok()?))
+    let files = horizon_files(dir);
+    let native: Vec<_> = files
+        .iter()
+        .filter_map(|file| {
+            let manifest = horizon_shader_api::Pack::cached_manifest(&dir.join(file)).ok()?;
+            Some((file, manifest))
         })
         .collect();
-    native.sort_by(|a, b| a.0.cmp(&b.0));
     let id = native
         .iter()
-        .find(|(file, _)| file == picked)
+        .find(|(file, _)| *file == picked)
         .map(|(_, m)| m.id.as_str())
         .or_else(|| picked.strip_prefix("horizon:"))
         .or_else(|| {
@@ -199,6 +284,18 @@ pub fn resolve(dir: &Path, picked: &str) -> (String, PathBuf) {
         migrate_values(&dir.join(file), &key);
         return (key, dir.join(file));
     }
+    if let Some(id) = picked.strip_prefix("horizon:") {
+        let declares = |file: &&String| {
+            horizon_shader_api::Pack::declared_id(&dir.join(file)).as_deref() == Some(id)
+        };
+        if let Some(file) = files.iter().find(declares) {
+            return (picked.to_owned(), dir.join(file));
+        }
+        let built_in = BUNDLED.iter().find(|pack| pack.id == id);
+        if let Some(path) = built_in.and_then(|pack| place(dir, pack)) {
+            return (picked.to_owned(), path);
+        }
+    }
     (picked.to_owned(), dir.join(picked))
 }
 
@@ -206,10 +303,13 @@ fn values_pack(pack: &Path, key: &str) -> PathBuf {
     key.strip_prefix("horizon:").map_or_else(
         || pack.to_path_buf(),
         |id| {
-            pack.parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join(".horizon-options")
-                .join(id)
+            let folder = pack.parent().unwrap_or_else(|| Path::new("."));
+            // A built-in pack's beside the installed packs', so one that replaces it keeps them.
+            let folder = match folder.parent() {
+                Some(dir) if folder.ends_with(BUILT_IN) => dir,
+                _ => folder,
+            };
+            folder.join(".horizon-options").join(id)
         },
     )
 }
@@ -269,6 +369,17 @@ pub fn load_values(pack: &Path, options: &[PackOption]) -> Vec<f64> {
                 .map_or_else(|| o.kind.default_constant(), |&v| clamp(&o.kind, v))
         })
         .collect()
+}
+
+/// Whether the player's options switch the Horizon pack at `path` off (`[frame] option` at 0).
+pub fn switched_off(path: &Path) -> bool {
+    let Ok(manifest) = horizon_shader_api::Pack::cached_manifest(path) else {
+        return false;
+    };
+    manifest.runs_while.is_some_and(|i| {
+        let values = native_values_pack(path, &manifest.id);
+        load_values(&values, &manifest.options)[i] == 0.0
+    })
 }
 
 /// Saves non-default values. An empty file records a reset, so old sidecars stay retired.
@@ -418,7 +529,7 @@ mod tests {
 
     fn install(dir: &Path, file: &str, version: &str) {
         let manifest = format!(
-            "schema = 1\nid = \"warm\"\nname = \"Warm\"\nversion = \"{version}\"\napi = \"0.1\"\n\
+            "schema = 1\nid = \"warm\"\nname = \"Warm\"\nversion = \"{version}\"\napi = \"0.2\"\n\
             [[post]]\nfile = \"p.wgsl\"\n[[options]]\nid = \"strength\"\nname = \"Strength\"\ntype = \"float\"\ndefault = 1.0\nmin = 0.0\nmax = 2.0\nstep = 0.5\n"
         );
         let files = [
@@ -490,6 +601,56 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A saved identity whose pack is for a shader API line this build doesn't serve keeps
+    /// the pack's own path, where loading it says why it is refused; a pack with that id that
+    /// reads is the pick, whatever its file's name.
+    #[test]
+    fn a_saved_identity_keeps_the_path_of_a_pack_this_build_refuses() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-identity-retired-{}", std::process::id()));
+        let retired = dir.join("a-retired");
+        std::fs::create_dir_all(&retired).unwrap();
+        std::fs::write(
+            retired.join(horizon_shader_api::MANIFEST),
+            "schema = 1\nid = \"warm\"\nname = \"Warm\"\nversion = \"1\"\napi = \"0.1\"\n\
+             [[post]]\nfile = \"p.wgsl\"\n",
+        )
+        .unwrap();
+        let refusal = horizon_shader_api::Pack::read_manifest(&retired).unwrap_err();
+        assert!(refusal.contains("needs shader API 0.1"), "{refusal}");
+        assert_eq!(
+            resolve(&dir, "horizon:warm"),
+            ("horizon:warm".into(), retired.clone())
+        );
+        // Another id, and a manifest that isn't TOML, are nobody's identity.
+        assert_eq!(
+            resolve(&dir, "horizon:cold"),
+            ("horizon:cold".into(), dir.join("horizon:cold"))
+        );
+        // A pick by file name is that file, whatever else is installed: a pack whose manifest
+        // declares no id is not it.
+        let broken = dir.join("0-broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(horizon_shader_api::MANIFEST), "not = [toml").unwrap();
+        assert_eq!(
+            resolve(&dir, "a-retired"),
+            ("a-retired".into(), retired.clone())
+        );
+        std::fs::remove_dir_all(broken).unwrap();
+        install(&dir, "z.hshader", "2");
+        assert_eq!(
+            resolve(&dir, "horizon:warm"),
+            ("horizon:warm".into(), dir.join("z.hshader"))
+        );
+        std::fs::remove_file(dir.join("z.hshader")).unwrap();
+        std::fs::write(retired.join(horizon_shader_api::MANIFEST), "not = [toml").unwrap();
+        assert_eq!(
+            resolve(&dir, "horizon:warm"),
+            ("horizon:warm".into(), dir.join("horizon:warm"))
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn migrates_a_removed_registry_filename_and_resolves_duplicates_deterministically() {
         let dir = std::env::temp_dir().join(format!(
@@ -513,13 +674,91 @@ mod tests {
     }
 
     #[test]
+    fn a_built_in_pack_is_listed_picked_and_keeps_its_options() {
+        let dir = std::env::temp_dir().join(format!("horizon-built-in-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // No shaderpacks folder yet, as in a new game folder.
+        let mut packs = list(&dir);
+        assert_eq!(packs.len(), BUNDLED.len());
+        let i = packs
+            .iter()
+            .position(|p| p.key == "horizon:clear_view")
+            .unwrap();
+        assert_eq!(packs[i].title, "Clear View");
+        let (key, path) = resolve(&dir, "horizon:clear_view");
+        assert_eq!(key, "horizon:clear_view");
+        assert_eq!(path, dir.join(&packs[i].file));
+        horizon_shader_api::check(&horizon_shader_api::Pack::read(&path).unwrap()).unwrap();
+        // The loader reads the values the page saves.
+        packs[i].values[0] = 0.5;
+        packs[i].save_values(&dir);
+        assert_eq!(list(&dir)[i].values[0], 0.5);
+        let values = native_values_pack(&path, "clear_view");
+        assert_eq!(load_values(&values, &packs[i].options)[0], 0.5);
+        // The installed packs alone don't include it, and deleting it brings it back.
+        assert!(scan(&dir).is_empty());
+        std::fs::remove_file(&path).unwrap();
+        assert!(resolve(&dir, "horizon:clear_view").1.is_file());
+        // An installed pack with its id replaces it.
+        let own = dir.join("mine.hshader");
+        std::fs::copy(&path, &own).unwrap();
+        assert_eq!(resolve(&dir, "horizon:clear_view").1, own);
+        let packs = list(&dir);
+        assert_eq!(packs.len(), BUNDLED.len());
+        assert_eq!(packs[i].values[0], 0.5, "with the options set before");
+        std::fs::remove_file(&own).unwrap();
+        assert_eq!(list(&dir)[i].values[0], 0.5);
+        // Another build's file is replaced by this one's.
+        std::fs::write(&path, "another build's").unwrap();
+        resolve(&dir, "horizon:clear_view");
+        horizon_shader_api::Pack::read(&path).unwrap();
+        // One this build refuses is what its id gives, so the built-in row isn't offered.
+        let newer = dir.join("newer");
+        std::fs::create_dir_all(&newer).unwrap();
+        std::fs::write(
+            newer.join(horizon_shader_api::MANIFEST),
+            "schema = 1\nid = \"clear_view\"\nname = \"N\"\nversion = \"9\"\napi = \"9.0\"\n",
+        )
+        .unwrap();
+        assert_eq!(resolve(&dir, "horizon:clear_view").1, newer);
+        assert!(list(&dir).iter().all(|p| p.key != "horizon:clear_view"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// macOS refuses such a file name.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_pack_whose_file_name_is_not_utf8_leaves_the_built_in_one_listed() {
+        #[cfg(windows)]
+        let name = std::os::windows::ffi::OsStringExt::from_wide(&[0x61, 0xd800]);
+        #[cfg(target_os = "linux")]
+        let name = std::os::unix::ffi::OsStringExt::from_vec(vec![0x61, 0xff]);
+        let name: std::ffi::OsString = name;
+        let dir = std::env::temp_dir().join(format!("horizon-pack-utf8-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let own = dir.join(name);
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::write(
+            own.join(horizon_shader_api::MANIFEST),
+            "schema = 1\nid = \"clear_view\"\nname = \"N\"\nversion = \"1\"\napi = \"0.2\"\n",
+        )
+        .unwrap();
+        assert!(horizon_shader_api::package::is_pack(&own));
+        let packs = list(&dir);
+        let listed = packs.iter().find(|p| p.key == "horizon:clear_view");
+        let picked = resolve(&dir, "horizon:clear_view").1;
+        assert_eq!(listed.map(|p| dir.join(&p.file)), Some(picked));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn lists_both_kinds_horizon_first_and_skips_the_rest() {
         let dir = std::env::temp_dir().join(format!("horizon-shader-list-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let d = dir.as_path();
         let manifest = "schema = 1\nid = \"warm\"\nname = \"Warm Light\"\nversion = \"1\"\n\
-            api = \"0.1\"\n[[post]]\nfile = \"p.wgsl\"\n";
+            api = \"0.2\"\n[[post]]\nfile = \"p.wgsl\"\n";
         std::fs::create_dir(d.join("warm")).unwrap();
         std::fs::write(d.join("warm").join(horizon_shader_api::MANIFEST), manifest).unwrap();
         std::fs::create_dir_all(d.join("Classic Folder/shaders")).unwrap();
@@ -551,6 +790,35 @@ mod tests {
             description: String::new(),
             kind,
         }
+    }
+
+    #[test]
+    fn a_pack_is_off_only_while_its_own_switch_is_at_zero() {
+        let root = std::env::temp_dir().join(format!("horizon-pack-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (id, frame) in [
+            ("plain", ""),
+            ("switched", "[frame]\noption = \"strength\"\n"),
+        ] {
+            let pack = root.join(id);
+            std::fs::create_dir_all(&pack).unwrap();
+            let manifest = format!(
+                "schema = 1\nid = \"{id}\"\nname = \"P\"\nversion = \"1\"\napi = \"0.2\"\n\
+                 [[post]]\nfile = \"p.wgsl\"\n{frame}[[options]]\nid = \"strength\"\n\
+                 name = \"Strength\"\ntype = \"float\"\ndefault = 1.0\nmin = 0.0\nmax = 1.0\nstep = 0.5\n"
+            );
+            std::fs::write(pack.join(horizon_shader_api::MANIFEST), manifest).unwrap();
+            let options = &horizon_shader_api::Pack::cached_manifest(&pack)
+                .unwrap()
+                .options;
+            let values = native_values_pack(&pack, id);
+            for (value, off) in [(0.5, false), (0.0, id == "switched"), (1.0, false)] {
+                save_values(&values, options, &[value]).unwrap();
+                assert_eq!(switched_off(&pack), off, "{id} at {value}");
+            }
+        }
+        assert!(!switched_off(&root.join("gone")));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -625,6 +893,7 @@ mod tests {
             ],
             values: vec![1.0, 2.0, 1.0, 0.0],
             pages: Vec::new(),
+            traces: false,
         };
         assert_eq!(entry.slider_position(0), Some(0.5));
         assert_eq!(entry.slider_position(1), Some(0.2));
@@ -673,6 +942,7 @@ mod tests {
             }],
             values: vec![0.0],
             pages: Vec::new(),
+            traces: false,
         };
         let steps = float_steps(0.0, 1.0, 0.3) as u32;
         let mut walk = |forward: bool| {

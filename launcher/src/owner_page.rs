@@ -3,20 +3,26 @@
 //! without one (those who played offline before the gate), and again whenever Play is refused.
 //! The sign-in runs on it, code and all.
 use super::*;
+use microsoft::CodeAction;
 
 impl Launcher {
     /// Whether the screen covers the window: no owner, and either Play was refused or the player
-    /// hasn't read it yet. The data question comes first.
+    /// hasn't read it yet.
     pub(crate) fn asking_owner(&self) -> bool {
-        (self.owner == Some(false) || sign_in_preview())
+        (!horizon_launcher::developer_offline::selected() || sign_in_preview())
+            && (self.owner == Some(false) || sign_in_preview())
             && (self.owner_screen_open || !self.settings.owner_notice_seen || sign_in_preview())
-            && self.opening.is_none()
     }
 
-    /// Opens the screen and starts the sign-in on it.
+    /// Opens the screen and starts the sign-in on it; a sign-in already under way (its code on
+    /// screen, or Microsoft still answering) is shown as it is, not started over.
     pub(crate) fn sign_in_to_play(&mut self) {
         self.owner_screen_open = true;
-        self.start_sign_in();
+        let under_way = self.sign_in.is_some()
+            && !matches!(self.sign_in_state, None | Some(SignInState::Done(_)));
+        if !under_way {
+            self.start_sign_in();
+        }
     }
 
     /// Closes it; it comes back with the next refused Play.
@@ -33,6 +39,10 @@ impl Launcher {
         let t = self.theme;
         let n = t.night;
         let configured = account::client_id().is_some();
+        let error = match &self.sign_in_state {
+            Some(SignInState::Done(Err(e))) => self.sign_in_error(e),
+            _ => String::new(),
+        };
         // The screenshot preview shows a code without asking Microsoft for one.
         let state = match &self.sign_in_state {
             _ if sign_in_preview() => Shown::Code("https://www.microsoft.com/link", "K7Q-4MXR"),
@@ -40,7 +50,7 @@ impl Launcher {
             Some(SignInState::Starting) => Shown::Starting("Asking Microsoft…"),
             Some(SignInState::Working(phase)) => Shown::Starting(phase.label()),
             Some(SignInState::Code(code)) => Shown::Code(&code.verification_uri, &code.user_code),
-            Some(SignInState::Done(Err(e))) => Shown::Error(e),
+            Some(SignInState::Done(Err(_))) => Shown::Error(&error),
             Some(SignInState::Done(Ok(_))) | None => Shown::Idle,
         };
         if crate::glass_ui::on() {
@@ -81,15 +91,10 @@ impl Launcher {
                 .p(px(18.))
                 .rounded(px(theme::night::RADIUS_CONTROL))
                 .bg(plate::alpha(n.card_hi, n.card_hi_alpha))
-                .border_1()
-                .border_color(plate::alpha(n.stroke, n.stroke_alpha))
         };
         body = match state {
-            Shown::Code(uri, user_code) => {
-                let copy = user_code.to_string();
-                let (private_uri, link_uri, other_uri) =
-                    (uri.to_string(), uri.to_string(), uri.to_string());
-                body.child(
+            Shown::Code(uri, user_code) => body
+                .child(
                     raised()
                         .flex()
                         .items_center()
@@ -106,8 +111,7 @@ impl Launcher {
                                     shell::text(theme::night::CAPTION, shell::c(n.ink_soft)).child(
                                         trf(
                                             "Open {link} in your browser and enter this code:",
-                                            // The page as the player would type it.
-                                            &[("link", short_link(uri))],
+                                            &[("link", uri)],
                                         ),
                                     ),
                                 )
@@ -124,58 +128,10 @@ impl Launcher {
                         .child(
                             shell::action("owner-copy", shell::Action::Raised, &t)
                                 .child(shell::label(tr("Copy code").to_string()))
-                                .on_click(move |_, _, cx| {
-                                    copy_to_clipboard(
-                                        cx,
-                                        gpui::ClipboardItem::new_string(copy.clone()),
-                                    )
-                                }),
+                                .on_click(CodeAction::CopyCode.click(cx)),
                         ),
                 )
-                .child(
-                    div()
-                        .mt(px(8.))
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap(px(4.))
-                        .when(!microsoft::has_private_window(), |col| {
-                            col.child(shell::text(theme::night::CAPTION, shell::c(n.muted)).child(
-                                tr("Open this link in a private window to pick another account."),
-                            ))
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(if microsoft::has_private_window() {
-                                    shell::action("owner-private", shell::Action::Quiet, &t)
-                                        .child(shell::label(tr("Open in private window")))
-                                        .on_click(move |_, _, cx| {
-                                            microsoft::open_private(&private_uri, cx)
-                                        })
-                                } else {
-                                    shell::action("owner-copy-link", shell::Action::Quiet, &t)
-                                        .child(shell::label(tr("Copy link")))
-                                        .on_click(move |_, _, cx| {
-                                            copy_to_clipboard(
-                                                cx,
-                                                gpui::ClipboardItem::new_string(link_uri.clone()),
-                                            )
-                                        })
-                                })
-                                .child(
-                                    shell::action("owner-other", shell::Action::Quiet, &t)
-                                        .child(shell::label(tr(
-                                            "Use a different Microsoft account",
-                                        )))
-                                        .on_click(move |_, _, cx| {
-                                            microsoft::use_different_account(&other_uri, cx)
-                                        }),
-                                ),
-                        ),
-                )
-            }
+                .child(account_choice(&t, cx)),
             Shown::Starting(what) => body.child(raised().child(
                 shell::text(theme::night::UI, shell::c(n.ink_soft)).child(tr(what).to_string()),
             )),
@@ -186,16 +142,21 @@ impl Launcher {
             Shown::Idle => body,
         };
         let main = match state {
-            Shown::Code(uri, _) => {
-                let uri = uri.to_string();
-                Some(
-                    shell::action("owner-open", shell::Action::Main, &t)
-                        .child(shell::label(tr("Open link").to_string()))
-                        .on_click(move |_, _, cx| cx.open_url(&uri)),
-                )
-            }
+            Shown::Code(..) => Some(
+                shell::action("owner-open", shell::Action::Main, &t)
+                    .child(shell::label(tr("Open link").to_string()))
+                    .on_click(CodeAction::Open.click(cx)),
+            ),
             Shown::Starting(_) => None,
             Shown::Error(_) if !configured => None,
+            Shown::Error(_) if self.sign_in_needs_restart() => Some(
+                shell::action("owner-restart", shell::Action::Main, &t)
+                    .child(shell::label(tr("Restart now")))
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.restart_for_sign_in(cx);
+                        cx.notify();
+                    })),
+            ),
             _ => Some(
                 microsoft::sign_in_button("owner-sign-in", &t).on_click(cx.listener(
                     |this, _: &ClickEvent, _, cx| {
@@ -230,13 +191,12 @@ impl Launcher {
             theme::night::PIXEL_CORNER,
             2,
             Some(plate::alpha(n.card, 0.98)),
-            Some((plate::alpha(n.stroke, 2. * n.stroke_alpha), 1.)),
         )
         .flex()
         .flex_col()
         .gap(px(8.))
         // A set width: text measured at it wraps where it is drawn.
-        .w(px(520.))
+        .w(px(560.))
         .max_w_full()
         .p(px(32.))
         .child(body)
@@ -286,7 +246,7 @@ impl Launcher {
             .flex()
             .flex_col()
             // A set width: text measured at it wraps where it is drawn.
-            .w(px(520.))
+            .w(px(560.))
             .max_w_full()
             .p(px(32.))
             .child(ui::text(13., FontWeight::MEDIUM, ink::QUIET).child(tr("Microsoft account")))
@@ -314,11 +274,8 @@ impl Launcher {
 ))),
             );
         card = match state {
-            Shown::Code(uri, user_code) => {
-                let copy = user_code.to_string();
-                let (private_uri, link_uri, other_uri) =
-                    (uri.to_string(), uri.to_string(), uri.to_string());
-                card.child(
+            Shown::Code(uri, user_code) => card
+                .child(
                     panel()
                         .flex()
                         .items_center()
@@ -333,7 +290,7 @@ impl Launcher {
                                 .gap(px(4.))
                                 .child(ui::text(13., FontWeight::NORMAL, ink::NOTE).child(trf(
                                     "Open {link} in your browser and enter this code:",
-                                    &[("link", short_link(uri))],
+                                    &[("link", uri)],
                                 )))
                                 .child(
                                     div()
@@ -345,64 +302,12 @@ impl Launcher {
                                         .child(user_code.to_string()),
                                 ),
                         )
-                        .child(ui::quiet("owner-copy", tr("Copy code"), 36., &t).on_click(
-                            move |_, _, cx| {
-                                copy_to_clipboard(cx, gpui::ClipboardItem::new_string(copy.clone()))
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .mt(px(8.))
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap(px(4.))
-                        .when(!microsoft::has_private_window(), |col| {
-                            col.child(ui::text(13., FontWeight::NORMAL, ink::QUIET).child(tr(
-                                "Open this link in a private window to pick another account.",
-                            )))
-                        })
                         .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(if microsoft::has_private_window() {
-                                    ui::quiet(
-                                        "owner-private",
-                                        tr("Open in private window"),
-                                        32.,
-                                        &t,
-                                    )
-                                    .on_click(
-                                        move |_, _, cx| microsoft::open_private(&private_uri, cx),
-                                    )
-                                } else {
-                                    ui::quiet("owner-copy-link", tr("Copy link"), 32., &t).on_click(
-                                        move |_, _, cx| {
-                                            copy_to_clipboard(
-                                                cx,
-                                                gpui::ClipboardItem::new_string(link_uri.clone()),
-                                            )
-                                        },
-                                    )
-                                })
-                                .child(
-                                    ui::quiet(
-                                        "owner-other",
-                                        tr("Use a different Microsoft account"),
-                                        32.,
-                                        &t,
-                                    )
-                                    .on_click(
-                                        move |_, _, cx| {
-                                            microsoft::use_different_account(&other_uri, cx)
-                                        },
-                                    ),
-                                ),
+                            ui::quiet("owner-copy", tr("Copy code"), 36., &t)
+                                .on_click(CodeAction::CopyCode.click(cx)),
                         ),
                 )
-            }
+                .child(account_choice(&t, cx)),
             Shown::Starting(what) => card
                 .child(panel().child(ui::text(14., FontWeight::NORMAL, ink::BODY).child(tr(what)))),
             Shown::Error(e) => card.child(
@@ -415,23 +320,35 @@ impl Launcher {
             Shown::Idle => card,
         };
         let main: Option<AnyElement> = match state {
-            Shown::Code(uri, _) => {
-                let uri = uri.to_string();
-                Some(
-                    ui::button(
-                        "owner-open".into(),
-                        tr("Open link").into(),
-                        Kind::Primary,
-                        &t,
-                    )
-                    .h(px(44.))
-                    .px(px(24.))
-                    .on_click(move |_, _, cx| cx.open_url(&uri))
-                    .into_any_element(),
+            Shown::Code(..) => Some(
+                ui::button(
+                    "owner-open".into(),
+                    tr("Open link").into(),
+                    Kind::Primary,
+                    &t,
                 )
-            }
+                .h(px(44.))
+                .px(px(24.))
+                .on_click(CodeAction::Open.click(cx))
+                .into_any_element(),
+            ),
             Shown::Starting(_) => None,
             Shown::Error(_) if !configured => None,
+            Shown::Error(_) if self.sign_in_needs_restart() => Some(
+                ui::button(
+                    "owner-restart".into(),
+                    tr("Restart now").into(),
+                    Kind::Primary,
+                    &t,
+                )
+                .h(px(44.))
+                .px(px(24.))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.restart_for_sign_in(cx);
+                    cx.notify();
+                }))
+                .into_any_element(),
+            ),
             _ => Some(
                 keyboard(
                     div()
@@ -527,25 +444,41 @@ pub(super) fn sign_in_preview() -> bool {
     *PREVIEW.get_or_init(|| std::env::var("HORIZON_LAUNCHER_PAGE").as_deref() == Ok("sign-in"))
 }
 
-/// `https://www.microsoft.com/link` as `microsoft.com/link`.
-fn short_link(uri: &str) -> &str {
-    let uri = uri
-        .trim_start_matches("https://")
-        .trim_start_matches("http://");
-    uri.strip_prefix("www.").unwrap_or(uri)
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn links_are_shown_as_typed() {
-        assert_eq!(
-            super::short_link("https://www.microsoft.com/link"),
-            "microsoft.com/link"
-        );
-        assert_eq!(
-            super::short_link("https://login.live.com/oauth20_remoteconnect.srf"),
-            "login.live.com/oauth20_remoteconnect.srf"
-        );
-    }
+/// Both looks keep manual entry available beside the private-window shortcut.
+fn account_choice(t: &Theme, cx: &mut Context<Launcher>) -> Div {
+    let hint = if t.glass {
+        glass_ui::text(13., FontWeight::NORMAL, horizon_theme::glass::ink::QUIET)
+    } else {
+        shell::text(theme::night::CAPTION, shell::c(t.night.muted))
+    };
+    let quiet = |id: &'static str, label: &'static str| {
+        if t.glass {
+            glass_ui::quiet(id, label, 32., t).flex_grow_1()
+        } else {
+            shell::action(id, shell::Action::Quiet, t).child(shell::label(label))
+        }
+    };
+    div()
+        .mt(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(hint.child(microsoft::account_hint()))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .when(microsoft::has_private_window(), |row| {
+                    row.child(
+                        quiet("owner-private", tr("Open in private window"))
+                            .on_click(CodeAction::Private.click(cx)),
+                    )
+                })
+                .child(
+                    quiet("owner-copy-link", tr("Copy link"))
+                        .on_click(CodeAction::CopyLink.click(cx)),
+                ),
+        )
 }

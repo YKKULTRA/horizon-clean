@@ -342,6 +342,7 @@ pub fn waypoints_with_ticks() -> Vec<Field> {
     let stop = fields.pop().unwrap();
     for (counter, wall_ms) in [(7, 200.0), (8, 20.0)] {
         fields.push(Field::Slow(SlowEvent {
+            redraw_gap: None,
             side: SERVER,
             t: 3.0,
             unit: Unit::Tick as i32,
@@ -349,6 +350,7 @@ pub fn waypoints_with_ticks() -> Vec<Field> {
             wall_ms,
             cpu_ms: wall_ms,
             top: Vec::new(),
+            cpu_unmeasured: false,
         }));
     }
     fields.push(stop);

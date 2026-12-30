@@ -83,10 +83,10 @@ fn shown(
     let frame = hdr.frame(device, SIZE);
     let mut encoder = device.create_command_encoder(&Default::default());
     paint(&mut encoder, &frame);
-    hdr.keep_world(&mut encoder, None);
+    hdr.hud_backdrop(&mut encoder, None);
     super::super::hud_coverage::clear(&mut encoder, &hdr.coverage_view().unwrap());
     let image = if screenshot {
-        hdr.capture(device, queue, &mut encoder, true).unwrap()
+        hdr.capture(device, queue, &mut encoder).unwrap()
     } else {
         let image = device.create_texture(&wgpu::TextureDescriptor {
             label: None,
@@ -97,8 +97,9 @@ fn shown(
             format: hdr.output.format(),
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
-        hdr.present(queue, &mut encoder, &image, true, None);
+        hdr.present(queue, &mut encoder, &image, None);
         image
     };
     let row = SIZE[0] * image.format().block_copy_size(None).unwrap();
@@ -166,6 +167,7 @@ fn rows_are_flat(bytes: &[u8]) -> bool {
 
 #[test]
 fn a_slow_gradient_gets_grain_instead_of_bands_on_hdr10() {
+    let _gpu = crate::gfx::test_gpu::lock();
     let Some(gpu) = gpu() else {
         return;
     };
@@ -177,8 +179,8 @@ fn a_slow_gradient_gets_grain_instead_of_bands_on_hdr10() {
     let span = ramp_code(SIZE[1] - 1) - ramp_code(0);
     assert!((2.9..3.2).contains(&span), "{span}");
     // Without dither, as a screenshot's copy stays: each row its nearest code, in bands hundreds
-    // of rows tall. A GPU need not round at exactly half a code: an NVIDIA one rounds up from
-    // 0.55 here, which shows as 0.05 of a code less, so the bounds below leave a quarter code.
+    // of rows tall. The shader rounds to the code (`hdr10`): the quarter code the bounds below
+    // leave is for a GPU's own `pow`.
     let plain = codes(&shown(&gpu, &mut hdr, true, ramp));
     let dithered = codes(&shown(&gpu, &mut hdr, false, ramp));
     let want = |i: usize| ramp_code(i as u32 / SIZE[0]);
@@ -232,9 +234,15 @@ fn a_slow_gradient_gets_grain_instead_of_bands_on_hdr10() {
 
 #[test]
 fn hdr10s_dither_keeps_both_ends_exact_and_leans_to_them_in_their_last_code() {
+    let _gpu = crate::gfx::test_gpu::lock();
     let Some(gpu) = gpu() else {
         return;
     };
+    // Software adapters need not preserve the sub-code precision this dither check measures.
+    if gpu.0.adapter_info().device_type == wgpu::DeviceType::Cpu {
+        crate::gfx::test_gpu::skip_or_fail("software adapter");
+        return;
+    }
     let mut hdr = float_hdr(&gpu, Output::Pq);
     let grey = |g: f64| {
         move |encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture| {
@@ -250,8 +258,8 @@ fn hdr10s_dither_keeps_both_ends_exact_and_leans_to_them_in_their_last_code() {
     // the end, the signal plus that noise passes half a code only where the noise is over half
     // its range, an eighth of a triangle: so the picture's mean is an eighth of a code from the
     // end, not a third. That lean to the end, in the last code alone, is the price of keeping
-    // the end itself exact. Bound: a GPU that rounds a tenth of a code off the half (as above)
-    // shows between 0.02 and 0.32 of a code, always short of the third.
+    // the end itself exact. The bounds are for a GPU's own `pow`: a signal 0.06 of a code low shows
+    // as 0.015, as the noise shrinks with it, and one 0.08 high as 0.31, still short of the third.
     let leans = |mean: f64| (0.015..0.325).contains(&mean);
 
     // Black gets no noise: every pixel stays off.
@@ -265,7 +273,10 @@ fn hdr10s_dither_keeps_both_ends_exact_and_leans_to_them_in_their_last_code() {
     assert!(near_black.iter().flatten().all(|c| *c <= 1));
     let mean = mean_from(&near_black, 0.0);
     eprintln!("HDR10 dither GPU: a third of a code above black shows as {mean:.3}");
-    assert!(leans(mean), "{mean} above black");
+    assert!(
+        leans(mean),
+        "HDR10 near-black dither: measured mean {mean} codes above black, expected 0.015 <= mean < 0.325; undithered target {meant} codes, input grey {dim}"
+    );
 
     // The top of the range, PQ's 10 000 nits, stays the top: nothing wraps or dims. Light past
     // the peak is held at it, so the Peak setting is the signal here.
@@ -294,6 +305,7 @@ fn hdr10s_dither_keeps_both_ends_exact_and_leans_to_them_in_their_last_code() {
 
 #[test]
 fn scrgb_and_screenshots_get_no_dither() {
+    let _gpu = crate::gfx::test_gpu::lock();
     let Some(gpu) = gpu() else {
         return;
     };

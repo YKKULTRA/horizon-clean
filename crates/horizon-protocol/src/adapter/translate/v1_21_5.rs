@@ -103,15 +103,16 @@ mod tests {
         let session = Session::new(ServerVersion::V1_21_5);
         *session.local_player.lock().unwrap() = Some((42, false));
         for action in 0..=6 {
+            let packet = [42, action, 75];
             let (id, body) = super::super::serverbound(
                 &session,
                 State::Play,
                 packet_ids::play::serverbound::PLAYER_COMMAND,
-                &[42, action, 75],
+                &packet,
             )
             .unwrap()
             .unwrap();
-            assert_eq!((id, body), (40, vec![42, action + 2, 75])); // vanilla 1.21.5 packet table
+            assert_eq!((id, body), (40, vec![42, action + 2, 75].into())); // vanilla 1.21.5 packet table
         }
         for (input, command) in [
             (0, None),
@@ -120,15 +121,16 @@ mod tests {
             (0, Some(1)),
             (1, None),
         ] {
+            let packet = [input];
             let (_, body) = super::super::serverbound(
                 &session,
                 State::Play,
                 packet_ids::play::serverbound::PLAYER_INPUT,
-                &[input],
+                &packet,
             )
             .unwrap()
             .unwrap();
-            assert_eq!(body, [input]);
+            assert_eq!(body.as_ref(), [input]);
             let extra = session.take_outgoing();
             assert_eq!(
                 extra,
@@ -146,11 +148,11 @@ mod tests {
         use packet_ids::play::serverbound as sb;
         assert_eq!(
             super::super::serverbound(&session, State::Play, sb::PUNCH, &[]).unwrap(),
-            Some((59, vec![0]))
+            Some((59, vec![0].into()))
         );
         assert_eq!(
             super::super::serverbound(&session, State::Play, sb::ATTACK, &[42]).unwrap(),
-            Some((24, vec![42, 1, 0]))
+            Some((24, vec![42, 1, 0].into()))
         );
         let mut w = Writer::new();
         w.varint(42);
@@ -168,7 +170,12 @@ mod tests {
     #[test]
     fn hanging_fields_move_but_other_entity_fields_stay() {
         let session = Session::new(ServerVersion::V1_21_5);
-        for kind in [61, 74, 94, 159] {
+        for kind in [
+            entity::GLOW_ITEM_FRAME,
+            entity::ITEM_FRAME,
+            entity::PAINTING,
+            entity::PLAYER,
+        ] {
             session.kinds.lock().unwrap().insert(42, kind);
             let mut data = play::SetEntityData {
                 id: 42,
@@ -182,7 +189,7 @@ mod tests {
             let indices: Vec<_> = data.values.iter().map(|v| v.0).collect();
             assert_eq!(
                 indices,
-                if kind == 159 {
+                if kind == entity::PLAYER {
                     vec![0, 8, 9]
                 } else {
                     vec![0, 9, 10]
@@ -229,7 +236,7 @@ mod tests {
             panic!("chunk")
         };
         assert_eq!((p.x, p.z), (2, -3));
-        let sections = p.chunk.sections(2, 16, 6).unwrap();
+        let sections = p.chunk.noise_sections(2, 16, 6).unwrap();
         assert_eq!(
             (
                 sections[0].states.get(0),
@@ -284,9 +291,9 @@ mod tests {
                 .iter()
                 .map(|n| n.parser.as_ref().unwrap().0)
                 .collect::<Vec<_>>(),
-            [18, 43, 46]
+            [6, 58, 43]
         );
-        assert_eq!(p.nodes[1].parser.as_ref().unwrap().1, 20i32.to_be_bytes());
+        assert_eq!(p.nodes[1].parser.as_ref().unwrap().1, [1, 0, 0, 0, 20]);
         assert_eq!(p.nodes[2].name, "item");
     }
 }

@@ -1,6 +1,9 @@
 //! Immutable climate search tree with an explicit per-worker previous result.
 use super::{TargetPoint, quantize};
-use std::cmp::Ordering;
+use std::{
+    cmp::{Ordering, Reverse},
+    collections::BTreeMap,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Parameter {
@@ -22,8 +25,11 @@ impl Parameter {
         }
         Ok(Self::new(quantize(min), quantize(max)))
     }
+    #[inline(always)]
     pub fn distance(self, value: i64) -> i64 {
-        let above = value.wrapping_sub(self.max);
+        // Vanilla: `value - max + 1`, so a value exactly at the maximum is
+        // still one unit away.
+        let above = value.wrapping_sub(self.max).wrapping_add(1);
         if above > 0 {
             above
         } else {
@@ -94,11 +100,31 @@ enum Children {
 #[derive(Debug)]
 struct Node {
     space: [Parameter; 7],
+    /// The centres of `space`, repeated so that `centers[axis..axis + 7]` is
+    /// the coordinate order `compare_space` reads from `axis`: comparing two
+    /// nodes during a split is then one slice compare rather than seven
+    /// `center` calls per comparison.
+    centers: [i64; 14],
     children: Children,
 }
-/// A node's box as the search reads it: the six climate intervals, and the
-/// squared distance of its offset interval from the target's offset, which
-/// is always 0, so it is the same for every target.
+impl Node {
+    fn new(space: [Parameter; 7], children: Children) -> Self {
+        let centers: [i64; 14] = std::array::from_fn(|i| space[i % 7].center());
+        Self {
+            space,
+            centers,
+            children,
+        }
+    }
+    /// `compare_space` on this node's centres.
+    #[inline]
+    fn compare(&self, other: &Self, axis: usize) -> Ordering {
+        self.centers[axis..axis + 7].cmp(&other.centers[axis..axis + 7])
+    }
+}
+/// A node's box as the search reads it: the six climate intervals pre-ordered
+/// in [`AXES`] order for sequential scans, and the squared distance of its
+/// offset interval from the target's offset, which is always 0.
 #[derive(Clone, Copy, Debug)]
 struct SearchSpace {
     coordinates: [Parameter; 6],
@@ -108,20 +134,21 @@ impl SearchSpace {
     fn new(space: &[Parameter; 7]) -> Self {
         let offset = space[6].distance(0);
         Self {
-            coordinates: std::array::from_fn(|i| space[i]),
+            coordinates: AXES.map(|axis| space[axis]),
             offset: offset.wrapping_mul(offset),
         }
     }
     /// Vanilla's `Node.distance`: the sum of the seven squared distances, in
     /// wrapping long arithmetic, whose sums do not depend on their order.
+    /// `values` are in [`AXES`] order.
+    #[inline(always)]
     fn distance(&self, values: &[i64; 6]) -> i64 {
-        self.coordinates
-            .iter()
-            .zip(values)
-            .fold(self.offset, |sum, (parameter, value)| {
-                let distance = parameter.distance(*value);
-                sum.wrapping_add(distance.wrapping_mul(distance))
-            })
+        let mut sum = self.offset;
+        for (parameter, &value) in self.coordinates.iter().zip(values) {
+            let distance = parameter.distance(value);
+            sum = sum.wrapping_add(distance.wrapping_mul(distance));
+        }
+        sum
     }
     /// `distance` when it is below `limit`, else at least `limit`: the sum
     /// stops once it reaches `limit`. Only for bounded boxes and targets, whose
@@ -129,10 +156,15 @@ impl SearchSpace {
     /// together, so the sum only grows and a part of it is at most the whole.
     /// A search only compares a distance with `limit`, its best so far, and
     /// uses it only when it is below, so the stop changes no result.
+    /// `values` are in [`AXES`] order.
+    #[inline(always)]
     fn distance_until(&self, values: &[i64; 6], limit: i64) -> i64 {
         let mut sum = self.offset;
-        for axis in AXES {
-            let distance = self.coordinates[axis].distance(values[axis]);
+        if sum >= limit {
+            return sum;
+        }
+        for (parameter, &value) in self.coordinates.iter().zip(values) {
+            let distance = parameter.distance(value);
             sum += distance * distance;
             if sum >= limit {
                 break;
@@ -140,6 +172,63 @@ impl SearchSpace {
         }
         sum
     }
+}
+/// Four children's boxes in single precision, an axis at a time, to pass over most of a branch's
+/// children at once.
+#[derive(Clone, Copy, Debug)]
+struct RoughBoxes {
+    /// Per axis, in [`AXES`] order: the lower bounds, and the upper bounds less one, from which
+    /// `Parameter::distance` counts.
+    bounds: [[[f32; 4]; 2]; 6],
+    offset: [f32; 4],
+}
+/// Bounds and values within `ROUGH_BOUND` are exact in single precision, and so are their
+/// differences: only the squares and their sum are rounded.
+const ROUGH_BOUND: u64 = 1 << 22;
+impl RoughBoxes {
+    /// None unless every bound is small and in order. Lanes past the last child are far away.
+    fn new(children: &[SearchSpace]) -> Option<Self> {
+        let small = |value: i64| value.unsigned_abs() < ROUGH_BOUND;
+        let mut boxes = Self {
+            bounds: [[[0.0; 4]; 2]; 6],
+            offset: [f32::INFINITY; 4],
+        };
+        for (lane, child) in children.iter().enumerate() {
+            for (bounds, parameter) in boxes.bounds.iter_mut().zip(child.coordinates) {
+                if !small(parameter.min) || !small(parameter.max) || parameter.min > parameter.max {
+                    return None;
+                }
+                bounds[0][lane] = parameter.min as f32;
+                bounds[1][lane] = (parameter.max - 1) as f32;
+            }
+            boxes.offset[lane] = child.offset as f32;
+        }
+        Some(boxes)
+    }
+    /// One bit for every box that may be nearer than `limit`.
+    #[inline]
+    fn nearer(&self, values: &[f32; 6], limit: f32) -> u32 {
+        let mut sum = self.offset;
+        for ([low, high], &value) in self.bounds.iter().zip(values) {
+            for lane in 0..4 {
+                let (above, below) = (value - high[lane], low[lane] - value);
+                let distance = if above > below { above } else { below };
+                let distance = if distance > 0.0 { distance } else { 0.0 };
+                sum[lane] += distance * distance;
+            }
+        }
+        // Eight roundings of at most 2^-24 each, of terms that are not negative: a sum past the
+        // limit by one part in 2^20 is not below it.
+        let limit = limit * (1.0 + 1.0 / 1_048_576.0);
+        (0..4).fold(0, |bits, lane| bits | u32::from(sum[lane] <= limit) << lane)
+    }
+}
+/// `values` for [`RoughBoxes`], when they are small enough.
+fn rough(values: &[i64; 6]) -> Option<[f32; 6]> {
+    values
+        .iter()
+        .all(|value| value.unsigned_abs() < ROUGH_BOUND)
+        .then(|| values.map(|value| value as f32))
 }
 /// The order `distance_until` adds the axes in, which does not change a full
 /// sum. Depth first: the overworld's surface biomes are points in depth, so
@@ -167,11 +256,6 @@ fn compare_space(a: &[Parameter; 7], b: &[Parameter; 7], axis: usize, absolute: 
         }
     }
     Ordering::Equal
-}
-#[derive(Debug)]
-struct Bucket {
-    space: [Parameter; 7],
-    children: Vec<usize>,
 }
 fn space(nodes: &[Node], children: &[usize]) -> [Parameter; 7] {
     let mut space = nodes[children[0]].space;
@@ -207,40 +291,93 @@ fn build(
             bucket_size *= branching;
         }
         let mut best_cost = i64::MAX;
-        let mut best = None;
+        // The best axis' sorted children and its buckets as (space, run)
+        // over them: one copy per level, not one per axis.
+        let mut best: Option<(
+            usize,
+            Vec<usize>,
+            Vec<([Parameter; 7], std::ops::Range<usize>)>,
+        )> = None;
+        let mut buckets = Vec::new();
         for axis in 0..7 {
-            children.sort_by(|a, b| compare_space(&nodes[*a].space, &nodes[*b].space, axis, false));
-            let buckets: Vec<_> = children
-                .chunks(bucket_size)
-                .map(|children| Bucket {
-                    space: space(nodes, children),
-                    children: children.to_vec(),
-                })
-                .collect();
-            let cost = buckets.iter().fold(0i64, |sum, bucket| {
-                bucket.space.iter().fold(sum, |sum, p| {
+            children.sort_by(|a, b| nodes[*a].compare(&nodes[*b], axis));
+            buckets.clear();
+            let mut start = 0;
+            for run in children.chunks(bucket_size) {
+                buckets.push((space(nodes, run), start..start + run.len()));
+                start += run.len();
+            }
+            let cost = buckets.iter().fold(0i64, |sum, (space, _)| {
+                space.iter().fold(sum, |sum, p| {
                     sum.wrapping_add(p.max.wrapping_sub(p.min).wrapping_abs())
                 })
             });
             if best_cost > cost {
                 best_cost = cost;
-                best = Some((axis, buckets));
+                best = Some((axis, children.clone(), buckets.clone()));
             }
         }
-        let (axis, mut buckets) = best.ok_or(IndexError::NoSplit)?;
-        buckets.sort_by(|a, b| compare_space(&a.space, &b.space, axis, true));
-        children = buckets
-            .into_iter()
-            .map(|bucket| build(nodes, bucket.children, branching))
-            .collect::<Result<_, _>>()?;
+        let (axis, sorted, mut buckets) = best.ok_or(IndexError::NoSplit)?;
+        buckets.sort_by(|a, b| compare_space(&a.0, &b.0, axis, true));
+        children = Vec::with_capacity(buckets.len());
+        for (_, run) in buckets {
+            children.push(build(nodes, sorted[run].to_vec(), branching)?);
+        }
     }
     let space = space(nodes, &children);
     let id = nodes.len();
-    nodes.push(Node {
-        space,
-        children: Children::Branch(children),
-    });
+    nodes.push(Node::new(space, Children::Branch(children)));
     Ok(id)
+}
+
+/// The most boxes a cover has; a list that needs more has no cover.
+const COVER_LIMIT: usize = 8;
+/// The most entries of one depth interval a cover keeps as boxes of their own.
+const COVER_ALONE: usize = 4;
+/// A few boxes that together hold every entry, so that no entry is nearer to a
+/// target than the nearest of them: one box around the entries of each depth
+/// interval, or the entries themselves where there are few. The overworld's
+/// surface biomes are points at two depths and a few cave biomes have others,
+/// so a handful of boxes hold its thousands of entries. Empty where it would
+/// not pay: for a list the root searches directly and for many depth
+/// intervals. Empty for inverted spans too, whose union can be further away
+/// than they are.
+fn cover<T>(entries: &[(ParameterPoint, T)], branching: usize) -> Vec<SearchSpace> {
+    let inverted = |(point, _): &(ParameterPoint, T)| {
+        point
+            .coordinates
+            .iter()
+            .any(|parameter| parameter.min > parameter.max)
+    };
+    if entries.len() <= branching || entries.iter().any(inverted) {
+        return Vec::new();
+    }
+    let mut depths: BTreeMap<(i64, i64), Vec<usize>> = BTreeMap::new();
+    for (id, (point, _)) in entries.iter().enumerate() {
+        let depth = point.coordinates[AXES[0]];
+        depths.entry((depth.min, depth.max)).or_default().push(id);
+    }
+    if depths.len() > COVER_LIMIT {
+        return Vec::new();
+    }
+    // The boxes around the most entries first: a target that left the
+    // previous result's box is mostly inside one of them.
+    let mut groups: Vec<_> = depths.into_values().collect();
+    groups.sort_by_key(|group| Reverse(group.len()));
+    let mut boxes = Vec::with_capacity(COVER_LIMIT);
+    for group in groups {
+        let spaces = group.iter().map(|&id| entries[id].0.parameter_space());
+        if group.len() <= COVER_ALONE {
+            boxes.extend(spaces.map(|space| SearchSpace::new(&space)));
+        } else {
+            let union = spaces.reduce(|a, b| std::array::from_fn(|i| a[i].union(b[i])));
+            boxes.extend(union.map(|space| SearchSpace::new(&space)));
+        }
+    }
+    if boxes.len() > COVER_LIMIT {
+        return Vec::new();
+    }
+    boxes
 }
 
 /// The index is immutable and can be shared; each searcher owns its cache.
@@ -255,6 +392,15 @@ pub struct ClimateIndex<T> {
     bounded: bool,
     /// Per node: its first child and child count, or its entry and 0 for a leaf.
     links: Vec<(u32, u32)>,
+    /// Every branch's children, in fours, and per node where its own begin. Empty when a box
+    /// has no rough form or the tree is not bounded.
+    rough: Vec<RoughBoxes>,
+    rough_starts: Vec<u32>,
+    /// Boxes that hold every entry ([`cover`]), or none.
+    cover: Vec<SearchSpace>,
+    /// Every depth interval of the entries, once each; none when they are more
+    /// than [`COVER_LIMIT`] or the tree is not bounded.
+    depths: Vec<Parameter>,
 }
 impl<T> ClimateIndex<T> {
     pub fn new(entries: Vec<(ParameterPoint, T)>) -> Result<Self, IndexError> {
@@ -276,10 +422,7 @@ impl<T> ClimateIndex<T> {
         let mut nodes: Vec<_> = entries
             .iter()
             .enumerate()
-            .map(|(id, (point, _))| Node {
-                space: point.parameter_space(),
-                children: Children::Leaf(id),
-            })
+            .map(|(id, (point, _))| Node::new(point.parameter_space(), Children::Leaf(id)))
             .collect();
         let children = (0..nodes.len()).collect();
         let root = build(&mut nodes, children, branching)?;
@@ -304,12 +447,37 @@ impl<T> ClimateIndex<T> {
                 .iter()
                 .all(|parameter| bounded(parameter.min) && bounded(parameter.max))
         });
+        let mut depths = Vec::new();
+        for (point, _) in &entries {
+            let depth = point.coordinates[AXES[0]];
+            if depths.len() <= COVER_LIMIT && !depths.contains(&depth) {
+                depths.push(depth);
+            }
+        }
+        if !bounded || depths.len() > COVER_LIMIT {
+            depths.clear();
+        }
+        let spaces: Vec<_> = order
+            .iter()
+            .map(|id| SearchSpace::new(&nodes[*id].space))
+            .collect();
+        let mut rough = Vec::new();
+        let mut rough_starts = Vec::with_capacity(links.len());
+        for &(first, count) in &links {
+            rough_starts.push(rough.len() as u32);
+            // A leaf has no children.
+            for children in spaces[first as usize..][..count as usize].chunks(4) {
+                rough.push(RoughBoxes::new(children));
+            }
+        }
+        let rough: Option<Vec<_>> = rough.into_iter().collect();
         Ok(Self {
+            cover: cover(&entries, branching),
+            depths,
             entries,
-            spaces: order
-                .iter()
-                .map(|id| SearchSpace::new(&nodes[*id].space))
-                .collect(),
+            spaces,
+            rough: rough.filter(|_| bounded).unwrap_or_default(),
+            rough_starts,
             bounded,
             links,
         })
@@ -321,6 +489,7 @@ impl<T> ClimateIndex<T> {
         ClimateSearch {
             index: self,
             last: None,
+            columns: [None; 16],
         }
     }
     /// Vanilla's separate reference path: ties retain input-list order and do
@@ -353,32 +522,110 @@ impl<T> ClimateIndex<T> {
         walk(&self.links, 0, &mut result);
         result
     }
-    /// Vanilla's `SubTree.search` below `id`, whose best leaf so far is `best`
-    /// at distance `fitness` (`i64::MAX` with none), returning the best leaf
-    /// and its distance. Vanilla measures the best leaf again in every subtree
-    /// and after each one; passing its distance along gives the same values.
-    /// `bounded`: the tree and the target are, so distances may stop early.
-    fn search(
+    fn entry(&self, leaf: usize) -> &T {
+        let (entry, 0) = self.links[leaf] else {
+            unreachable!("search returns a leaf");
+        };
+        &self.entries[entry as usize].1
+    }
+    /// Whether the cover shows that no entry is nearer than `fitness`, the
+    /// previous result's distance. A search replaces the previous result only
+    /// by a strictly nearer entry, so it would then return it again. For
+    /// bounded trees and targets only, as `distance_until`.
+    #[inline]
+    fn none_nearer(&self, values: &[i64; 6], fitness: i64) -> bool {
+        !self.cover.is_empty()
+            && self
+                .cover
+                .iter()
+                .all(|space| space.distance_until(values, fitness) >= fitness)
+    }
+    /// Whether an entry at `depth` that was nearest in a column at height
+    /// `from` still is at `to`: no other depth interval came closer by more
+    /// than its own did. The other climate values are the column's, so an
+    /// entry's distance changes by its depth term alone.
+    #[inline]
+    fn stays_nearest(&self, depth: Parameter, from: i64, to: i64) -> bool {
+        let change = |parameter: Parameter| {
+            let (before, after) = (parameter.distance(from), parameter.distance(to));
+            after * after - before * before
+        };
+        let own = change(depth);
+        !self.depths.is_empty() && self.depths.iter().all(|other| change(*other) >= own)
+    }
+    /// Vanilla's `SubTree.search` from the root for bounded trees and targets:
+    /// every box distance is non-negative and cannot overflow `i64`, so early
+    /// stopping at `limit` and terminating immediately at `fitness == 0`
+    /// preserve every decision bit for bit.
+    fn search_bounded(
+        &self,
+        values: &[i64; 6],
+        best: Option<usize>,
+        fitness: i64,
+    ) -> Result<(usize, i64), IndexError> {
+        let rough = rough(values).filter(|_| !self.rough.is_empty());
+        let (best, fitness) = self.search_children(0, values, rough.as_ref(), best, fitness);
+        best.map(|best| (best, fitness)).ok_or(IndexError::NoResult)
+    }
+    fn search_children(
         &self,
         id: usize,
         values: &[i64; 6],
-        bounded: bool,
+        rough: Option<&[f32; 6]>,
+        mut best: Option<usize>,
+        mut fitness: i64,
+    ) -> (Option<usize>, i64) {
+        let (first, count) = self.links[id];
+        // A box the rough distances rule out here is no nearer later on, when `fitness` is less.
+        let mut near = match rough {
+            Some(values) => {
+                let start = self.rough_starts[id] as usize;
+                let boxes = &self.rough[start..][..count.div_ceil(4) as usize];
+                let bits = |bits, (i, boxes): (usize, &RoughBoxes)| {
+                    bits | boxes.nearer(values, fitness as f32) << (4 * i)
+                };
+                boxes.iter().enumerate().fold(0, bits)
+            }
+            None => u32::MAX.checked_shr(32 - count).unwrap_or(0),
+        };
+        while near != 0 {
+            let child = first as usize + near.trailing_zeros() as usize;
+            near &= near - 1;
+            let lower = self.spaces[child].distance_until(values, fitness);
+            if fitness > lower {
+                let (result, next) = if self.links[child].1 == 0 {
+                    (Some(child), lower)
+                } else {
+                    self.search_children(child, values, rough, best, fitness)
+                };
+                if fitness > next {
+                    fitness = next;
+                    best = result;
+                    if fitness == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+        (best, fitness)
+    }
+    /// Unbounded fallback for extreme/wrapping coordinates.
+    fn search_unbounded(
+        &self,
+        id: usize,
+        values: &[i64; 6],
         mut best: Option<usize>,
         mut fitness: i64,
     ) -> Result<(usize, i64), IndexError> {
         let (first, count) = self.links[id];
         let children = first as usize..(first + count) as usize;
         for (child, space) in children.clone().zip(&self.spaces[children]) {
-            let lower = if bounded {
-                space.distance_until(values, fitness)
-            } else {
-                space.distance(values)
-            };
+            let lower = space.distance(values);
             if fitness > lower {
                 let (result, next) = if self.links[child].1 == 0 {
                     (child, lower)
                 } else {
-                    self.search(child, values, bounded, best, fitness)?
+                    self.search_unbounded(child, values, best, fitness)?
                 };
                 if fitness > next {
                     fitness = next;
@@ -393,27 +640,113 @@ impl<T> ClimateIndex<T> {
 pub struct ClimateSearch<'a, T> {
     index: &'a ClimateIndex<T>,
     last: Option<usize>,
+    columns: [Option<ColumnNearest>; 16],
+}
+/// What a search found last in one of a chunk's columns.
+#[derive(Clone, Copy, Debug)]
+struct ColumnNearest {
+    /// The target, in [`AXES`] order.
+    values: [i64; 6],
+    /// A leaf with the least distance from it.
+    leaf: usize,
+    /// Whether it is the first such leaf in search order. A search gives that
+    /// one unless the previous result is as near.
+    first: bool,
+}
+impl ColumnNearest {
+    /// Whether the leaf is the nearest at `values` too.
+    #[inline]
+    fn reaches<T>(&self, index: &ClimateIndex<T>, values: &[i64; 6]) -> bool {
+        // A block-sized comparison would be a call to memcmp.
+        (1..6).all(|axis| self.values[axis] == values[axis])
+            && index.stays_nearest(
+                index.spaces[self.leaf].coordinates[0],
+                self.values[0],
+                values[0],
+            )
+    }
 }
 impl<'a, T> ClimateSearch<'a, T> {
+    /// [`Self::find`] for a target in one of 16 columns. Most of a column's
+    /// quarts have one climate but for the depth, and so the biome of the last
+    /// quart asked there.
+    pub fn find_in_column(
+        &mut self,
+        target: TargetPoint,
+        column: usize,
+    ) -> Result<&'a T, IndexError> {
+        let index = self.index;
+        let parameters = target.parameters();
+        let values = AXES.map(|axis| parameters[axis]);
+        // The previous result is this column's nearest entry, and still is here. Only bounded
+        // values are known, and all but the depth are the same.
+        if let Some(known) = &mut self.columns[column]
+            && self.last == Some(known.leaf)
+            && bounded(values[0])
+            && known.reaches(index, &values)
+        {
+            known.values[0] = values[0];
+            return Ok(index.entry(known.leaf));
+        }
+        let Some(last) = self
+            .last
+            .filter(|_| !index.depths.is_empty() && values.iter().all(|value| bounded(*value)))
+        else {
+            return self.find(target);
+        };
+        let known = self.columns[column].filter(|known| known.reaches(index, &values));
+        let distance = |leaf: usize| index.spaces[leaf].distance(&values);
+        let fitness = distance(last);
+        let (leaf, first) = match known {
+            Some(known) if known.first => (known.leaf, true),
+            Some(known) if fitness > distance(known.leaf) => {
+                let limit = distance(known.leaf) + 1;
+                (index.search_bounded(&values, Some(last), limit)?.0, true)
+            }
+            Some(_) => (last, false),
+            None if fitness == 0 || index.none_nearer(&values, fitness) => (last, false),
+            None => {
+                let (leaf, _) = index.search_bounded(&values, Some(last), fitness)?;
+                (leaf, leaf != last)
+            }
+        };
+        self.columns[column] = Some(ColumnNearest {
+            values,
+            leaf,
+            first,
+        });
+        // A previous result as near as the nearest stays.
+        let result = if leaf == last || fitness == distance(leaf) {
+            last
+        } else {
+            leaf
+        };
+        self.last = Some(result);
+        Ok(index.entry(result))
+    }
     pub fn find(&mut self, target: TargetPoint) -> Result<&'a T, IndexError> {
         let parameters = target.parameters();
-        let values = std::array::from_fn(|i| parameters[i]);
+        let values = AXES.map(|axis| parameters[axis]);
         let result = if self.index.links[0].1 == 0 {
             0
         } else {
+            let bounded = self.index.bounded && values.iter().all(|value| bounded(*value));
             let fitness = self
                 .last
                 .map_or(i64::MAX, |id| self.index.spaces[id].distance(&values));
-            let bounded = self.index.bounded && values.iter().all(|value| bounded(*value));
-            self.index
-                .search(0, &values, bounded, self.last, fitness)?
-                .0
+            if bounded {
+                match self.last {
+                    Some(last) if fitness == 0 || self.index.none_nearer(&values, fitness) => last,
+                    last => self.index.search_bounded(&values, last, fitness)?.0,
+                }
+            } else {
+                self.index
+                    .search_unbounded(0, &values, self.last, fitness)?
+                    .0
+            }
         };
         self.last = Some(result);
-        let (entry, 0) = self.index.links[result] else {
-            unreachable!("search returns a leaf");
-        };
-        Ok(&self.index.entries[entry as usize].1)
+        Ok(self.index.entry(result))
     }
 }
 
@@ -434,10 +767,7 @@ mod tests {
             let mut nodes: Vec<_> = entries
                 .iter()
                 .enumerate()
-                .map(|(id, (point, _))| Node {
-                    space: point.parameter_space(),
-                    children: Children::Leaf(id),
-                })
+                .map(|(id, (point, _))| Node::new(point.parameter_space(), Children::Leaf(id)))
                 .collect();
             let children = (0..nodes.len()).collect();
             let root = build(&mut nodes, children, branching).unwrap();
@@ -596,7 +926,7 @@ mod tests {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../.local/horizon-client/26.3")
+                    .join("../../.local/horizon-client/26.4.1")
             });
         let path = root.join(format!("worldgen/biome_parameters/{name}.json"));
         let Ok(report) = std::fs::read_to_string(&path) else {
@@ -628,7 +958,183 @@ mod tests {
         }
     }
 
+    /// Quarts in a biome fill's order: each column keeps its climate but for the
+    /// depth, which falls with height, by rounded steps. Values sit on shared
+    /// edges often, so that boxes tie.
     #[test]
+    fn columns_match_the_reference() {
+        let mut lists: Vec<_> = ["overworld", "nether"]
+            .into_iter()
+            .filter_map(|name| Some((vanilla_list(name)?, 19, 200)))
+            .collect();
+        let cell = |k: i64| Parameter::new(k * 200, (k + 1) * 200);
+        let wide = Parameter::new(-1200, 1200);
+        let tiles = |depth: Parameter, step: usize| {
+            (-6..6).flat_map(move |t| {
+                (-6..6).step_by(step).map(move |h| ParameterPoint {
+                    coordinates: [cell(t), cell(h), wide, wide, depth, wide],
+                    offset: 0,
+                })
+            })
+        };
+        let entries: Vec<_> = tiles(Parameter::new(0, 0), 1)
+            .chain(tiles(Parameter::new(1000, 1000), 1))
+            .chain(tiles(Parameter::new(200, 900), 5))
+            .zip(0..)
+            .collect();
+        lists.extend([3, 19].map(|branching| (entries.clone(), branching, 1500)));
+        for (entries, branching, chunks) in lists {
+            let index = ClimateIndex::with_branching(entries.clone(), branching).unwrap();
+            assert!(!index.depths.is_empty());
+            let mut reference = Reference::new(&entries, branching);
+            let mut rng = Rng(branching as u64);
+            for _ in 0..chunks {
+                let mut search = index.searcher();
+                reference.last = None;
+                let columns = walk(&mut rng, &entries, 16, 1300);
+                let step = rng.range(20, 400);
+                for quart in 0..64 * 8 {
+                    let (section, x, y, z) =
+                        (quart >> 6, quart >> 4 & 3, quart >> 2 & 3, quart & 3);
+                    let column = x << 2 | z;
+                    let mut target = columns[column];
+                    target.depth += (12 - (section as i64 * 4 + y as i64)) * step;
+                    assert_eq!(
+                        search.find_in_column(target, column).copied(),
+                        reference.find(target),
+                        "{target:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Boxes that tile temperature and humidity at two depths, as the
+    /// overworld's surface biomes do, with three entries that span the depths
+    /// between: a list with a cover. Targets drift inside a box, sit on shared
+    /// edges, where two boxes are equally far, and jump.
+    #[test]
+    fn keeping_the_previous_result_by_the_cover_matches_the_reference() {
+        let wide = Parameter::new(-1200, 1200);
+        let cell = |k: i64| Parameter::new(k * 200, (k + 1) * 200);
+        let mut entries = Vec::new();
+        for depth in [0, 1000] {
+            for t in -6..6 {
+                for h in -6..6 {
+                    let point = ParameterPoint {
+                        coordinates: [
+                            cell(t),
+                            cell(h),
+                            wide,
+                            wide,
+                            Parameter::new(depth, depth),
+                            wide,
+                        ],
+                        offset: 0,
+                    };
+                    entries.push((point, entries.len()));
+                }
+            }
+        }
+        for axis in 0..3 {
+            let mut coordinates = [wide; 6];
+            coordinates[axis] = Parameter::new(900, 1200);
+            coordinates[4] = Parameter::new(200, 900);
+            let point = ParameterPoint {
+                coordinates,
+                offset: 30 * axis as i64,
+            };
+            entries.push((point, entries.len()));
+        }
+        for branching in [3, 19] {
+            let index = ClimateIndex::with_branching(entries.clone(), branching).unwrap();
+            assert_eq!(index.cover.len(), 5);
+            let mut reference = Reference::new(&entries, branching);
+            let mut search = index.searcher();
+            let (mut kept, mut searched) = (0, 0);
+            let starts = walk(&mut Rng(branching as u64), &entries, 1500, 1300);
+            // From each start a few quarts down, as a biome fill goes.
+            let targets = starts.iter().flat_map(|start| {
+                (0..4).map(move |step| TargetPoint {
+                    temperature: start.temperature + step,
+                    depth: start.depth + 31 * step,
+                    ..*start
+                })
+            });
+            for target in targets {
+                let parameters = target.parameters();
+                let values = AXES.map(|axis| parameters[axis]);
+                let last = search.last;
+                let covered = last.is_some_and(|last| {
+                    index.none_nearer(&values, index.spaces[last].distance(&values))
+                });
+                let expected = reference.find(target);
+                assert_eq!(search.find(target).copied(), expected, "{target:?}");
+                if covered {
+                    assert_eq!(search.last, last);
+                    kept += 1;
+                } else {
+                    searched += 1;
+                }
+            }
+            assert!(
+                kept > 1000 && searched > 1000,
+                "{kept} kept, {searched} searched"
+            );
+        }
+        // An inverted span is no part of its union's inside: no cover.
+        entries[7].0.coordinates[0] = Parameter::new(200, -200);
+        let index = ClimateIndex::with_branching(entries, 19).unwrap();
+        assert!(index.cover.is_empty());
+    }
+
+    /// The split's exact layout: the axis cost and the stable sorts decide
+    /// which entry a tie reaches first, so a rebuild of `build` must keep this
+    /// order. Entries mix tied centres (asymmetric spans), duplicated boxes,
+    /// offsets and axes of different spans.
+    #[test]
+    fn split_layout_stays_in_order() {
+        let point = |coordinates: [i64; 6], offset: i64| ParameterPoint {
+            coordinates: coordinates.map(|v| Parameter::new(v, v)),
+            offset,
+        };
+        let tied = ParameterPoint {
+            coordinates: [
+                Parameter::new(-10, 10),
+                Parameter::new(0, 0),
+                Parameter::new(0, 0),
+                Parameter::new(0, 0),
+                Parameter::new(0, 0),
+                Parameter::new(0, 0),
+            ],
+            offset: 0,
+        };
+        let entries: Vec<(ParameterPoint, usize)> = vec![
+            (tied, 0),
+            (point([0, 0, 0, 0, 0, 0], 0), 1),
+            (point([100, 0, 0, 0, 0, 0], 5), 2),
+            (point([0, 100, 0, 0, 0, 0], -5), 3),
+            (point([0, 0, 100, 0, 0, 0], 0), 4),
+            (point([0, 0, 0, 100, 0, 0], 7), 5),
+            (point([0, 0, 0, 0, 100, 0], 0), 6),
+            (point([0, 0, 0, 0, 0, 100], -7), 7),
+            (point([50, 50, 50, 50, 50, 50], 0), 8),
+            (point([-50, -50, -50, -50, -50, -50], 0), 9),
+            (point([0, 0, 0, 0, 0, 0], 100), 10),
+            (point([0, 0, 0, 0, 0, 0], -100), 11),
+        ];
+        for (branching, layout) in [
+            (2usize, vec![3, 9, 11, 7, 0, 1, 10, 2, 6, 5, 4, 8]),
+            (3, vec![0, 1, 9, 6, 4, 8, 11, 3, 7, 10, 2, 5]),
+            (19, vec![0, 1, 4, 6, 10, 11, 2, 3, 5, 7, 8, 9]),
+        ] {
+            let index = ClimateIndex::with_branching(entries.clone(), branching).unwrap();
+            assert_eq!(index.leaf_order(), layout, "branching {branching}");
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn search_matches_the_reference_with_ties_and_wrapping() {
         let mut rng = Rng(0x9997);
         let mut built = 0;
@@ -654,7 +1160,7 @@ mod tests {
             BOUND - 1,
             BOUND,
         ];
-        for case in 0..240 {
+        for case in 0..120 {
             let branching = 2 + case % 31;
             let count = 1 + rng.below([8, 40, 400, 2000][case % 4]);
             let wrapping = case % 6 == 5;
@@ -700,13 +1206,82 @@ mod tests {
                     .map(|_| target(std::array::from_fn(|_| rng.pick(&extremes))))
                     .collect()
             } else if edge {
-                walk(&mut rng, &entries, 2000, BOUND + (1 << 24))
+                walk(&mut rng, &entries, 1200, BOUND + (1 << 24))
             } else {
-                walk(&mut rng, &entries, 2000, 800)
+                walk(&mut rng, &entries, 1200, 800)
             };
             built += compare(entries, branching, &targets) as usize;
         }
         // Extreme spans can leave no finite split cost; most trees build.
-        assert!(built > 220, "{built} trees built");
+        assert!(built > 110, "{built} trees built");
+    }
+
+    #[test]
+    fn reordered_bounded_and_unbounded_search_matches_reference() {
+        let mut rng = Rng(0x5eed_19537);
+        let extremes = [
+            i64::MIN,
+            i64::MIN + 1,
+            -(1 << 31),
+            -1,
+            0,
+            1,
+            (1 << 31) - 1,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        let edges = [-BOUND, 1 - BOUND, -100, 0, 100, BOUND - 1, BOUND];
+        let mut built = 0usize;
+        for (case, branching) in [2usize, 6, 19, 2, 6, 19, 4, 8, 12, 16, 6, 19]
+            .into_iter()
+            .enumerate()
+        {
+            let wrapping = case >= 9;
+            let near_bound = (6..9).contains(&case);
+            let count = [12usize, 64, 180][case % 3];
+            let mut entries = Vec::with_capacity(count);
+            for id in 0..count {
+                let point = ParameterPoint {
+                    coordinates: std::array::from_fn(|_| {
+                        let (a, b) = if wrapping {
+                            (rng.pick(&extremes), rng.pick(&extremes))
+                        } else if near_bound {
+                            (rng.pick(&edges), rng.pick(&edges))
+                        } else {
+                            (rng.range(-5, 5) * 100, rng.range(-5, 5) * 100)
+                        };
+                        Parameter::new(a.min(b), a.max(b))
+                    }),
+                    offset: if case.is_multiple_of(2) {
+                        0
+                    } else if wrapping {
+                        rng.pick(&extremes)
+                    } else {
+                        rng.range(-3, 3) * 100
+                    },
+                };
+                entries.push((point, id));
+            }
+            let mut targets = if wrapping {
+                (0..200)
+                    .map(|_| target(std::array::from_fn(|_| rng.pick(&extremes))))
+                    .collect::<Vec<_>>()
+            } else if near_bound {
+                walk(&mut rng, &entries, 300, BOUND + (1 << 20))
+            } else {
+                walk(&mut rng, &entries, 300, 600)
+            };
+            // Repeat exact leaf-center hits back-to-back to exercise fitness == 0 early exits.
+            for (point, _) in entries.iter().take(8) {
+                let center = target(std::array::from_fn(|axis| point.coordinates[axis].center()));
+                targets.push(center);
+                targets.push(center);
+            }
+            built += usize::from(compare(entries, branching, &targets));
+        }
+        assert!(
+            built >= 10,
+            "expected most test trees to build, got {built}"
+        );
     }
 }

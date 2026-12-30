@@ -11,6 +11,10 @@
 //! they are resolved in a later frame, once the GPU has finished this one.
 //! Resolved in the frame itself, the end was mostly the one an earlier frame
 //! left in the query, and frames read about 0.01 ms.
+//!
+//! OpenGL without query buffers resolves on the CPU, which waits until the GPU has written
+//! the timestamps: resolved in the frame itself, every frame waited for its own GPU work
+//! (#31760). There too they are resolved once the GPU has finished the frame.
 use std::sync::{
     Arc,
     atomic::{AtomicU8, Ordering},
@@ -23,7 +27,7 @@ const RESOLVE_STRIDE: u64 = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
 /// The frame's target and its format.
 pub type Target<'a> = (&'a wgpu::TextureView, wgpu::TextureFormat);
 const FREE: u8 = 0;
-/// Its frame is submitted; with markers, until the GPU has finished it.
+/// Its frame is submitted; resolved late, until the GPU has finished it.
 const RUNNING: u8 = 1;
 /// Its frame is finished: its timestamps can be resolved.
 const DONE: u8 = 2;
@@ -36,6 +40,8 @@ const FAILED: u8 = 5;
 struct Slot {
     buffer: wgpu::Buffer,
     state: Arc<AtomicU8>,
+    /// What the frame in it was marked with (`GpuTimer::mark`).
+    mark: Option<u32>,
 }
 
 pub struct GpuTimer {
@@ -48,8 +54,12 @@ pub struct GpuTimer {
     period_ns: f32,
     /// Timestamps between commands, or else these passes' boundaries.
     markers: Option<Markers>,
+    /// Timestamps are resolved in a later frame, once the GPU has finished theirs.
+    late: bool,
     /// Slots resolved in this frame's commands, read back once it is submitted.
     resolved: Vec<usize>,
+    /// The marked frames' marks and GPU milliseconds, for their reader to drain.
+    pub marked: Vec<(u32, f32)>,
 }
 
 /// The marker passes: the start's compute pipeline, and the end's shader and
@@ -62,7 +72,7 @@ struct Markers {
 
 /// The start's one thread; the end's triangle over the whole target (the
 /// pass's scissor keeps one pixel), shading nothing it writes.
-pub(super) const MARKER: &str =
+pub(in crate::gfx) const MARKER: &str =
     "@vertex fn cover(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0);
 }
@@ -75,8 +85,16 @@ impl GpuTimer {
         adapter.features()
             & (wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS)
     }
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Option<Self> {
+    /// `nonblocking`: whether the adapter resolves queries without waiting for the GPU
+    /// (`DownlevelFlags::NONBLOCKING_QUERY_RESOLVE`).
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, nonblocking: bool) -> Option<Self> {
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            return None;
+        }
+        let inside_encoders = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        if !inside_encoders && device.limits().max_compute_invocations_per_workgroup == 0 {
             return None;
         }
         let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
@@ -99,6 +117,7 @@ impl GpuTimer {
                     mapped_at_creation: false,
                 }),
                 state: Arc::new(AtomicU8::new(FREE)),
+                mark: None,
             })
             .collect();
         Some(Self {
@@ -129,7 +148,9 @@ impl GpuTimer {
                     end: None,
                 }
             }),
+            late: !inside_encoders || !nonblocking,
             resolved: Vec::new(),
+            marked: Vec::new(),
         })
     }
     pub fn begin(&mut self, encoder: &mut wgpu::CommandEncoder) {
@@ -141,7 +162,7 @@ impl GpuTimer {
             self.current = None;
             return;
         }
-        if self.markers.is_some() {
+        if self.late {
             for slot in 0..SLOTS {
                 if self.slots[slot].state.load(Ordering::Acquire) == DONE {
                     self.resolve(encoder, slot);
@@ -151,6 +172,7 @@ impl GpuTimer {
         let slot = self.next;
         self.current = (self.slots[slot].state.load(Ordering::Acquire) == FREE).then_some(slot);
         let Some(slot) = self.current else { return };
+        self.slots[slot].mark = None;
         let index = 2 * slot as u32;
         let Some(markers) = &self.markers else {
             encoder.write_timestamp(&self.queries, index);
@@ -167,6 +189,12 @@ impl GpuTimer {
         pass.set_pipeline(&markers.start);
         pass.dispatch_workgroups(1, 1, 1);
     }
+    /// Marks this frame, if it is timed: its time also goes to `marked`.
+    pub fn mark(&mut self, mark: Option<u32>) {
+        if let Some(slot) = self.current {
+            self.slots[slot].mark = mark;
+        }
+    }
     /// After the frame's last pass into `target` (the frame's own, of `format`).
     pub fn end(
         &mut self,
@@ -178,7 +206,9 @@ impl GpuTimer {
         let index = 2 * slot as u32 + 1;
         let Some(markers) = &mut self.markers else {
             encoder.write_timestamp(&self.queries, index);
-            self.resolve(encoder, slot);
+            if !self.late {
+                self.resolve(encoder, slot);
+            }
             return;
         };
         if markers.end.as_ref().is_none_or(|(f, _)| *f != format) {
@@ -216,7 +246,7 @@ impl GpuTimer {
         self.resolved.push(slot);
     }
     /// After the frame's submission: start reading back what it resolved,
-    /// and with markers, wait for the GPU to finish the frame it timed.
+    /// and resolved late, wait for the GPU to finish the frame it timed.
     pub fn submitted(&mut self, queue: &wgpu::Queue) {
         for slot in self.resolved.drain(..) {
             let state = self.slots[slot].state.clone();
@@ -234,7 +264,7 @@ impl GpuTimer {
         let Some(slot) = self.current.take() else {
             return;
         };
-        if self.markers.is_some() {
+        if self.late {
             let state = self.slots[slot].state.clone();
             state.store(RUNNING, Ordering::Release);
             queue.on_submitted_work_done(move || state.store(DONE, Ordering::Release));
@@ -262,7 +292,9 @@ impl GpuTimer {
                 let stamps: [u64; 2] = bytemuck::pod_read_unaligned(&data[..16]);
                 // A start marker that ran late (rare on Metal) leaves the frame untimed.
                 if let Some(ticks) = stamps[1].checked_sub(stamps[0]) {
-                    out.push((ticks as f64 * f64::from(self.period_ns) / 1e6) as f32);
+                    let ms = (ticks as f64 * f64::from(self.period_ns) / 1e6) as f32;
+                    out.push(ms);
+                    self.marked.extend(slot.mark.map(|mark| (mark, ms)));
                 }
             }
             slot.buffer.unmap();
@@ -272,7 +304,7 @@ impl GpuTimer {
 }
 
 /// The end marker's pipeline for a `format` target, every write masked.
-pub(super) fn end_pipeline(
+pub(in crate::gfx) fn end_pipeline(
     device: &wgpu::Device,
     module: &wgpu::ShaderModule,
     format: wgpu::TextureFormat,
@@ -309,20 +341,21 @@ mod tests {
     use super::*;
 
     fn mapped_timer() -> Option<(wgpu::Device, wgpu::Queue, GpuTimer)> {
-        let mut descriptor = wgpu::InstanceDescriptor::new_without_display_handle();
-        // WGL can hang while creating a test instance on Windows (#5238).
-        descriptor.backends = wgpu::Backends::PRIMARY;
-        let instance = wgpu::Instance::new(descriptor);
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
+        // `test_gpu::adapter` opens Windows instances with PRIMARY backends only,
+        // avoiding WGL hangs while creating test instances (#5238).
+        let adapter = crate::gfx::test_gpu::adapter()?;
         if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+            crate::gfx::test_gpu::skip_or_fail("adapter lacks TIMESTAMP_QUERY");
             return None;
         }
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_features: GpuTimer::features(&adapter),
-            ..Default::default()
-        }))
-        .unwrap();
-        let mut timer = GpuTimer::new(&device, &queue).unwrap();
+        let (device, queue) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_features: GpuTimer::features(&adapter),
+                ..Default::default()
+            },
+        )?;
+        let mut timer = GpuTimer::new(&device, &queue, true).unwrap();
         queue.write_buffer(
             &timer.slots[0].buffer,
             0,
@@ -338,6 +371,7 @@ mod tests {
 
     #[test]
     fn successful_readback_releases_slot() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, _queue, mut timer)) = mapped_timer() else {
             eprintln!("Skipping GPU timer test: no timestamp-capable adapter");
             return;
@@ -351,8 +385,50 @@ mod tests {
         assert_eq!(timer.slots[0].state.load(Ordering::Acquire), FREE);
     }
 
+    /// Where resolving waits for the GPU, a frame's timestamps are resolved only once the GPU
+    /// has finished the frame, and its time still arrives (#31760).
+    #[test]
+    fn blocking_resolve_waits_for_the_frame_to_finish() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue, _)) = mapped_timer() else {
+            eprintln!("Skipping GPU timer test: no timestamp-capable adapter");
+            return;
+        };
+        let mut timer = GpuTimer::new(&device, &queue, false).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let target = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d::default(),
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+                texture_binding_view_dimension: None,
+            })
+            .create_view(&Default::default());
+        let mut samples = Vec::new();
+        let mut frame = |timer: &mut GpuTimer| {
+            let mut encoder = device.create_command_encoder(&Default::default());
+            timer.begin(&mut encoder);
+            timer.end(&device, &mut encoder, (&target, format));
+            let resolved = timer.resolved.clone();
+            queue.submit([encoder.finish()]);
+            timer.submitted(&queue);
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            timer.collect(&device, &mut samples);
+            resolved
+        };
+        assert!(frame(&mut timer).is_empty(), "its own frame isn't resolved");
+        assert_eq!(frame(&mut timer), [0], "the finished frame is");
+        assert_eq!(samples.len(), 1);
+    }
+
     #[test]
     fn destroyed_readback_stops_timing_without_unmapping() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue, mut timer)) = mapped_timer() else {
             eprintln!("Skipping GPU timer test: no timestamp-capable adapter");
             return;

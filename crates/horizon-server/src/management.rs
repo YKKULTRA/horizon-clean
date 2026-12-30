@@ -11,9 +11,8 @@ use crate::{
     management_schema as schema, management_tls,
     websocket::{Link, Socket},
 };
-use horizon_platform::server_files::properties::{
-    OsEntropy, ServerProperties, SystemEntropy, generate_secret_key,
-};
+use horizon_platform::server_files::properties::{ServerProperties, SystemEntropy};
+use horizon_server_launch::config;
 use serde_json::{Value, json};
 use std::{
     net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
@@ -26,13 +25,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The connections that have upgraded, and the queue that carries notifications to them, which
-/// `JsonRpcNotificationService.broadcastNotification` does to every `Connection` of the `ManagementServer`.
-/// A queue and a thread, so that a caller (the game's output pump, the supervisor) never waits on a slow client.
+/// Per connection, not per producer. Replies and notifications share this FIFO.
+const QUEUE_DEPTH: usize = 64;
+
+struct Client {
+    id: u32,
+    queue: mpsc::SyncSender<Arc<String>>,
+    /// Interrupt both halves without taking a WebSocket/TLS lock held by a blocked writer.
+    stream: TcpStream,
+}
+
+/// The connections that have upgraded. The registry serializes enqueue order, never socket writes.
 #[derive(Default)]
 pub struct Clients {
-    sockets: Mutex<Vec<(u32, Arc<Socket>)>>,
-    outbox: Mutex<Option<mpsc::Sender<String>>>,
+    sockets: Mutex<Vec<Client>>,
     /// `server/stopping` went out for this run of the game: a stop comes from the supervisor and from the
     /// game's own `stop`, and one run says it once.
     stopping_told: AtomicBool,
@@ -49,7 +55,7 @@ pub struct Clients {
     heartbeat_cancelled: Mutex<bool>,
 }
 
-/// `DedicatedServer.getStatusHeartbeatInterval`: the seconds between the status notifications, 0 or less for
+/// `DedicatedServer.statusHeartbeatInterval`: the seconds between the status notifications, 0 or less for
 /// none.
 pub fn heartbeat_seconds(shared: &Shared) -> i32 {
     shared.management.heartbeat_seconds.load(Ordering::Relaxed)
@@ -76,33 +82,79 @@ pub fn set_heartbeat_seconds(shared: &Shared, seconds: i32) -> bool {
 const ACTIVITY_EVERY: Duration = Duration::from_secs(30);
 
 /// A connection in `Clients` for as long as this lives.
-struct Registered<'a>(&'a Shared, u32);
+struct Registered<'a>(&'a Clients, u32);
 
 impl Drop for Registered<'_> {
     fn drop(&mut self) {
-        let id = self.1;
-        self.0
-            .management
-            .sockets
+        self.0.sockets.lock().unwrap().retain(|c| c.id != self.1);
+    }
+}
+
+impl Clients {
+    fn register(&self, stream: TcpStream) -> (Registered<'_>, mpsc::Receiver<Arc<String>>) {
+        // `Connection`'s `ClientInfo`: numbered from 1, as the log lines show them.
+        let id = CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        let (queue, rx) = mpsc::sync_channel(QUEUE_DEPTH);
+        self.sockets
             .lock()
             .unwrap()
-            .retain(|(client, _)| *client != id);
+            .push(Client { id, queue, stream });
+        (Registered(self, id), rx)
+    }
+
+    /// Enqueue for one client (a reply) or everyone (a notification). A client that misses
+    /// a frame must reconnect rather than continue with an incomplete view of the game.
+    fn deliver(&self, to: Option<u32>, text: String) -> bool {
+        let mut sockets = self.sockets.lock().unwrap();
+        if sockets.is_empty() {
+            return false;
+        }
+        let text = Arc::new(text);
+        let mut delivered = false;
+        let failed: Vec<_> = sockets
+            .extract_if(.., |client| {
+                if to.is_some_and(|id| id != client.id) {
+                    return false;
+                }
+                if client.queue.try_send(text.clone()).is_err() {
+                    return true;
+                }
+                delivered = true;
+                false
+            })
+            .collect();
+        drop(sockets);
+        for client in failed {
+            let _ = client.stream.shutdown(std::net::Shutdown::Both);
+        }
+        delivered
     }
 }
 
 /// A notification to every connected client: `short` is the method without `minecraft:` and `params` its one
 /// parameter, as `JsonRPCUtils.createRequest` writes a request without an `id`.
 pub fn notify(shared: &Shared, short: &str, params: Option<Value>) {
+    if shared.management.sockets.lock().unwrap().is_empty() {
+        return;
+    }
     let mut message = json!({ "jsonrpc": "2.0", "method": format!("minecraft:{short}") });
     if let Some(params) = params {
         message["params"] = json!([params]);
     }
-    if let Some(outbox) = shared.management.outbox.lock().unwrap().as_ref() {
-        let _ = outbox.send(message.to_string());
-    }
+    shared.management.deliver(None, message.to_string());
 }
 
-/// `NotificationService.serverStarted`, after the game's `Done`: a new run of the game.
+/// Observe the same bounded queue as a connected writer.
+#[cfg(test)]
+pub(crate) fn test_outbox(shared: &Shared) -> (impl Drop + '_, mpsc::Receiver<Arc<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    shared.management.register(stream)
+}
+
+/// `NotificationService.serverStarted`: a new run of the game. Sent by the supervisor's readiness
+/// probe once the game answers after its post-`Done` initial save, as vanilla sends it after
+/// `saveEverything` at the end of `initServer` — not at the `Done` log line.
 pub fn started(shared: &Shared) {
     shared
         .management
@@ -113,8 +165,8 @@ pub fn started(shared: &Shared) {
 
 /// The notification a typed event of the game is, if vanilla sends one for it: a player who joined or left
 /// (`playerJoined`, `playerLeft`, with the player as a `PlayerDto`), a world save that began or ended
-/// (`serverSaveStarted`, `serverSaveCompleted`), and a change of the operators, the allowlist, the bans or the
-/// IP bans.
+/// (`serverSaveStarted`, `serverSaveCompleted`), world upgrades, and a change of the operators, the allowlist,
+/// the bans or the IP bans.
 pub fn game_event(shared: &Shared, kind: &str, event: &Value) {
     let player = || Some(json!({ "id": event["uuid"], "name": event["name"] }));
     let (method, params) = match kind {
@@ -122,6 +174,16 @@ pub fn game_event(shared: &Shared, kind: &str, event: &Value) {
         "leave" => ("notification/players/left", player()),
         "saving" => ("notification/server/saving", None),
         "saved" => ("notification/server/saved", None),
+        "world_upgrade_started" => ("notification/world/upgrade_started", None),
+        "world_upgrade_progress" => (
+            "notification/world/upgrade_progress",
+            event.get("progress").cloned(),
+        ),
+        "world_upgrade_finished" => ("notification/world/upgrade_finished", None),
+        "world_upgrade_failed" => (
+            "notification/world/upgrade_failed",
+            event.get("reason").cloned(),
+        ),
         // `ServerActivityMonitor.reportLoginActivity`: a login attempt, told at most once in thirty seconds.
         "login_activity" => {
             if activity_due(shared, Instant::now()) {
@@ -212,21 +274,20 @@ fn valid_secret(secret: &str) -> bool {
 /// The settings when the server is on. Vanilla writes the secret it generates into server.properties; here
 /// it goes into server.toml's `[properties]` too, which writes server.properties.
 fn settings(dir: &Path) -> Result<Option<Settings>, String> {
-    let config = crate::config::Config::load(dir)?;
+    let config = config::Config::load(dir)?;
     config
         .write_properties(dir)
         .map_err(|e| format!("server.properties: {e}"))?;
-    let file = crate::config::read_properties(&dir.join(crate::config::PROPERTIES))?;
+    let file = config::read_properties(&dir.join(config::PROPERTIES))?;
     let generated = file.get("management-server-secret").is_none();
     let p = ServerProperties::new(file, &mut SystemEntropy::default())?;
     if !p.management_server_enabled {
         return Ok(None);
     }
     let heartbeat = p.status_heartbeat_interval;
-    let mut secret = p.management_server_secret;
+    let secret = p.management_server_secret;
     if generated {
-        secret = generate_secret_key(&mut OsEntropy);
-        crate::config::update_all(
+        config::update_all(
             dir,
             &[(
                 "properties".into(),
@@ -249,7 +310,7 @@ fn settings(dir: &Path) -> Result<Option<Settings>, String> {
                     toml::Value::String(value.into()),
                 )
             };
-            crate::config::update_all(
+            config::update_all(
                 dir,
                 &[
                     key("management-server-tls-keystore", management_tls::GENERATED),
@@ -326,35 +387,11 @@ fn serve(
     settings: Arc<Settings>,
     listener: TcpListener,
 ) -> std::io::Result<()> {
-    let (outbox, queue) = mpsc::channel::<String>();
-    *shared.management.outbox.lock().unwrap() = Some(outbox);
     shared
         .management
         .heartbeat_seconds
         .store(settings.heartbeat, Ordering::Relaxed);
     heartbeat(shared.clone())?;
-    let carrier = shared.clone();
-    std::thread::Builder::new()
-        .name("management-notify".into())
-        .spawn(move || {
-            for text in queue {
-                let sockets: Vec<_> = carrier
-                    .management
-                    .sockets
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(_, socket)| socket.clone())
-                    .collect();
-                for socket in sockets {
-                    // A write that timed out: that client is closed, its reader ends and
-                    // unregisters it.
-                    if socket.send_text(&text).is_err() {
-                        socket.close(1008);
-                    }
-                }
-            }
-        })?;
     std::thread::Builder::new()
         .name("management".into())
         .spawn(move || {
@@ -369,7 +406,7 @@ fn serve(
                     .name("management-client".into())
                     .spawn(move || {
                         let _slot = slot;
-                        connection(&shared, &settings, &stream)
+                        connection(&shared, &settings, stream)
                     });
             }
         })?;
@@ -378,12 +415,16 @@ fn serve(
 
 static CONNECTIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-fn connection(shared: &Arc<Shared>, settings: &Settings, stream: &TcpStream) {
-    // A client that stops reading must not block the notification thread every client shares.
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+fn connection(shared: &Arc<Shared>, settings: &Settings, stream: TcpStream) {
+    if stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .is_err()
+    {
+        return;
+    }
     let link = match &settings.tls {
-        Some(tls) => Link::tls(stream, tls.config.clone()),
-        None => Link::plain(stream),
+        Some(tls) => Link::tls(&stream, tls.config.clone()),
+        None => Link::plain(&stream),
     };
     let Ok(link) = link else {
         return;
@@ -405,25 +446,44 @@ fn connection(shared: &Arc<Shared>, settings: &Settings, stream: &TcpStream) {
     let Ok(socket) = Socket::new(link) else {
         return;
     };
-    // `Connection`'s `ClientInfo`: the connections are numbered from 1, as the log lines show them.
-    let client = CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
-    let socket = Arc::new(socket);
-    shared
-        .management
-        .sockets
-        .lock()
-        .unwrap()
-        .push((client, socket.clone()));
-    let _registered = Registered(shared, client);
-    while let Ok(Some(text)) = socket.read_text() {
-        match receive(shared, client, &text) {
-            Some(Ok(reply)) => {
-                if socket.send_text(&reply.to_string()).is_err() {
-                    return;
-                }
+    let Ok(abort) = stream.try_clone() else {
+        return;
+    };
+    std::thread::scope(|scope| {
+        let (registered, queue) = shared.management.register(stream);
+        let (finished, done) = mpsc::channel::<()>();
+        let client = registered.1;
+        let writer = std::thread::Builder::new()
+            .name("management-writer".into())
+            .spawn_scoped(scope, || {
+                write_frames(&socket, queue);
+                drop(finished);
+            });
+        if writer.is_err() {
+            socket.close(1011);
+            return;
+        }
+        while let Ok(Some(text)) = socket.read_text() {
+            match receive(shared, client, &text) {
+                Some(Ok(reply)) if shared.management.deliver(Some(client), reply.to_string()) => {}
+                Some(_) => break,
+                None => {}
             }
-            Some(Err(())) => break,
-            None => {}
+        }
+        // Allow replies and the Close echo to drain, but don't let partial writes
+        // keep resetting the socket timeout after the reader has gone away.
+        drop(registered);
+        if done.recv_timeout(Duration::from_secs(10)) == Err(mpsc::RecvTimeoutError::Timeout) {
+            let _ = abort.shutdown(std::net::Shutdown::Both);
+        }
+    });
+}
+
+fn write_frames(socket: &Socket, queue: mpsc::Receiver<Arc<String>>) {
+    for text in queue {
+        if socket.send_text(&text).is_err() {
+            socket.close(1008);
+            return;
         }
     }
     socket.close(1000);
@@ -593,6 +653,40 @@ fn identifier(name: &str) -> Option<String> {
     (ok(namespace, b"") && ok(path, b"/")).then(|| format!("{namespace}:{path}"))
 }
 
+/// How long a dispatch that arrives after the game's `Done` line waits for the readiness probe to
+/// flip the phase to `Running` (the initial save plus the startup-control handover). Vanilla blocks
+/// in `submit(...).join()` with no bound; the supervisor outlives the game, so the wait is bounded
+/// and the client may retry once it runs out.
+const STARTUP_DONE_WAIT: Duration = Duration::from_secs(30);
+
+/// True when the game is dispatchable: already `Running`, or it becomes `Running` within `wait`
+/// while it sits in the post-`Done` window (`Phase::Starting` with `done_seen`, still the same
+/// engine). False at once before `Done`, and at once when the run leaves `Starting` (the save
+/// failed, the game crashed) or the wait runs out. Woken by `phase_changed` on every phase change;
+/// the short slices are only a backstop for state changed without it.
+fn await_running(shared: &Shared, wait: Duration) -> bool {
+    let deadline = Instant::now() + wait;
+    let mut state = shared.state.lock().unwrap();
+    loop {
+        if state.phase == Phase::Running {
+            return true;
+        }
+        if state.phase != Phase::Starting || !state.done_seen || state.engine_pid.is_none() {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        let slice = remaining.min(Duration::from_millis(250));
+        let (guard, _) = shared
+            .phase_changed
+            .wait_timeout(state, slice)
+            .expect("state mutex poisoned");
+        state = guard;
+    }
+}
+
 /// `Connection.dispatchIncomingRequest` and `IncomingRpcMethod.apply`.
 fn dispatch(
     shared: &Shared,
@@ -623,8 +717,12 @@ fn dispatch(
     };
     // Only `rpc.discover` answers before vanilla's server is up. The game restarts under this server, so
     // `server/status` answers then too: `started` false, as vanilla's heartbeat says before it is up.
+    // Every other method waits out the post-`Done` startup window (`await_running`): vanilla's
+    // `Done` -> `saveEverything` -> `serverStarted` -> tick loop only *answers* after that save, and
+    // its main-thread methods block on `submit(...).join()` until the tick loop runs them. Before
+    // `Done` (or if the run ends / the wait runs out) the pre-initialization refusal stands.
     if !matches!(short, "rpc.discover" | "server/status")
-        && shared.state.lock().unwrap().phase != Phase::Running
+        && !await_running(shared, STARTUP_DONE_WAIT)
     {
         return Err((
             INVALID_REQUEST,
@@ -661,7 +759,7 @@ fn dispatch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
+    use std::io::{BufRead, Read, Write};
 
     const SECRET: &str = "abcdefghijABCDEFGHIJ0123456789abcdefghij";
 
@@ -804,6 +902,66 @@ mod tests {
         assert!(reply("[1]").unwrap().is_err());
     }
 
+    #[test]
+    fn dispatch_before_done_is_refused_at_once_and_status_stays_honest() {
+        let shared = shared();
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.phase = Phase::Starting;
+            state.engine_pid = Some(42);
+            state.done_seen = false;
+        }
+        let at = Instant::now();
+        let reply = receive(
+            &shared,
+            1,
+            r#"{"jsonrpc":"2.0","id":1,"method":"minecraft:players"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(
+            at.elapsed() < Duration::from_secs(2),
+            "before `Done` the refusal is immediate"
+        );
+        assert_eq!(
+            reply["error"]["data"],
+            "Method cannot be dispatched pre server initialization: minecraft:players"
+        );
+        // `server/status` still answers in the window, honestly not started.
+        let status = receive(
+            &shared,
+            1,
+            r#"{"jsonrpc":"2.0","id":2,"method":"minecraft:server/status"}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(status["result"]["started"], false);
+    }
+
+    #[test]
+    fn awaiting_running_times_out_and_wakes_on_the_phase_change() {
+        let shared = shared();
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.phase = Phase::Starting;
+            state.engine_pid = Some(42);
+            state.done_seen = true;
+        }
+        // Post-`Done` but never ready: the bounded wait runs out.
+        assert!(!await_running(&shared, Duration::from_millis(100)));
+        // A run that ends instead of becoming ready wakes the waiter at once.
+        let waiting = shared.clone();
+        let waiter = std::thread::spawn(move || await_running(&waiting, Duration::from_secs(30)));
+        std::thread::sleep(Duration::from_millis(100));
+        let at = Instant::now();
+        shared.set_phase(Phase::Restarting);
+        assert!(!waiter.join().unwrap());
+        assert!(
+            at.elapsed() < Duration::from_secs(2),
+            "the phase change wakes the waiter, no timeout"
+        );
+    }
+
     /// A client's text frame, masked.
     fn frame(text: &str) -> Vec<u8> {
         let mut f = vec![0x81, 0x80 | 126];
@@ -932,6 +1090,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn notifications_go_to_every_client_as_vanilla_writes_them() {
         let shared = shared();
         let address = listen_on(shared.clone(), settings());
@@ -975,6 +1134,82 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
+    fn startup_upgrade_events_reach_a_management_client() {
+        use std::net::TcpListener;
+
+        let shared = shared();
+        std::fs::create_dir_all(shared.dir.join(".horizon")).unwrap();
+        let address = listen_on(shared.clone(), settings());
+        let mut client = upgrade(address);
+        registered(&shared, 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            horizon_server_launch::control_path(&shared.dir),
+            json!({"port": port, "token": "startup-token"}).to_string(),
+        )
+        .unwrap();
+        let peer = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(socket.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "auth startup-token");
+            writeln!(socket, "{{\"ok\":true}}").unwrap();
+            for (seq, event) in [
+                (1, json!({"type": "world_upgrade_started"})),
+                (
+                    2,
+                    json!({"type": "world_upgrade_progress", "progress": 0.5}),
+                ),
+                (3, json!({"type": "world_upgrade_finished"})),
+                (
+                    4,
+                    json!({
+                        "type": "world_upgrade_failed",
+                        "reason": "World upgrade failed"
+                    }),
+                ),
+            ] {
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                assert!(line.starts_with("server-events "), "{line}");
+                if matches!(seq, 2 | 4) {
+                    std::thread::sleep(Duration::from_millis(350));
+                }
+                let mut event = event;
+                event["seq"] = seq.into();
+                writeln!(socket, "{}", json!({"next": seq, "events": [event]})).unwrap();
+            }
+        });
+
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.phase = Phase::Starting;
+            state.engine_pid = Some(42);
+        }
+        crate::events::poll_game(shared.clone());
+        for expected in [
+            r#"{"jsonrpc":"2.0","method":"minecraft:notification/world/upgrade_started"}"#,
+            r#"{"jsonrpc":"2.0","method":"minecraft:notification/world/upgrade_progress","params":[0.5]}"#,
+            r#"{"jsonrpc":"2.0","method":"minecraft:notification/world/upgrade_finished"}"#,
+            r#"{"jsonrpc":"2.0","method":"minecraft:notification/world/upgrade_failed","params":["World upgrade failed"]}"#,
+        ] {
+            assert_eq!(next_text(&mut client), expected);
+        }
+        shared.set_phase(Phase::Stopped);
+        peer.join().unwrap();
+        drop(client);
+        std::fs::remove_dir_all(&shared.dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn the_games_events_become_the_notifications_vanilla_sends() {
         let shared = shared();
         let address = listen_on(shared.clone(), settings());
@@ -991,6 +1226,18 @@ mod tests {
         game_event(&shared, "saving", &json!({ "type": "saving" }));
         game_event(&shared, "saved", &json!({ "type": "saved" }));
         game_event(&shared, "leave", &json!({ "name": "Kim0", "uuid": id }));
+        game_event(&shared, "world_upgrade_started", &json!({}));
+        game_event(
+            &shared,
+            "world_upgrade_progress",
+            &json!({ "progress": 0.5 }),
+        );
+        game_event(&shared, "world_upgrade_finished", &json!({}));
+        game_event(
+            &shared,
+            "world_upgrade_failed",
+            &json!({ "reason": "World upgrade failed" }),
+        );
         // The chat is not a notification; the rest come in order, the player as a `PlayerDto`.
         let player = format!(r#"[{{"id":"{id}","name":"Kim0"}}]"#);
         assert_eq!(
@@ -1012,6 +1259,22 @@ mod tests {
             format!(
                 r#"{{"jsonrpc":"2.0","method":"minecraft:notification/players/left","params":{player}}}"#
             )
+        );
+        assert_eq!(
+            next_text(&mut client),
+            r#"{"jsonrpc":"2.0","method":"minecraft:notification/world/upgrade_started"}"#
+        );
+        assert_eq!(
+            next_text(&mut client),
+            r#"{"jsonrpc":"2.0","method":"minecraft:notification/world/upgrade_progress","params":[0.5]}"#
+        );
+        assert_eq!(
+            next_text(&mut client),
+            r#"{"jsonrpc":"2.0","method":"minecraft:notification/world/upgrade_finished"}"#
+        );
+        assert_eq!(
+            next_text(&mut client),
+            r#"{"jsonrpc":"2.0","method":"minecraft:notification/world/upgrade_failed","params":["World upgrade failed"]}"#
         );
         // A change of a list reaches the client with its one parameter (the player, for an allowlist).
         game_event(
@@ -1041,6 +1304,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_login_is_an_activity_notification_and_the_heartbeat_carries_the_status() {
         let shared = shared();
         let address = listen_on(
@@ -1077,6 +1341,7 @@ mod tests {
     /// `serversettings/status_heartbeat_interval/set`: the heartbeat of a server that started with none begins
     /// at once, and one that was on stops, with no restart; the interval the server reports follows.
     #[test]
+    #[ignore = "daily"]
     fn the_heartbeat_interval_can_change_while_the_server_runs() {
         let shared = shared();
         let address = listen_on(shared.clone(), settings());
@@ -1122,6 +1387,10 @@ mod tests {
             "notification/server/stopping",
             "notification/server/saving",
             "notification/server/saved",
+            "notification/world/upgrade_started",
+            "notification/world/upgrade_progress",
+            "notification/world/upgrade_finished",
+            "notification/world/upgrade_failed",
             "notification/players/joined",
             "notification/players/left",
             "notification/operators/added",
@@ -1144,14 +1413,55 @@ mod tests {
     }
 
     #[test]
-    fn without_a_management_server_a_notification_goes_nowhere() {
+    fn a_stalled_writer_disconnects_without_delaying_other_clients() {
         let shared = shared();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect = || {
+            let reader = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            reader
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            let socket = Socket::new(Link::plain(&stream).unwrap()).unwrap();
+            let (registered, queue) = shared.management.register(stream);
+            (reader, socket, registered, queue)
+        };
+        let (mut slow, blocked, _slow_client, slow_queue) = connect();
+        let (mut fast, active, fast_client, fast_queue) = connect();
+        let (release, gate) = mpsc::channel();
+        let slow_writer = std::thread::spawn(move || {
+            if gate.recv().is_ok() {
+                write_frames(&blocked, slow_queue);
+            }
+        });
+        let fast_writer = std::thread::spawn(move || write_frames(&active, fast_queue));
+        for n in 0..QUEUE_DEPTH {
+            notify(&shared, "notification/test", Some(json!(n)));
+            let message: Value = serde_json::from_str(&next_text(&mut fast)).unwrap();
+            assert_eq!(message["params"], json!([n]));
+        }
+        assert_eq!(shared.management.sockets.lock().unwrap().len(), 2);
         started(&shared);
-        stopping(&shared);
-        assert!(shared.management.outbox.lock().unwrap().is_none());
+        assert!(
+            shared
+                .management
+                .deliver(Some(fast_client.1), r#"{"id":7}"#.into())
+        );
+        assert_eq!(
+            next_text(&mut fast),
+            r#"{"jsonrpc":"2.0","method":"minecraft:notification/server/started"}"#
+        );
+        assert_eq!(next_text(&mut fast), r#"{"id":7}"#);
+        assert_eq!(shared.management.sockets.lock().unwrap().len(), 1);
+        assert_eq!(slow.read(&mut [0]).unwrap(), 0);
+        release.send(()).unwrap();
+        drop(fast_client);
+        slow_writer.join().unwrap();
+        fast_writer.join().unwrap();
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_websocket_client_discovers_the_methods() {
         let address = listen(settings());
         let mut refused = std::net::TcpStream::connect(address).unwrap();
@@ -1173,6 +1483,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn over_tls_with_a_generated_keystore() {
         let dir =
             std::env::temp_dir().join(format!("horizon-management-wss-{}", std::process::id()));
@@ -1190,13 +1501,12 @@ mod tests {
             .to_vec();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.into()).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let client =
+            rustls::ClientConfig::builder_with_provider(Arc::new(management_tls::ring_provider()))
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         let address = listen(Settings {
             tls: Some(tls),
             ..settings()

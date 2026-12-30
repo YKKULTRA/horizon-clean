@@ -11,6 +11,10 @@ use horizon_theme::glass::{ink, radius};
 impl Launcher {
     pub(super) fn glass_account(&mut self, cx: &mut Context<Self>) -> Div {
         let wide = self.window_width >= crate::glass_home::WIDE;
+        // Signed out, "who plays" would only repeat the Microsoft card's call to sign in.
+        if self.accounts.selected().is_none() {
+            return div().child(self.glass_microsoft_card(cx).w_full());
+        }
         let left = self.glass_who_plays();
         let right = self.glass_microsoft_card(cx);
         if wide {
@@ -37,7 +41,15 @@ impl Launcher {
             Some(a) => (
                 Some(a.uuid.clone()),
                 a.name.clone(),
-                (Tone::Live, tr("Microsoft account · online servers too")),
+                match self.auth_status.get(&a.uuid) {
+                    Some(status)
+                        if cfg!(target_os = "macos")
+                            && status.state == account::session::State::SignInRequired =>
+                    {
+                        (Tone::Off, tr(status.label()))
+                    }
+                    _ => (Tone::Live, tr("Microsoft account · online servers too")),
+                },
             ),
             None => (
                 None,
@@ -47,14 +59,12 @@ impl Launcher {
         };
         let head = div()
             .flex_none()
-            .size(px(80.))
-            .rounded(px(20.))
-            .overflow_hidden()
+            .size(px(56.))
             .child(
                 self.profile_heads
-                    .draw(uuid.as_deref(), 80., self.scale, &t),
+                    .draw(uuid.as_deref(), 56., 14., self.scale, &t),
             );
-        let header = div().flex().items_center().gap(px(20.)).child(head).child(
+        let header = div().flex().items_center().gap(px(16.)).child(head).child(
             div()
                 .flex()
                 .flex_col()
@@ -64,8 +74,10 @@ impl Launcher {
                     div()
                         .font_family(horizon_theme::glass::DISPLAY_FONT)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(32.))
-                        .line_height(px(32.))
+                        // A compact summary: the top bar and the account rows name the
+                        // player too, so this is no page headline.
+                        .text_size(px(22.))
+                        .line_height(px(28.))
                         .text_color(white(ink::FULL))
                         .truncate()
                         .child(name),
@@ -118,9 +130,10 @@ impl Launcher {
         } else {
             detail.into_any_element()
         };
-        // Adding an account is the mockup's white button; signing one in again, the code and
-        // the waiting keep their own buttons.
-        let button: Option<AnyElement> = if configured && idle && self.sign_in_target.is_none() {
+        // Adding an account is the mockup's white button; signing one in again, the code,
+        // the waiting and a needed restart keep their own buttons.
+        let adds = idle && self.sign_in_target.is_none() && !self.sign_in_needs_restart();
+        let button: Option<AnyElement> = if configured && adds {
             Some(
                 keyboard(
                     div()
@@ -134,8 +147,6 @@ impl Launcher {
                         .mt(px(24.))
                         .rounded(px(radius::ROW))
                         .bg(gpui::white())
-                        // On a light plate, Microsoft's white button keeps an edge.
-                        .when(ui::light(), |d| d.border_1().border_color(ui::white(0.15)))
                         .cursor_pointer()
                         .hover(|s| s.opacity(0.9))
                         .font_family(horizon_theme::glass::FONT)

@@ -10,12 +10,12 @@ use std::fs;
 use std::path::Path;
 
 const FILE: &str = "servers.dat";
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Server {
     pub name: String,
     pub ip: String,
-    /// The server's picture, as the game last saw it (PNG).
+    /// The server's picture, as the game last saw it, as PNG made small
+    /// ([`crate::pictures::list_picture`]).
     pub icon: Option<Vec<u8>>,
 }
 
@@ -36,8 +36,19 @@ fn text(entry: &Compound, k: &str) -> String {
     }
 }
 
+/// `CompoundTag.getBooleanOr("hidden", false)`, as the game reads it: any number whose low byte
+/// isn't zero.
 fn hidden(entry: &Compound) -> bool {
-    matches!(entry.get(&key("hidden")), Some(Tag::Byte(b)) if *b != 0)
+    match entry.get(&key("hidden")) {
+        Some(Tag::Byte(b)) => *b != 0,
+        Some(Tag::Short(n)) => *n as i8 != 0,
+        Some(Tag::Int(n)) => *n as i8 != 0,
+        Some(Tag::Long(n)) => *n as i8 != 0,
+        // The game's asByte conversion uses the low byte of the floored value.
+        Some(Tag::Float(bits)) => f32::from_bits(*bits).floor() as i32 & 0xff != 0,
+        Some(Tag::Double(bits)) => f64::from_bits(*bits).floor() as i32 & 0xff != 0,
+        _ => false,
+    }
 }
 
 fn entry(name: &str, ip: &str) -> Compound {
@@ -91,13 +102,17 @@ impl List {
         self.entries
             .iter()
             .filter(|e| !hidden(e))
-            .map(|e| Server {
-                name: text(e, "name"),
-                ip: text(e, "ip"),
-                icon: Some(text(e, "icon"))
-                    .filter(|s| !s.is_empty())
-                    .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok()),
-            })
+            .map(server)
+            .collect()
+    }
+
+    /// Every server address in the file (shown and hidden Direct Connection entries alike),
+    /// without decoding their icons.
+    pub fn addresses(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .map(|e| text(e, "ip"))
+            .filter(|ip| !ip.trim().is_empty())
             .collect()
     }
 
@@ -123,29 +138,42 @@ impl List {
 
     /// Removes the `index`th shown server.
     pub fn remove(&mut self, index: usize) -> Result<Server, String> {
-        let server = self
-            .servers()
-            .into_iter()
-            .nth(index)
-            .ok_or_else(|| format!("There is no server {}.", index + 1))?;
+        // Only the removed server's picture is made, not every one's.
         let at = (0..self.entries.len())
             .filter(|&i| !hidden(&self.entries[i]))
             .nth(index)
-            .unwrap();
+            .ok_or_else(|| format!("There is no server {}.", index + 1))?;
+        let server = server(&self.entries[at]);
         self.entries.remove(at);
         Ok(server)
     }
 
+    /// Removes the shown server named `name` at `ip`, the one a row showed at `index` when the
+    /// player confirmed. The list may have changed since that row was drawn (the game saved,
+    /// another removal), so the server is found by what it is, its position only choosing
+    /// between equal entries. Whether it was there: when it is gone nothing is removed, so a
+    /// row read before a change never removes another server. Makes no picture.
+    pub fn remove_confirmed(&mut self, index: usize, name: &str, ip: &str) -> bool {
+        let at = (0..self.entries.len())
+            .filter(|&i| !hidden(&self.entries[i]))
+            .enumerate()
+            .filter(|&(_, i)| {
+                text(&self.entries[i], "name") == name && text(&self.entries[i], "ip") == ip
+            })
+            .min_by_key(|&(shown, _)| shown.abs_diff(index))
+            .map(|(_, i)| i);
+        at.map(|i| self.entries.remove(i)).is_some()
+    }
+
+    /// The list as a servers.dat holding only the shown entries, each with all its fields: what
+    /// an export shares, without the addresses the player typed in Direct Connection.
+    pub fn shown_file(&self) -> Result<Vec<u8>, String> {
+        file(self.entries.iter().filter(|e| !hidden(e)))
+    }
+
     /// Writes the list as the game does: a new file first, the old one kept as `servers.dat_old`.
     pub fn save(&self, home: &Path) -> Result<(), String> {
-        let root = NamedTag {
-            name: "".into(),
-            tag: Tag::compound([(
-                "servers",
-                Tag::List(self.entries.iter().cloned().map(Tag::Compound).collect()),
-            )]),
-        };
-        let bytes = nbt::write_named(&root, Limits::default()).map_err(|e| e.to_string())?;
+        let bytes = file(self.entries.iter())?;
         let (new, current) = (home.join("servers.dat_new"), home.join(FILE));
         let written = fs::create_dir_all(home)
             .and_then(|()| fs::write(&new, bytes))
@@ -155,6 +183,30 @@ impl List {
             })
             .and_then(|()| fs::rename(&new, &current));
         written.map_err(|e| format!("Could not save the server list: {e}"))
+    }
+}
+
+/// `entries` as servers.dat's bytes: uncompressed NBT, `servers` their list.
+fn file<'a>(entries: impl Iterator<Item = &'a Compound>) -> Result<Vec<u8>, String> {
+    let root = NamedTag {
+        name: "".into(),
+        tag: Tag::compound([(
+            "servers",
+            Tag::List(entries.cloned().map(Tag::Compound).collect()),
+        )]),
+    };
+    nbt::write_named(&root, Limits::default()).map_err(|e| e.to_string())
+}
+
+/// A shown entry as a [`Server`], its picture made small.
+fn server(e: &Compound) -> Server {
+    Server {
+        name: text(e, "name"),
+        ip: text(e, "ip"),
+        icon: Some(text(e, "icon"))
+            .filter(|s| !s.is_empty())
+            .and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok())
+            .and_then(crate::pictures::list_picture),
     }
 }
 

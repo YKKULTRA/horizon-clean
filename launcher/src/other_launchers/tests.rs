@@ -152,6 +152,83 @@ fn official_launcher_profiles() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// A profile may name any game folder, but one from an archive must not carry the player's
+/// home, a folder above the launcher's, or a folder the game never ran in into an instance.
+#[test]
+fn a_profile_naming_a_folder_that_is_no_game_folder_is_left_out() {
+    let base = scratch("game-dirs");
+    let home = base.join("home");
+    let root = home.join("Downloads/pack");
+    let elsewhere = base.join("Games/modded");
+    write(&elsewhere.join("saves/World/level.dat"), "level");
+    let relative = root.join("instances/a");
+    write(&relative.join("options.txt"), "version:4786");
+    let other_launcher = base.join("Other/.minecraft");
+    write(&other_launcher.join("launcher_profiles.json"), "{}");
+    write(&other_launcher.join("saves/W/level.dat"), "level");
+    let empty = base.join("Empty");
+    fs::create_dir_all(&empty).unwrap();
+    let secrets = home.join(".ssh");
+    write(&secrets.join("config"), "Host *");
+    let at = |p: &Path| p.to_string_lossy().into_owned();
+    let new = base.join("New");
+    let dirs = [
+        ("Elsewhere", at(&elsewhere)),
+        ("Relative", "instances/a".into()),
+        ("Other launcher", at(&other_launcher)),
+        ("Not yet played", at(&new)),
+        ("Picked, empty", at(&empty)),
+        ("Home", at(&home)),
+        ("Above home", at(&base)),
+        ("Above the launcher", at(&home.join("Downloads"))),
+        ("Climbing", "../../.ssh".into()),
+        ("Root", "/".into()),
+        ("No game", at(&secrets)),
+    ];
+    let profiles: serde_json::Map<String, Value> = dirs
+        .iter()
+        .map(|(name, dir)| {
+            let profile = json!({"type": "custom", "name": name, "lastVersionId": "1.21.1",
+                "gameDir": dir});
+            (name.to_string(), profile)
+        })
+        .collect();
+    write(
+        &root.join("launcher_profiles.json"),
+        &json!({ "profiles": profiles }).to_string(),
+    );
+    let found = official_profiles_in(&root, Some(&home));
+    let listed: Vec<(&str, &Path, bool)> = found
+        .iter()
+        .map(|f| (f.name.as_str(), f.game.as_path(), f.shared))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Elsewhere", elsewhere.as_path(), false),
+            ("Not yet played", new.as_path(), false),
+            ("Other launcher", other_launcher.as_path(), true),
+            ("Picked, empty", empty.as_path(), false),
+            ("Relative", relative.as_path(), false),
+        ]
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A game folder that holds the new instance's folder (a profile naming the folder Horizon keeps
+/// its instances in) copies everything but that: copying it would never end.
+#[test]
+fn copying_leaves_out_the_folder_it_copies_into() {
+    let root = scratch("into-itself");
+    let game = root.join("game");
+    write(&game.join("saves/World/level.dat"), "level");
+    let to = game.join("horizon/instances/new");
+    copy_game(&source(&game), &to).unwrap();
+    assert!(to.join("saves/World/level.dat").is_file());
+    assert!(!to.join("horizon").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn copies_an_instance_but_only_what_a_shared_folder_holds_for_one() {
     let root = scratch("copy");
@@ -207,6 +284,297 @@ fn copies_an_instance_but_only_what_a_shared_folder_holds_for_one() {
     assert_eq!(listed(&shared), ["mods", "options.txt", "saves"]);
     // The other launcher's folder is left as it was.
     assert!(game.join("logs/latest.log").is_file());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn shared_import_follows_filesystem_name_case() {
+    let root = scratch("shared-case");
+    let mut found = source(&root.join("game"));
+    found.shared = true;
+    let files = [
+        "Saves/World/level.dat",
+        "Mods/example.jar",
+        "Config/example.cfg",
+        "ResourcePacks/example.zip",
+        "ShaderPacks/example.zip",
+        "Screenshots/example.png",
+        "Options.txt",
+        "Servers.dat",
+        "OptionsShaders.txt",
+    ];
+    for f in files {
+        write(&found.game.join(f), f);
+    }
+    write(&found.game.join("Versions/example.jar"), "launcher data");
+    write(&found.game.join("launcher_profiles.json"), "{}");
+
+    // On a volume distinguishing the names, the separate lowercase mods
+    // folder is an instance folder, but the uppercase one is not.
+    let aliases = found.game.join("mods").is_dir();
+    if !aliases {
+        write(&found.game.join("mods/other.jar"), "other");
+    }
+    let to = root.join("to");
+    copy_game(&found, &to).unwrap();
+    for f in files {
+        if aliases {
+            assert_eq!(
+                fs::read_to_string(to.join(f)).as_deref().ok(),
+                Some(f),
+                "{f}"
+            );
+            assert_eq!(
+                fs::read_to_string(to.join(f.to_ascii_lowercase()))
+                    .as_deref()
+                    .ok(),
+                Some(f),
+                "{f} should also be accessible by its usual lowercase name",
+            );
+            let name = f.split('/').next().unwrap();
+            assert!(fs::read_dir(&to)
+                .unwrap()
+                .any(|entry| entry.unwrap().file_name() == name));
+        } else {
+            assert!(!to.join(f).exists(), "{f}");
+        }
+        assert_eq!(fs::read_to_string(found.game.join(f)).unwrap(), f);
+    }
+    if !aliases {
+        assert_eq!(
+            fs::read_to_string(to.join("mods/other.jar")).unwrap(),
+            "other"
+        );
+    }
+    assert!(!to.join("Versions").exists());
+    assert!(!to.join("launcher_profiles.json").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_import_ignores_unreadable_case_variants() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = scratch("shared-case-unreadable");
+    let mut found = source(&root.join("game"));
+    found.shared = true;
+    let alias = found.game.join("Options.txt");
+    let canonical = found.game.join("options.txt");
+    write(&alias, "unrelated");
+    if canonical.exists() {
+        // This is the actual options file, not an unrelated entry.
+        let _ = fs::remove_dir_all(&root);
+        return;
+    }
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o000)).unwrap();
+    let first = root.join("first");
+    let first_result = copy_game(&found, &first);
+
+    // Also cover a distinct lowercase entry and the existing saves lookup.
+    write(&canonical, "canonical");
+    let saves = found.game.join("Saves");
+    fs::create_dir(&saves).unwrap();
+    fs::set_permissions(&saves, fs::Permissions::from_mode(0o000)).unwrap();
+    let second = root.join("second");
+    let second_result = copy_game(&found, &second);
+
+    fs::set_permissions(&alias, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&saves, fs::Permissions::from_mode(0o700)).unwrap();
+    first_result.unwrap();
+    second_result.unwrap();
+    for to in [&first, &second] {
+        assert!(!to.join("Options.txt").exists());
+        assert!(!to.join("Saves").exists());
+    }
+    assert_eq!(
+        fs::read_to_string(second.join("options.txt")).unwrap(),
+        "canonical"
+    );
+    assert_eq!(fs::read_to_string(&alias).unwrap(), "unrelated");
+
+    // Different directory entries for the same regular file still match.
+    fs::hard_link(&canonical, found.game.join("OPTIONS.TXT")).unwrap();
+    let third = root.join("third");
+    copy_game(&found, &third).unwrap();
+    assert_eq!(
+        fs::read_to_string(third.join("OPTIONS.TXT")).unwrap(),
+        "canonical"
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_import_does_not_open_case_variant_fifo() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    const CHILD: &str = "HORIZON_TEST_SHARED_FIFO_CHILD";
+    if let Some(root) = std::env::var_os(CHILD) {
+        let root = PathBuf::from(root);
+        let mut found = source(&root.join("game"));
+        found.shared = true;
+        let to = root.join("to");
+        copy_game(&found, &to).unwrap();
+        assert!(!to.join("Mods").exists());
+        if found.game.join("mods").is_dir() {
+            assert_eq!(
+                fs::read_to_string(to.join("mods/example.jar")).unwrap(),
+                "mod"
+            );
+        }
+        write(&root.join("child-ok"), "ok");
+        return;
+    }
+
+    let root = scratch("shared-case-fifo");
+    let game = root.join("game");
+    fs::create_dir_all(&game).unwrap();
+    assert!(Command::new("mkfifo")
+        .arg(game.join("Mods"))
+        .status()
+        .unwrap()
+        .success());
+    if !game.join("mods").exists() {
+        write(&game.join("mods/example.jar"), "mod");
+    }
+
+    // Opening the pipe for reading would block with no writer. Keep the
+    // regression bounded even on a broken implementation.
+    let mut child = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--include-ignored",
+            "--exact",
+            "other_launchers::tests::shared_import_does_not_open_case_variant_fifo",
+            "--nocapture",
+        ])
+        .env(CHILD, &root)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let child_ok = root.join("child-ok").is_file();
+    let _ = fs::remove_dir_all(&root);
+    assert!(
+        child_ok && status.is_some_and(|s| s.success()),
+        "shared import blocked or failed: {status:?}"
+    );
+}
+
+fn source(game: &Path) -> Found {
+    Found {
+        launcher: OFFICIAL,
+        name: "x".into(),
+        minecraft: Some("1.21.1".into()),
+        loader: None,
+        game: game.to_owned(),
+        shared: false,
+    }
+}
+
+#[test]
+fn import_refuses_an_open_world_and_leaves_the_source_alone() {
+    let root = scratch("world-lock");
+    let found = source(&root.join("game"));
+    let world = found.game.join("saves/World");
+    let to = root.join("to");
+    write(&world.join("level.dat"), "level");
+    let lock = crate::worlds::lock_world(&world).unwrap();
+    let error = copy_game(&found, &to).unwrap_err();
+    assert!(error.to_string().contains("open in the game"), "{error}");
+    assert!(!to.join("saves/World/level.dat").exists());
+    drop(lock);
+
+    write(&found.game.join("saves/Other/level.dat"), "other");
+    copy_game(&found, &to).unwrap();
+    assert!(to.join("saves/World/level.dat").is_file());
+    assert!(!to.join("saves/World/session.lock").exists());
+    assert!(world.join("session.lock").is_file());
+    assert!(to.join("saves/Other/level.dat").is_file());
+    assert!(!found.game.join("saves/Other/session.lock").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn import_locks_the_saves_folder_even_when_its_case_differs() {
+    let root = scratch("saves-case");
+    let found = source(&root.join("game"));
+    let world = found.game.join("Saves/World");
+    write(&world.join("level.dat"), "level");
+    if found.game.join("saves").is_dir() {
+        let _lock = crate::worlds::lock_world(&world).unwrap();
+        let error = copy_game(&found, &root.join("to")).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn import_reads_a_closed_world_with_a_read_only_lock() {
+    let root = scratch("readonly-lock");
+    let found = source(&root.join("game"));
+    let world = found.game.join("saves/World");
+    let file = world.join("session.lock");
+    write(&world.join("level.dat"), "level");
+    write(&file, "lock");
+    let original = fs::metadata(&file).unwrap().permissions();
+    let mut read_only = original.clone();
+    read_only.set_readonly(true);
+    fs::set_permissions(&file, read_only).unwrap();
+    let to = root.join("to");
+    let copied = copy_game(&found, &to);
+    fs::set_permissions(&file, original).unwrap();
+    copied.unwrap();
+    assert_eq!(
+        fs::read_to_string(to.join("saves/World/level.dat")).unwrap(),
+        "level"
+    );
+    assert!(!to.join("saves/World/session.lock").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn only_a_missing_game_folder_counts_as_an_empty_import() {
+    let root = scratch("missing-game");
+    let found = source(&root.join("game"));
+    let to = root.join("to");
+    copy_game(&found, &to).unwrap();
+    write(&found.game, "not a directory");
+    assert!(copy_game(&found, &to).is_err());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_source_with_an_unfinished_install_is_refused() {
+    let root = scratch("copy-pending");
+    let game = root.join("game");
+    write(&game.join("saves/World/level.dat"), "level");
+    write(&game.join("mod-browser/pending/mod-browser.json"), "{}");
+    let found = source(&game);
+    let to = root.join("to");
+    let e = copy_game(&found, &to).unwrap_err();
+    assert!(e.to_string().contains("unfinished mod install"), "{e}");
+    assert!(!to.exists(), "nothing was copied");
+    // The source is intact, so recovering it and importing again works.
+    assert!(game.join("mod-browser/pending/mod-browser.json").is_file());
+    // A committed leftover (manifest already published, journal only) has
+    // its files in place and copies normally.
+    fs::remove_file(game.join("mod-browser/pending/mod-browser.json")).unwrap();
+    write(&game.join("mod-browser/pending/moves.json"), "[]");
+    copy_game(&found, &to).unwrap();
+    assert!(to.join("saves/World/level.dat").is_file());
+    assert!(!to.join("mod-browser").exists());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -427,5 +795,35 @@ fn curseforge_instances_read_their_version_and_loader() {
     fs::create_dir_all(profile.join("mods")).unwrap();
     let modrinth = modrinth_app_profiles(&root);
     assert_eq!(modrinth[0].minecraft, None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn copying_an_instance_leaves_its_links_behind() {
+    let root = scratch("links");
+    let private = root.join("private.txt");
+    fs::write(&private, "secret").unwrap();
+    let game = root.join("game");
+    fs::create_dir_all(game.join("config")).unwrap();
+    fs::write(game.join("servers.dat"), "own").unwrap();
+    std::os::unix::fs::symlink(&private, game.join("options.txt")).unwrap();
+    std::os::unix::fs::symlink(&private, game.join("config/inner.txt")).unwrap();
+    std::os::unix::fs::symlink(&root, game.join("saves")).unwrap();
+    let found = Found {
+        launcher: "Prism Launcher",
+        name: "x".into(),
+        minecraft: None,
+        loader: None,
+        game,
+        shared: false,
+    };
+    let to = root.join("to");
+    copy_game(&found, &to).unwrap();
+    assert_eq!(fs::read_to_string(to.join("servers.dat")).unwrap(), "own");
+    assert!(to.join("config").is_dir());
+    for gone in ["options.txt", "config/inner.txt", "saves"] {
+        assert!(to.join(gone).symlink_metadata().is_err(), "{gone}");
+    }
     let _ = fs::remove_dir_all(&root);
 }

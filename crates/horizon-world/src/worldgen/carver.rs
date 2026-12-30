@@ -1,6 +1,7 @@
 //! Seeded carver paths using pinned scalar providers and shared mask geometry.
 mod canyon;
 mod generation;
+mod path;
 use super::{
     DecodeError, Object,
     anchor::WorldGenerationContext,
@@ -11,14 +12,16 @@ use super::{
 };
 pub use canyon::{CanyonCarver, CanyonShape};
 pub use generation::{
-    CarverCatalog, MaskGenerationError, WorldCarver, generate_carving_mask, large_feature_random,
+    CarverCatalog, CarverPaths, LEFT_OUT, MaskGenerationError, WorldCarver, carving_mask,
+    generate_carving_mask, large_feature_random,
 };
 use horizon_core::{
-    carving::{CarveError, CarverOutput, can_reach, carve_ellipsoid_with_budget},
-    geometry::trig::{cos, sin},
+    carving::{CarveError, CarverOutput},
+    geometry::trig::{sin, sin_cos},
     position::ChunkPos,
     random::{InvalidBound, LegacyRandom, RandomSource},
 };
+use path::{CELL_BUDGET, Direct, Route, Shape};
 
 #[derive(Clone, Debug)]
 pub struct CaveCarver {
@@ -51,6 +54,20 @@ impl<E: std::fmt::Display> std::fmt::Display for CarverError<E> {
     }
 }
 impl<E: std::error::Error + 'static> std::error::Error for CarverError<E> {}
+impl CarverError<path::TooLong> {
+    /// This error for a walk's target. None when only the recording failed.
+    fn of_walk<E>(self) -> Option<CarverError<E>> {
+        Some(match self {
+            Self::Random(e) => CarverError::Random(e),
+            Self::Geometry(CarveError::Output(path::TooLong)) => return None,
+            Self::Geometry(CarveError::IterationLimit) => {
+                CarverError::Geometry(CarveError::IterationLimit)
+            }
+            Self::IterationLimit => CarverError::IterationLimit,
+            Self::InvalidBounds => CarverError::InvalidBounds,
+        })
+    }
+}
 impl<E> From<InvalidBound> for CarverError<E> {
     fn from(e: InvalidBound) -> Self {
         Self::Random(e)
@@ -123,11 +140,25 @@ impl CaveCarver {
         origin: ChunkPos,
         output: &mut O,
     ) -> Result<bool, CarverError<O::Error>> {
+        let mut route = Direct {
+            target,
+            output,
+            budget: CELL_BUDGET,
+        };
+        self.walk(context, random, origin, &mut route)?;
+        Ok(true)
+    }
+    fn walk<W: Route>(
+        &self,
+        context: WorldGenerationContext,
+        random: &mut impl RandomSource,
+        origin: ChunkPos,
+        route: &mut W,
+    ) -> Result<(), CarverError<W::Error>> {
         let count = self.count.sample(random)?;
         if count > 4096 {
             return Err(CarverError::IterationLimit);
         }
-        let mut budget = 1 << 24;
         for _ in 0..count {
             let x = f64::from(
                 origin
@@ -147,12 +178,10 @@ impl CaveCarver {
             let start_vertical = f64::from(self.start_vertical_radius_multiplier.sample(random));
             let floor = f64::from(self.floor_level.sample(random));
             let mut run = CaveRun {
-                target,
-                output,
-                budget: &mut budget,
+                route: &mut *route,
                 horizontal,
                 vertical,
-                floor,
+                shape: Shape::Cave { floor },
             };
             let mut tunnels = 1;
             if random.next_int_bound(4)? == 0 {
@@ -160,7 +189,11 @@ impl CaveCarver {
                 let thickness = 1. + random.next_float() * 6.;
                 let radius =
                     1.5 + f64::from(sin(f64::from(std::f32::consts::FRAC_PI_2)) * thickness);
-                run.ellipsoid([x + 1., y, z], radius, radius * multiplier)?;
+                // The room is carved however far away the target is.
+                run.route.enter(f32::INFINITY);
+                run.route
+                    .ellipsoid([x + 1., y, z], radius, radius * multiplier, run.shape)?;
+                run.route.leave();
                 tunnels += random.next_int_bound(4)?;
             }
             for _ in 0..tunnels {
@@ -183,16 +216,14 @@ impl CaveCarver {
                 })?;
             }
         }
-        Ok(true)
+        Ok(())
     }
 }
-struct CaveRun<'a, O: CarverOutput> {
-    target: ChunkPos,
-    output: &'a mut O,
-    budget: &'a mut usize,
+struct CaveRun<'a, W> {
+    route: &'a mut W,
     horizontal: f64,
     vertical: f64,
-    floor: f64,
+    shape: Shape<'static>,
 }
 #[derive(Clone, Copy)]
 struct Tunnel {
@@ -205,41 +236,24 @@ struct Tunnel {
     end: i32,
     vertical_scale: f64,
 }
-impl<O: CarverOutput> CaveRun<'_, O> {
-    fn ellipsoid(
-        &mut self,
-        position: [f64; 3],
-        horizontal: f64,
-        vertical: f64,
-    ) -> Result<(), CarverError<O::Error>> {
-        let floor = self.floor;
-        Ok(carve_ellipsoid_with_budget(
-            self.target,
-            position,
-            horizontal,
-            vertical,
-            self.output,
-            |[x, y, z], _| y <= floor || x * x + y * y + z * z >= 1.,
-            self.budget,
-        )?)
+impl<W: Route> CaveRun<'_, W> {
+    fn tunnel(&mut self, path: Tunnel) -> Result<(), CarverError<W::Error>> {
+        self.route.enter(path.thickness);
+        self.dig(path)?;
+        self.route.leave();
+        Ok(())
     }
-    fn tunnel(&mut self, mut path: Tunnel) -> Result<(), CarverError<O::Error>> {
+    fn dig(&mut self, mut path: Tunnel) -> Result<(), CarverError<W::Error>> {
         let mut random = LegacyRandom::new(path.seed);
         let split = random.next_int_bound(path.end / 2)? + path.end / 4;
         let gentle = random.next_int_bound(6)? == 0;
         let (mut yaw_change, mut pitch_change) = (0f32, 0f32);
         for step in path.start..path.end {
-            let radius = 1.5
-                + f64::from(
-                    sin(f64::from(
-                        std::f32::consts::PI * step as f32 / path.end as f32,
-                    )) * path.thickness,
-                );
-            let vertical = radius * path.vertical_scale;
-            let cos_pitch = cos(f64::from(path.pitch));
-            path.position[0] += f64::from(cos(f64::from(path.yaw)) * cos_pitch);
-            path.position[1] += f64::from(sin(f64::from(path.pitch)));
-            path.position[2] += f64::from(sin(f64::from(path.yaw)) * cos_pitch);
+            let (sin_pitch, cos_pitch) = sin_cos(f64::from(path.pitch));
+            let (sin_yaw, cos_yaw) = sin_cos(f64::from(path.yaw));
+            path.position[0] += f64::from(cos_yaw * cos_pitch);
+            path.position[1] += f64::from(sin_pitch);
+            path.position[2] += f64::from(sin_yaw * cos_pitch);
             path.pitch *= if gentle { 0.92 } else { 0.7 };
             path.pitch += pitch_change * 0.1;
             path.yaw += yaw_change * 0.1;
@@ -275,20 +289,25 @@ impl<O: CarverOutput> CaveRun<'_, O> {
             if random.next_int_bound(4)? == 0 {
                 continue;
             }
-            if !can_reach(
-                self.target,
-                path.position[0],
-                path.position[2],
-                step,
-                path.end,
-                path.thickness,
-            ) {
+            let [x, _, z] = path.position;
+            if !self
+                .route
+                .reaches(x, z, path.end.wrapping_sub(step), path.thickness)
+            {
                 return Ok(());
             }
-            self.ellipsoid(
+            let radius = 1.5
+                + f64::from(
+                    sin(f64::from(
+                        std::f32::consts::PI * step as f32 / path.end as f32,
+                    )) * path.thickness,
+                );
+            let vertical = radius * path.vertical_scale;
+            self.route.ellipsoid(
                 path.position,
                 radius * self.horizontal,
                 vertical * self.vertical,
+                self.shape,
             )?;
         }
         Ok(())

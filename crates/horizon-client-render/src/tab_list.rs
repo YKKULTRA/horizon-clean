@@ -8,14 +8,15 @@
 use crate::{
     font::Font,
     hud_layout::{Blend, GuiDraw, WHITE},
-    java_text::float_to_string,
     scoreboard::{Comp, NumberFormat, Objective, RenderType, Scoreboard, comp_text},
     text::Text,
 };
+use horizon_core::java_number::float_to_string;
 use std::{
     borrow::Cow,
     cmp::Ordering,
     collections::{HashMap, HashSet},
+    sync::Arc,
 };
 
 /// `GameType.SPECTATOR` id.
@@ -35,7 +36,9 @@ pub struct TabPlayer {
     pub latency: i32,
     /// `tabListDisplayName` as a component (its root style matters: a
     /// spectator's name is made italic at the root).
-    pub display_name: Option<Comp>,
+    /// Share the packet's component with frame snapshots and the layout cache.
+    /// A gradient name can have a separate JSON object for every character.
+    pub display_name: Option<Arc<Comp>>,
     pub list_order: i32,
     pub show_hat: bool,
     /// Skin texture path, e.g. `entity/player/wide/steve`.
@@ -100,7 +103,6 @@ fn sprite(name: &'static str, x: i32, y: i32, w: i32, h: i32) -> GuiDraw {
 
 /// `PlayerFaceExtractor.extractRenderState`: the skin's face, then its hat
 /// layer, upside down for Dinnerbone and Grumm.
-#[allow(clippy::too_many_arguments)]
 pub fn face(
     out: &mut Vec<GuiDraw>,
     skin: &str,
@@ -195,6 +197,13 @@ fn compare_ignore_case(a: &str, b: &str) -> Ordering {
 /// list order first, spectators last, team name, profile name ignoring
 /// case), at most 80 players.
 pub fn sorted_players<'a>(players: &'a [TabPlayer], board: &Scoreboard) -> Vec<&'a TabPlayer> {
+    let mut out = ordered_players(players, board);
+    out.truncate(80);
+    out
+}
+
+/// `sorted_players`' order, with every player.
+pub fn ordered_players<'a>(players: &'a [TabPlayer], board: &Scoreboard) -> Vec<&'a TabPlayer> {
     let mut out: Vec<_> = players
         .iter()
         .map(|p| {
@@ -212,7 +221,6 @@ pub fn sorted_players<'a>(players: &'a [TabPlayer], board: &Scoreboard) -> Vec<&
             .then_with(|| compare_utf16(team_a, team_b))
             .then_with(|| compare_ignore_case(&a.name, &b.name))
     });
-    out.truncate(80);
     out.into_iter().map(|(p, _)| p).collect()
 }
 
@@ -347,6 +355,46 @@ pub struct TabInputs<'a> {
     /// A mark after the player's head, or none: an extension point for what lives above the
     /// engine (Horizon's mark, `horizon_cosmetics::mark`). Vanilla draws none.
     pub mark: &'a dyn Fn(u128) -> Option<NameMark>,
+    /// What to draw instead of [`TabList::texts`], in the same order; `None` draws those.
+    pub replaced: Option<&'a TabTexts>,
+}
+
+/// Every text the list draws, hearts aside.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TabTexts {
+    /// Each listed player's name and `list` objective number, in the order shown.
+    pub rows: Vec<(Text, Option<Text>)>,
+    /// Before they are wrapped.
+    pub header: Option<Text>,
+    pub footer: Option<Text>,
+}
+
+/// The vanilla width allotted to the ping icon, including padding.
+pub const LATENCY_WIDTH: i32 = 13;
+/// Largest latency column a mod may request, in GUI pixels.
+pub const MAX_LATENCY_WIDTH: i32 = 128;
+
+/// A typed paint insertion just before a listed player's stock ping sprite.
+pub struct LatencySlot<'a> {
+    pub sprite_at: usize,
+    pub player: &'a TabPlayer,
+    /// Left, top, exclusive right and exclusive bottom in GUI pixels.
+    pub bounds: [i32; 4],
+}
+
+#[derive(Clone, Copy)]
+enum Insertion {
+    Hearts {
+        y: i32,
+        left: i32,
+        right: i32,
+        id: u128,
+        score: i32,
+    },
+    Latency {
+        player: usize,
+        bounds: [i32; 4],
+    },
 }
 
 /// A mark drawn after a player's head in the tab list: filled rectangles `(x, y, width, height,
@@ -362,20 +410,143 @@ pub struct TabList {
     visible: bool,
     health: HashMap<u128, HealthState>,
     cache: Option<LayoutCache>,
-    order: Option<(Vec<TabPlayer>, Scoreboard, Vec<u128>)>,
+    order: Option<OrderCache>,
+}
+#[derive(Clone, Debug)]
+struct OrderCache {
+    keys: Vec<OrderKey>,
+    teams: Vec<(usize, Option<String>)>,
+    ids: Vec<u128>,
+}
+/// Both caches check the profile sequence before reusing these indices.
+fn score_holders(players: &[TabPlayer]) -> impl Iterator<Item = (usize, &str)> {
+    let mut seen = HashSet::new();
+    players.iter().enumerate().filter_map(move |(index, p)| {
+        seen.insert(p.name.as_str())
+            .then_some((index, p.name.as_str()))
+    })
+}
+/// What [`sorted_players`] orders one player by.
+#[derive(Clone, Debug)]
+struct OrderKey {
+    uuid: u128,
+    name: String,
+    list_order: i32,
+    game_mode: i32,
+}
+impl OrderKey {
+    fn new(p: &TabPlayer) -> Self {
+        Self {
+            uuid: p.uuid,
+            name: p.name.clone(),
+            list_order: p.list_order,
+            game_mode: p.game_mode,
+        }
+    }
+    fn matches(&self, p: &TabPlayer) -> bool {
+        self.uuid == p.uuid
+            && self.name == p.name
+            && self.list_order == p.list_order
+            && self.game_mode == p.game_mode
+    }
+}
+/// What the list draws of the scoreboard for its players. A server's teams can
+/// name far more members than the list shows, so a frame compares this and
+/// never the whole [`Scoreboard`] (#29354).
+#[derive(Clone)]
+struct BoardView {
+    /// One for each distinct score holder.
+    rows: Vec<BoardRow>,
+    /// The players' teams, each once however many of them share it.
+    teams: Vec<TeamStyle>,
+}
+#[derive(Clone)]
+struct BoardRow {
+    player: usize,
+    /// The team's name, its style is in [`BoardView::teams`].
+    team: Option<String>,
+    /// The score in the `list` objective and its number format.
+    score: Option<(i32, Option<NumberFormat>)>,
+}
+#[derive(Clone)]
+struct TeamStyle {
+    name: String,
+    prefix: Comp,
+    suffix: Comp,
+    color: Option<String>,
+}
+impl BoardView {
+    fn new(players: &[TabPlayer], board: &Scoreboard, objective: Option<&Objective>) -> Self {
+        let mut seen = HashSet::new();
+        let mut teams = Vec::new();
+        let rows = score_holders(players)
+            .map(|(player, name)| {
+                let team = board.players_team(name);
+                if let Some(t) = team.filter(|t| seen.insert(t.name.as_str())) {
+                    teams.push(TeamStyle {
+                        name: t.name.clone(),
+                        prefix: t.prefix.clone(),
+                        suffix: t.suffix.clone(),
+                        color: t.color.clone(),
+                    });
+                }
+                BoardRow {
+                    player,
+                    team: team.map(|t| t.name.clone()),
+                    score: objective
+                        .and_then(|o| board.score(name, &o.name))
+                        .map(|s| (s.value, s.number_format.clone())),
+                }
+            })
+            .collect();
+        Self { rows, teams }
+    }
+    /// `players` are the ones this was made for.
+    fn matches(
+        &self,
+        players: &[TabPlayer],
+        board: &Scoreboard,
+        objective: Option<&Objective>,
+    ) -> bool {
+        self.teams.iter().all(|kept| {
+            board.team(&kept.name).is_some_and(|t| {
+                kept.prefix == t.prefix && kept.suffix == t.suffix && kept.color == t.color
+            })
+        }) && self
+            .rows
+            .iter()
+            .all(|row| row.matches(&players[row.player], board, objective))
+    }
+}
+impl BoardRow {
+    fn matches(&self, p: &TabPlayer, board: &Scoreboard, objective: Option<&Objective>) -> bool {
+        self.team.as_deref() == board.players_team(&p.name).map(|t| t.name.as_str())
+            && match (
+                &self.score,
+                objective.and_then(|o| board.score(&p.name, &o.name)),
+            ) {
+                (Some((value, format)), Some(s)) => *value == s.value && *format == s.number_format,
+                (None, None) => true,
+                _ => false,
+            }
+    }
 }
 #[derive(Clone)]
 struct LayoutCache {
     players: Vec<TabPlayer>,
-    board: Scoreboard,
+    board: BoardView,
     objective: Option<Objective>,
     header: Option<Text>,
     footer: Option<Text>,
     language: Option<std::sync::Arc<crate::lang::Language>>,
     dimensions: (i32, bool, u32, u64),
-    flags: Vec<(bool, Option<NameMark>)>,
-    draws: Vec<GuiDraw>,
-    hearts: Vec<(usize, i32, i32, i32, u128, i32)>,
+    latency: (i32, bool),
+    flags: Vec<bool>,
+    replaced: Option<TabTexts>,
+    /// Shared with the caller: a cache hit hands this out instead of
+    /// deep-cloning every draw (each styled text span allocates) per frame.
+    draws: Arc<[GuiDraw]>,
+    insertions: Vec<(usize, Insertion)>,
 }
 impl std::fmt::Debug for LayoutCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -407,41 +578,59 @@ impl TabList {
     }
     /// Share the cached display order with skin residency selection.
     pub fn displayed_ids(&mut self, players: &[TabPlayer], board: &Scoreboard) -> &[u128] {
-        if self.order.as_ref().is_none_or(|(old, previous, _)| {
-            old.len() != players.len()
-                || old.iter().zip(players).any(|(a, b)| {
-                    a.uuid != b.uuid
-                        || a.name != b.name
-                        || a.list_order != b.list_order
-                        || a.game_mode != b.game_mode
+        if self.order.as_ref().is_none_or(|old| {
+            old.keys.len() != players.len()
+                || !old.keys.iter().zip(players).all(|(a, b)| a.matches(b))
+                || old.teams.iter().any(|(index, team)| {
+                    team.as_deref()
+                        != board
+                            .players_team(&players[*index].name)
+                            .map(|t| t.name.as_str())
                 })
-                || previous != board
         }) {
             let ids = sorted_players(players, board)
                 .iter()
                 .map(|p| p.uuid)
                 .collect();
-            self.order = Some((players.to_vec(), board.clone(), ids));
+            let keys = players.iter().map(OrderKey::new).collect();
+            let teams = score_holders(players)
+                .map(|(index, name)| (index, board.players_team(name).map(|t| t.name.clone())))
+                .collect();
+            self.order = Some(OrderCache { keys, teams, ids });
         }
-        &self.order.as_ref().unwrap().2
+        &self.order.as_ref().unwrap().ids
     }
     /// `extractRenderState`: retain text, measurements and geometry, not animated hearts.
-    pub fn layout(&mut self, i: &TabInputs, font: &Font) -> Vec<GuiDraw> {
+    pub fn layout(&mut self, i: &TabInputs, font: &Font) -> Arc<[GuiDraw]> {
+        self.layout_with_latency(i, font, LATENCY_WIDTH, None)
+    }
+
+    /// Lay out a custom-width latency column. Collect paint insertions only when
+    /// requested, so the stock path still emits only its ordinary drawing commands.
+    pub fn layout_with_latency<'a>(
+        &mut self,
+        i: &TabInputs<'a>,
+        font: &Font,
+        latency_width: i32,
+        mut slots: Option<&mut Vec<LatencySlot<'a>>>,
+    ) -> Arc<[GuiDraw]> {
+        let latency = (
+            latency_width.clamp(LATENCY_WIDTH, MAX_LATENCY_WIDTH),
+            slots.is_some(),
+        );
         let language = crate::lang::current();
         let dimensions = (i.screen_width, i.online_mode, i.background, font.epoch());
-        let flags: Vec<_> = i
-            .players
-            .iter()
-            .map(|p| ((i.upside_down)(p.uuid), (i.mark)(p.uuid)))
-            .collect();
+        let flags: Vec<_> = i.players.iter().map(|p| (i.upside_down)(p.uuid)).collect();
         let valid = self.cache.as_ref().is_some_and(|c| {
             c.players == i.players
-                && c.board == *i.board
                 && c.objective.as_ref() == i.objective
+                && c.board.matches(i.players, i.board, i.objective)
                 && c.header == self.header
                 && c.footer == self.footer
                 && c.dimensions == dimensions
+                && c.latency == latency
                 && c.flags == flags
+                && c.replaced.as_ref() == i.replaced
                 && match (&c.language, &language) {
                     (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
                     (None, None) => true,
@@ -449,49 +638,115 @@ impl TabList {
                 }
         });
         if !valid {
-            let mut hearts = Vec::new();
-            let draws = self.build_layout(i, font, &mut hearts);
+            let mut insertions = Vec::new();
+            let draws = if latency.1 {
+                self.build_layout::<true>(i, font, latency.0, &mut insertions)
+            } else {
+                self.build_layout::<false>(i, font, latency.0, &mut insertions)
+            };
             self.cache = Some(LayoutCache {
                 players: i.players.to_vec(),
-                board: i.board.clone(),
+                board: BoardView::new(i.players, i.board, i.objective),
                 objective: i.objective.cloned(),
                 header: self.header.clone(),
                 footer: self.footer.clone(),
                 language,
                 dimensions,
+                latency,
                 flags,
-                draws,
-                hearts,
+                replaced: i.replaced.cloned(),
+                draws: draws.into(),
+                insertions,
             });
         }
         let cache = self.cache.take().unwrap();
+        if cache.insertions.is_empty() {
+            // The common frame: nothing animated to splice in, so the
+            // cached draws are shared, not cloned. Per-letter gradient
+            // names and styled headers/footers make that clone thousands
+            // of span allocations a frame while Tab is held (#29354).
+            let out = Arc::clone(&cache.draws);
+            self.cache = Some(cache);
+            return out;
+        }
         let mut out = Vec::with_capacity(cache.draws.len());
         let mut start = 0;
-        for &(at, y, left, right, id, score) in &cache.hearts {
+        for &(at, insertion) in &cache.insertions {
             out.extend_from_slice(&cache.draws[start..at]);
-            self.hearts(y, left, right, id, score, i.gui_ticks, font, &mut out);
+            match insertion {
+                Insertion::Hearts {
+                    y,
+                    left,
+                    right,
+                    id,
+                    score,
+                } => {
+                    self.hearts(y, left, right, id, score, i.gui_ticks, font, &mut out);
+                }
+                Insertion::Latency { player, bounds } => {
+                    slots.as_mut().unwrap().push(LatencySlot {
+                        sprite_at: out.len(),
+                        player: &i.players[player],
+                        bounds,
+                    });
+                }
+            }
             start = at;
         }
         out.extend_from_slice(&cache.draws[start..]);
         self.cache = Some(cache);
-        out
+        out.into()
     }
-    fn build_layout(
+    /// The texts [`Self::layout`] draws for `i`.
+    pub fn texts(&mut self, i: &TabInputs) -> TabTexts {
+        let ids = self.displayed_ids(i.players, i.board);
+        let by_id: HashMap<_, _> = i.players.iter().map(|p| (p.uuid, p)).collect();
+        let rows = ids
+            .iter()
+            .map(|id| {
+                let p = by_id[id];
+                let name = name_for_display(p, i.board).resolve_legacy();
+                let number = i
+                    .objective
+                    .filter(|o| o.render_type != RenderType::Hearts)
+                    .and_then(|objective| {
+                        let s = i.board.score(&p.name, &objective.name)?;
+                        let default =
+                            objective.format_or_default(NumberFormat::player_list_default());
+                        let format = s.number_format.as_ref().unwrap_or(&default);
+                        Some(format.format(s.value).resolve_legacy())
+                    });
+                (name, number)
+            })
+            .collect();
+        TabTexts {
+            rows,
+            header: self.header.as_ref().map(Text::resolve_legacy),
+            footer: self.footer.as_ref().map(Text::resolve_legacy),
+        }
+    }
+    fn build_layout<const COLLECT_SLOTS: bool>(
         &mut self,
         i: &TabInputs,
         font: &Font,
-        hearts: &mut Vec<(usize, i32, i32, i32, u128, i32)>,
+        latency_width: i32,
+        insertions: &mut Vec<(usize, Insertion)>,
     ) -> Vec<GuiDraw> {
         let width = |t: &Text| font.width_text(t) as i32;
+        let texts = i.replaced.cloned().unwrap_or_else(|| self.texts(i));
         let ids = self.displayed_ids(i.players, i.board);
-        let by_id: HashMap<_, _> = i.players.iter().map(|p| (p.uuid, p)).collect();
-        let players: Vec<_> = ids.iter().map(|id| by_id[id]).collect();
+        let by_id: HashMap<_, _> = i
+            .players
+            .iter()
+            .enumerate()
+            .map(|(index, p)| (p.uuid, index))
+            .collect();
+        let players: Vec<_> = ids.iter().map(|id| &i.players[by_id[id]]).collect();
         let spacer = font.width(" ") as i32;
         let mut max_name = 0;
         let mut max_score = 0;
         let mut entries = Vec::with_capacity(players.len());
-        for p in &players {
-            let name = name_for_display(p, i.board).resolve_legacy();
+        for (p, (name, number)) in players.iter().zip(texts.rows) {
             max_name = max_name.max(width(&name));
             let mut entry = Entry {
                 name,
@@ -505,15 +760,7 @@ impl TabList {
                     entry.score = s.value;
                 }
                 if objective.render_type != RenderType::Hearts {
-                    if let Some(s) = info {
-                        let default =
-                            objective.format_or_default(NumberFormat::player_list_default());
-                        let text = s
-                            .number_format
-                            .as_ref()
-                            .unwrap_or(&default)
-                            .format(s.value)
-                            .resolve_legacy();
+                    if let Some(text) = number {
                         entry.score_width = width(&text);
                         entry.formatted = Some(text);
                     }
@@ -546,28 +793,29 @@ impl TabList {
         };
         let sw = i.screen_width;
         let head = if show_head { 9 } else { 0 };
-        // A column for the marks once anyone listed has one, so the names stay aligned.
-        let marked: Vec<Option<NameMark>> = players.iter().map(|p| (i.mark)(p.uuid)).collect();
-        let mark = if marked.iter().any(Option::is_some) {
-            9
-        } else {
-            0
-        };
-        let head = head + mark;
-        let slot_width = (cols * (head + max_name + width_for_score + 13)).min(sw - 50) / cols;
+        let max_slot_width = sw.saturating_sub(50) / cols;
+        let content_width = head + max_name + width_for_score;
+        let latency_width = latency_width.min(
+            max_slot_width
+                .saturating_sub(content_width)
+                .max(LATENCY_WIDTH),
+        );
+        let slot_width = content_width
+            .saturating_add(latency_width)
+            .min(max_slot_width);
         let xxo = sw / 2 - (slot_width * cols + (cols - 1) * 5) / 2;
         let mut yyo = 10;
         let mut max_line = slot_width * cols + (cols - 1) * 5;
         let split = |t: &Option<Text>| {
             t.as_ref().map(|t| {
-                font.split_lines(&t.resolve_legacy(), (sw - 50) as f32)
+                font.split_lines(t, (sw - 50) as f32)
                     .into_iter()
                     .map(|(line, _)| line)
                     .collect::<Vec<_>>()
             })
         };
-        let header = split(&self.header);
-        let footer = split(&self.footer);
+        let header = split(&texts.header);
+        let footer = split(&texts.footer);
         for line in header.iter().chain(footer.iter()).flatten() {
             max_line = max_line.max(width(line));
         }
@@ -620,20 +868,6 @@ impl TabList {
                 );
                 xo += 9;
             }
-            if let Some(rects) = marked[n as usize] {
-                for &(mx, my, w, h, color) in rects {
-                    let (x, y) = (xo + i32::from(mx), yo + i32::from(my));
-                    let (x1, y1) = (x + i32::from(w), y + i32::from(h));
-                    out.push(GuiDraw::Fill {
-                        x0: x,
-                        y0: y,
-                        x1,
-                        y1,
-                        color,
-                    });
-                }
-            }
-            xo += mark;
             let spectator = p.game_mode == SPECTATOR;
             out.push(GuiDraw::Text {
                 text: entry.name.clone(),
@@ -647,7 +881,16 @@ impl TabList {
                 let right = left + width_for_score;
                 if right - left > 5 {
                     if objective.render_type == RenderType::Hearts {
-                        hearts.push((out.len(), yo, left, right, p.uuid, entry.score));
+                        insertions.push((
+                            out.len(),
+                            Insertion::Hearts {
+                                y: yo,
+                                left,
+                                right,
+                                id: p.uuid,
+                                score: entry.score,
+                            },
+                        ));
                     } else if let Some(text) = &entry.formatted {
                         out.push(GuiDraw::Text {
                             text: text.clone(),
@@ -658,6 +901,28 @@ impl TabList {
                         });
                     }
                 }
+            }
+            if COLLECT_SLOTS {
+                let right = xo - head + slot_width;
+                // On a narrow GUI the vanilla content can run past the row.
+                // Never let a custom paint cover the name or score lane.
+                let content_right = xo
+                    + max_name
+                    + if width_for_score > 5 {
+                        // The objective starts one pixel after the longest name;
+                        // keep its shadow out of the mod's paint rectangle too.
+                        width_for_score + 2
+                    } else {
+                        1
+                    };
+                let left = (right - latency_width).max(content_right).min(right);
+                insertions.push((
+                    out.len(),
+                    Insertion::Latency {
+                        player: by_id[&p.uuid],
+                        bounds: [left, yo, right, yo + 8],
+                    },
+                ));
             }
             out.push(sprite(
                 ping_sprite(p.latency),
@@ -685,7 +950,6 @@ impl TabList {
         out
     }
     /// `extractTablistHearts`.
-    #[allow(clippy::too_many_arguments)]
     fn hearts(
         &mut self,
         yo: i32,
@@ -797,9 +1061,51 @@ mod tests {
         assert!(list.set_visible(true));
     }
 
+    /// Replaced texts are what the columns are measured from, and a new answer lays out again.
+    #[test]
+    fn replaced_texts_size_the_list_and_a_new_answer_lays_it_out_again() {
+        let font = Font::metrics(&horizon_assets::resource_source::ResourceSource::directory(
+            std::path::PathBuf::from("missing-tab-test-resources"),
+        ));
+        let board = Scoreboard::default();
+        let players = [TabPlayer::new(1, "Al")];
+        let mut list = TabList::default();
+        let mut inputs = TabInputs {
+            replaced: None,
+            players: &players,
+            board: &board,
+            objective: None,
+            screen_width: 400,
+            online_mode: false,
+            gui_ticks: 0,
+            background: 0x20ffffff,
+            upside_down: &|_| false,
+            mark: &|_| None,
+        };
+        let row = |draws: &[GuiDraw]| {
+            let widths = draws.iter().filter_map(|d| match d {
+                GuiDraw::Fill { x0, x1, color, .. } if *color == 0x20ffffff => Some(x1 - x0),
+                _ => None,
+            });
+            widths.max().unwrap()
+        };
+        let stock = list.layout(&inputs, &font);
+        let mut texts = list.texts(&inputs);
+        assert_eq!(texts.rows[0].0.plain(), "Al");
+        texts.rows[0].0 = Text::literal("A much longer name");
+        inputs.replaced = Some(&texts);
+        let wide = list.layout(&inputs, &font);
+        let grown = font.width("A much longer name") as i32 - font.width("Al") as i32;
+        assert_eq!(row(&wide), row(&stock) + grown);
+        inputs.replaced = None;
+        assert_eq!(list.layout(&inputs, &font), stock);
+    }
+
     #[test]
     fn cached_tab_layout_matches_rebuilt_layout_and_animated_health() {
-        let font = Font::metrics(std::path::Path::new("missing-tab-test-resources"));
+        let font = Font::metrics(&horizon_assets::resource_source::ResourceSource::directory(
+            std::path::PathBuf::from("missing-tab-test-resources"),
+        ));
         let mut board = Scoreboard::default();
         board.add_objective(
             "hp",
@@ -820,8 +1126,9 @@ mod tests {
         for frame in 0..40 {
             match frame {
                 2 => {
-                    players[0].display_name =
-                        Some(serde_json::json!({"text": "Changed", "obfuscated": true}))
+                    players[0].display_name = Some(Arc::new(
+                        serde_json::json!({"text": "Changed", "obfuscated": true}),
+                    ))
                 }
                 3 => board.team_mut("red").unwrap().prefix = serde_json::json!("prefix"),
                 4 => board.score_mut("Alice", "hp").value = 9,
@@ -832,6 +1139,7 @@ mod tests {
                 _ => {}
             }
             let inputs = TabInputs {
+                replaced: None,
                 players: &players,
                 board: &board,
                 objective: board.objective("hp"),
@@ -848,6 +1156,131 @@ mod tests {
                 fresh.layout(&inputs, &font),
                 "frame {frame}"
             );
+        }
+    }
+
+    /// A cache hit shares the cached draws instead of cloning them: with
+    /// per-letter styled names that clone is an allocation per span, every
+    /// frame Tab is held.
+    #[test]
+    fn a_cached_layout_is_shared_not_cloned() {
+        let font = Font::metrics(&horizon_assets::resource_source::ResourceSource::directory(
+            std::path::PathBuf::from("missing-tab-test-resources"),
+        ));
+        let board = Scoreboard::default();
+        let mut player = TabPlayer::new(1, "Al");
+        player.display_name = Some(Arc::new(serde_json::json!([
+            {"text": "A", "color": "#ff0000"},
+            {"text": "l", "color": "#00ff00"}
+        ])));
+        let players = [player];
+        let mut list = TabList {
+            header: Some(Text::literal("Header")),
+            ..Default::default()
+        };
+        let inputs = TabInputs {
+            replaced: None,
+            players: &players,
+            board: &board,
+            objective: None,
+            screen_width: 400,
+            online_mode: false,
+            gui_ticks: 0,
+            background: 0x20ffffff,
+            upside_down: &|_| false,
+            mark: &|_| None,
+        };
+        let first = list.layout(&inputs, &font);
+        let second = list.layout(&inputs, &font);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first, second);
+    }
+
+    /// Only the listed players' teams and scores lay the list out again, not
+    /// the rest of the scoreboard (#29354).
+    #[test]
+    fn only_what_the_list_draws_of_the_scoreboard_lays_it_out_again() {
+        let font = Font::metrics(&horizon_assets::resource_source::ResourceSource::directory(
+            std::path::PathBuf::from("missing-tab-test-resources"),
+        ));
+        let mut board = Scoreboard::default();
+        let title = serde_json::json!("kills");
+        board.add_objective("kills", "dummy", title, RenderType::Integer, false, None);
+        for (team, member) in [("a", "Alice"), ("b", "Bob"), ("c", "Hidden")] {
+            board.add_team(team);
+            board.add_to_team(member, team);
+        }
+        board.score_mut("Alice", "kills").value = 1;
+        // Both profiles named Alice share the score and its number format.
+        let players = [
+            TabPlayer::new(1, "Alice"),
+            TabPlayer::new(2, "Bob"),
+            TabPlayer::new(3, "Alice"),
+        ];
+        let layout = |list: &mut TabList, board: &Scoreboard| {
+            assert_eq!(
+                list.displayed_ids(&players, board),
+                TabList::default().displayed_ids(&players, board)
+            );
+            let inputs = TabInputs {
+                replaced: None,
+                players: &players,
+                board,
+                objective: board.objective("kills"),
+                screen_width: 400,
+                online_mode: false,
+                gui_ticks: 0,
+                background: 0x20ffffff,
+                upside_down: &|_| false,
+                mark: &|_| None,
+            };
+            list.layout(&inputs, &font)
+        };
+        let mut list = TabList::default();
+        let mut shown = layout(&mut list, &board);
+
+        let unlisted: [fn(&mut Scoreboard); 4] = [
+            |b| b.team_mut("c").unwrap().prefix = serde_json::json!("[C] "),
+            |b| b.score_mut("Hidden", "kills").value = 7,
+            |b| b.remove_team("c"),
+            |b| {
+                b.add_team("d");
+            },
+        ];
+        for (n, change) in unlisted.into_iter().enumerate() {
+            change(&mut board);
+            assert!(
+                Arc::ptr_eq(&shown, &layout(&mut list, &board)),
+                "unlisted change {n}"
+            );
+        }
+
+        let listed: [fn(&mut Scoreboard); 10] = [
+            |b| b.team_mut("a").unwrap().prefix = serde_json::json!("[A] "),
+            |b| b.team_mut("a").unwrap().suffix = serde_json::json!(" *"),
+            |b| b.team_mut("a").unwrap().color = Some("red".into()),
+            |b| b.score_mut("Alice", "kills").value = 2,
+            |b| b.score_mut("Alice", "kills").number_format = Some(NumberFormat::Blank),
+            |b| b.score_mut("Bob", "kills").value = 3,
+            // Alice's team now sorts after Bob's.
+            |b| {
+                b.add_team("z");
+                b.add_to_team("Alice", "z");
+            },
+            |b| b.remove_team("z"),
+            // Alice joins Bob's team, then the team they share changes.
+            |b| {
+                b.team_mut("b").unwrap().color = Some("blue".into());
+                b.add_to_team("Alice", "b");
+            },
+            |b| b.team_mut("b").unwrap().prefix = serde_json::json!("[B] "),
+        ];
+        for (n, change) in listed.into_iter().enumerate() {
+            change(&mut board);
+            let next = layout(&mut list, &board);
+            assert_ne!(shown, next, "listed change {n}");
+            assert_eq!(next, layout(&mut TabList::default(), &board), "change {n}");
+            shown = next;
         }
     }
 

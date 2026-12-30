@@ -1,16 +1,19 @@
 //! Strongholds: StrongholdStructure, StrongholdPieces and the concentric
 //! ring positions of ChunkGeneratorStructureState.
-use super::{
-    BoundingBox,
-    legacy::{LegacyPiece, PieceContext, PieceFrame, Result, make_bounding_box, random_horizontal},
-};
-use crate::{nbt::Tag, registry::BlockStateId, worldgen::biome::BiomeId};
+use crate::{registry::BlockStateId, worldgen::biome::BiomeId};
+use horizon_core::nbt::Tag;
 use horizon_core::{
     geometry::Direction,
     position::ChunkPos,
     random::{LegacyRandom, RandomSource, WorldgenRandom},
 };
 use std::{collections::BTreeSet, f64::consts::PI, sync::Mutex};
+use {
+    super::legacy::{
+        LegacyPiece, PieceContext, PieceFrame, Result, make_bounding_box, random_horizontal,
+    },
+    horizon_core::bounding_box::BoundingBox,
+};
 
 /// ChunkGeneratorStructureState.generateRingPositions with
 /// BiomeSource.findBiomeHorizontal (radius 112, step 1, not closest).
@@ -31,6 +34,15 @@ pub fn ring_positions(
 
 /// findBiomeHorizontal's radius, 112 blocks, in quarts.
 const SEARCH_QUARTS: i32 = 28;
+/// How far from its ring chunk a search can end, in chunks: 120 blocks, rounded up.
+const SEARCH_CHUNKS: i32 = (SEARCH_QUARTS * 4 + 8 + 15) / 16;
+
+/// How `findNearestMapStructure` compares ring chunks: the square of the distance from block
+/// (`x`, `z`) to the chunk's (8, 8) block. Its height is the same for all of them.
+pub fn ring_distance(chunk: ChunkPos, x: i32, z: i32) -> i128 {
+    let from = |chunk: i32, block: i32| (i128::from(chunk) * 16 + 8 - i128::from(block)).pow(2);
+    from(chunk.x, x) + from(chunk.z, z)
+}
 
 /// One ring position before its biome search: the chunk on the ring and the
 /// random its search uses. Vanilla runs each search as its own task.
@@ -45,8 +57,15 @@ impl RingSearch {
     /// `z`): it ends on its ring chunk or in the square it samples, at most
     /// 120 blocks from the ring chunk's corner (8 chunks, rounded up).
     pub fn may_land_near(&self, x: i32, z: i32, margin: i32) -> bool {
-        let reach = (SEARCH_QUARTS * 4 + 8 + 15) / 16 + margin;
+        let reach = SEARCH_CHUNKS + margin;
         (self.x - x).abs() <= reach && (self.z - z).abs() <= reach
+    }
+    /// The least [`ring_distance`] the search can end at, seen from block (`x`, `z`), known
+    /// without its biomes.
+    pub fn least_distance(&self, x: i32, z: i32) -> i128 {
+        let nearest =
+            |ring: i32, block: i32| (block >> 4).clamp(ring - SEARCH_CHUNKS, ring + SEARCH_CHUNKS);
+        ring_distance(ChunkPos::new(nearest(self.x, x), nearest(self.z, z)), x, z)
     }
     /// BiomeSource.findBiomeHorizontal around the ring chunk's centre: a
     /// random preferred biome within 112 blocks, else the ring chunk itself.
@@ -105,7 +124,10 @@ impl RingSearch {
 }
 
 /// The ring chunks and search randoms of generateRingPositions, in order:
-/// the serial part, cheap; the searches can then run anywhere.
+/// the serial part, cheap; the searches can then run anywhere. Generation
+/// and the stronghold lookups take their ring positions from here
+/// (`StructureRegistry::ring_searches`), so a replacement moves them.
+#[horizon_mod_api_macros::replaceable]
 pub fn ring_searches(seed: i64, distance: i32, spread: i32, count: i32) -> Vec<RingSearch> {
     let mut random = LegacyRandom::new(seed);
     let mut angle = random.next_double() * PI * 2.0;
@@ -190,7 +212,6 @@ fn int(r: &mut impl RandomSource, bound: i32) -> i32 {
     r.next_int_bound(bound).unwrap_or(0)
 }
 /// BoundingBox.orientBox.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn orient_box(
     [x, y, z]: [i32; 3],
     [ox, oy, oz]: [i32; 3],
@@ -1221,8 +1242,8 @@ impl LegacyPiece for StrongholdPiece {
     fn bounding_box(&self) -> BoundingBox {
         self.frame.bounding_box
     }
-    fn save(&self) -> Option<crate::nbt::Compound> {
-        use crate::nbt::Tag;
+    fn save(&self) -> Option<horizon_core::nbt::Compound> {
+        use horizon_core::nbt::Tag;
         let flag = |b: bool| Tag::Byte(i8::from(b));
         let mut tag = super::legacy::piece_tag(
             self.type_name(),

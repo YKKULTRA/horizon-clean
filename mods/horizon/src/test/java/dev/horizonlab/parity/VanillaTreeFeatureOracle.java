@@ -33,8 +33,26 @@ public final class VanillaTreeFeatureOracle {
   static {
    Holder<Biome> biome=Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},Biomes.PLAINS);
    var ids=new IdMapper<Holder<Biome>>();ids.add(biome);
-   FACTORY=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,Strategy.createForBiomes(ids),biome,null);
+   FACTORY=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,biome,Strategy.createForNoiseBiomes(ids),null,Strategy.createForBiomes(ids),null);
   }
+ }
+ private static Holder<Biome> plains;
+ /** The fixture world's biome: plains, built from its bundled climate (26.4
+  * LakeFeature asks getBiome().value().shouldFreeze; the bare ProtoChunks
+  * have no biomes). */
+ private static Holder<Biome> plainsBiome() throws Throwable {
+  if(plains!=null)return plains;
+  var text=new String(VanillaTreeFeatureOracle.class.getResourceAsStream("/data/minecraft/worldgen/biome/plains.json").readAllBytes(),java.nio.charset.StandardCharsets.UTF_8);
+  var climateField=Class.forName("net.minecraft.world.level.biome.Biome$ClimateSettings").getDeclaredField("CODEC");climateField.setAccessible(true);
+  var codec=(com.mojang.serialization.MapCodec<?>)climateField.get(null);
+  var root=JsonParser.parseString(text).getAsJsonObject();var climateJson=new JsonObject();
+  for(var k:new String[]{"has_precipitation","temperature","temperature_modifier","downfall"})if(root.has(k))climateJson.add(k,root.get(k));
+  var climate=codec.codec().parse(JsonOps.INSTANCE,JsonParser.parseString(climateJson.toString())).result().orElseThrow();
+  var ctor=Biome.class.getDeclaredConstructors()[0];ctor.setAccessible(true);
+  var biome=(Biome)ctor.newInstance(climate,null,null,null);
+  var ref=Holder.Reference.createStandAlone(new HolderOwner<Biome>(){},Biomes.PLAINS);
+  var bind=Holder.Reference.class.getDeclaredMethod("bindValue",Object.class);bind.setAccessible(true);bind.invoke(ref,biome);
+  return plains=ref;
  }
  /** Shared with the Rust fixture: layered column, pseudo-random holes and obstacles, overrides. */
  static final class Terrain {
@@ -57,8 +75,33 @@ public final class VanillaTreeFeatureOracle {
    return Block.getId(Blocks.AIR.defaultBlockState());
   }
  }
+ // Many features start from the same layered terrain. Cache only the pristine
+ // sections, never a chunk that has been handed to a feature. Positions matter
+ // for the holes, obstacles, boxes and individual overrides.
+ private record TerrainKey(ChunkPos pos, JsonArray layers, JsonArray boxes, JsonArray states,
+                           int holeMod, int holeState, int obstacleMod, int obstacleState, int obstacleMin) {}
+ private static final class Template {
+  final LevelChunkSection[] sections=new LevelChunkSection[HEIGHT/16];
+  final int[] ids=new int[HEIGHT*256];
+  Template(ChunkPos cp,Terrain terrain){
+   for(int s=0;s<sections.length;s++){
+    var section=sections[s]=new LevelChunkSection(Chunks.FACTORY);
+    for(int ly=0;ly<16;ly++)for(int lz=0;lz<16;lz++)for(int lx=0;lx<16;lx++){
+     int y=s*16+ly;
+     int id=terrain.at(cp.x()*16+lx,MIN_Y+y,cp.z()*16+lz);
+     ids[y*256+lz*16+lx]=id;
+     var state=Block.stateById(id);
+     if(!state.isAir()||!state.is(Blocks.AIR))section.setBlockState(lx,ly,lz,state,false);
+    }
+   }
+  }
+ }
+ private static final Map<TerrainKey,Template> templates=new LinkedHashMap<>(128,0.75f,true){
+  @Override protected boolean removeEldestEntry(Map.Entry<TerrainKey,Template> eldest){return size()>128;}
+ };
  private static final class World implements InvocationHandler {
   final JsonObject f;final PrintWriter out;final Terrain terrain;final Map<ChunkPos,ProtoChunk> chunks=new HashMap<>();final Map<BlockPos,BeehiveBlockEntity> hives=new HashMap<>();final Map<BlockPos,ChestBlockEntity> chests=new HashMap<>();final Map<BlockPos,SpawnerBlockEntity> spawners=new HashMap<>();
+  final Map<ChunkPos,int[]> initial=new HashMap<>();
   final RandomSource shapeRandom=RandomSource.create(0);
   World(JsonObject f,PrintWriter out){this.f=f;this.out=out;this.terrain=new Terrain(f);}
   ProtoChunk chunk(int cx,int cz){
@@ -66,8 +109,11 @@ public final class VanillaTreeFeatureOracle {
     var chunk=new ProtoChunk(cp,UpgradeData.EMPTY,LevelHeightAccessor.create(MIN_Y,HEIGHT),Chunks.FACTORY,null){
      @Override public void markPosForPostProcessing(BlockPos position){out.println("post "+xyz(position));super.markPosForPostProcessing(position);}
     };
-    for(int s=0;s<HEIGHT/16;s++){var section=chunk.getSection(s);for(int ly=0;ly<16;ly++)for(int lz=0;lz<16;lz++)for(int lx=0;lx<16;lx++){
-     var state=Block.stateById(terrain.at(cx*16+lx,MIN_Y+s*16+ly,cz*16+lz));if(!state.isAir()||!state.is(Blocks.AIR))section.setBlockState(lx,ly,lz,state,false);}}
+    var key=new TerrainKey(cp,f.getAsJsonArray("layers"),f.getAsJsonArray("boxes"),f.getAsJsonArray("states"),
+                           terrain.holeMod,terrain.holeState,terrain.obstacleMod,terrain.obstacleState,terrain.obstacleMin);
+    var template=templates.computeIfAbsent(key,k->new Template(cp,terrain));
+    for(int i=0;i<template.sections.length;i++)chunk.getSections()[i]=template.sections[i].copy();
+    initial.put(cp,template.ids);
     return chunk;
    });
   }
@@ -87,6 +133,9 @@ public final class VanillaTreeFeatureOracle {
     case "getRawBrightness":case "getMaxLocalRawBrightness":return 15;
     case "getBrightness":return 15;
     case "getSeed":return f.get("world_seed").getAsLong();
+    case "getBiome":return plainsBiome();
+    // 26.4 SculkBlock.attemptUseCharge reads block sounds through the registry access.
+    case "registryAccess":return net.minecraft.core.RegistryAccess.fromRegistryOfRegistries(net.minecraft.core.registries.BuiltInRegistries.REGISTRY);
     case "ensureCanWrite":return true;
     case "getRandom":return shapeRandom;
     case "scheduleTick":return null;  // Edge shape updates also schedule ticks; not compared.
@@ -137,7 +186,7 @@ public final class VanillaTreeFeatureOracle {
   VanillaHeightmapOracle.bindTags(JsonParser.parseString(Files.readString(dir.resolve("tags.json"))).getAsJsonObject());
   var bind=VanillaBlockSurvivalOracle.class.getDeclaredMethod("bindFluidTags",JsonObject.class);bind.setAccessible(true);bind.invoke(null,JsonParser.parseString(Files.readString(dir.resolve("fluid-tags.json"))).getAsJsonObject());
   var providers=new MappedRegistry<BlockStateProvider>(Registries.BLOCK_STATE_PROVIDER,com.mojang.serialization.Lifecycle.stable());
-  var ops=RegistryOps.create(JsonOps.INSTANCE,new RegistryOps.RegistryInfoLookup(){public <T> Optional<HolderGetter<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
+  var ops=RegistryOps.create(JsonOps.INSTANCE,new net.minecraft.core.HolderGetter.Provider(){public <T> Optional<HolderGetter<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
    if(key.equals(Registries.BLOCK_STATE_PROVIDER))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(providers);
    if(key.equals(Registries.FEATURE))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(lazyFeatures);
    if(key.equals(Registries.PLACED_FEATURE))return (Optional<HolderGetter<T>>)(Optional<?>)Optional.of(lazyPlaced);
@@ -166,10 +215,10 @@ public final class VanillaTreeFeatureOracle {
     out.println("next "+random.nextLong());
     var keys=new ArrayList<>(handler.chunks.keySet());keys.sort(Comparator.<ChunkPos>comparingInt(ChunkPos::x).thenComparingInt(ChunkPos::z));
     var changes=new TreeMap<BlockPos,Integer>(Comparator.<BlockPos>comparingInt(BlockPos::getX).thenComparingInt(BlockPos::getY).thenComparingInt(BlockPos::getZ));
-    for(var key:keys){var chunk=handler.chunks.get(key);
+    for(var key:keys){var chunk=handler.chunks.get(key);var initial=handler.initial.get(key);
      for(int y=MIN_Y;y<MIN_Y+HEIGHT;y++)for(int lz=0;lz<16;lz++)for(int lx=0;lx<16;lx++){
       int x=key.x()*16+lx,z=key.z()*16+lz;int id=Block.getId(chunk.getSection((y-MIN_Y)>>4).getBlockState(lx,y&15,lz));
-      if(id!=handler.terrain.at(x,y,z))changes.put(new BlockPos(x,y,z),id);
+      if(id!=initial[(y-MIN_Y)*256+lz*16+lx])changes.put(new BlockPos(x,y,z),id);
      }}
     for(var e:changes.entrySet())out.println("final "+xyz(e.getKey())+" "+e.getValue());
     out.println("end");

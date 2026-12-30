@@ -46,7 +46,7 @@ CLASS_RULES={
     'BaseRailBlock':'RigidBelow','LeafLitterBlock':'FullBelow','WallSignBlock':'SolidBehind','GrindstoneBlock':'Always','RedstoneWallTorchBlock':'FullBehind','BubbleColumnBlock':'BubbleColumn','RedstoneWireBlock':'RedstoneWire','SoulFireBlock':'TagBelow:minecraft:soul_fire_base_blocks',
     'BlockBehaviour':'Always','CakeBlock':'SolidBelow','CandleCakeBlock':'SolidBelow','BannerBlock':'SolidBelow','StandingSignBlock':'SolidBelow',
     'WallBannerBlock':'SolidBehind','CarpetBlock':'NonAirBelow','MossyCarpetBlock':'MossCarpet','BaseTorchBlock':'CenterBelow','CandleBlock':'CenterBelow','LanternBlock':'Lantern',
-    'HangingRootsBlock':'FullAbove','LadderBlock':'FullBehind','AmethystClusterBlock':'FullBehind','TripWireHookBlock':'FullBehind','BaseCoralWallFanBlock':'FullBehind','WallTorchBlock':'FullBehind',
+    'HangingRootsBlock':'FullAbove','LadderBlock':'FullBehind','AbstractCrystalClusterBlock':'FullBehind','TripWireHookBlock':'FullBehind','BaseCoralWallFanBlock':'FullBehind','WallTorchBlock':'FullBehind',
     'BasePressurePlateBlock':'RigidOrCenterBelow','DiodeBlock':'RigidBelow','BaseCoralPlantTypeBlock':'FullBelow','CeilingHangingSignBlock':'CenterAbove',
     'FaceAttachedHorizontalDirectionalBlock':'FaceAttached','BambooSaplingBlock':'SupportsBamboo','BambooStalkBlock':'SupportsBamboo',
 }
@@ -213,8 +213,8 @@ def main():
     def run(command,name):
         with (build/(name+'.log')).open('w',encoding='utf-8') as log:subprocess.run(list(map(str,command)),cwd=lab.ROOT,check=True,stdout=log,stderr=subprocess.STDOUT,timeout=3600)
     dependency_path=os.pathsep.join(map(str,libraries))
-    def java(side,mode,path):
-        run(['java','-Xmx512M','-cp',os.pathsep.join([str(classes),str(jars[side]),dependency_path]),'dev.horizonlab.parity.VanillaBlockSurvivalOracle',mode,path],side+'-'+mode)
+    def java(side,mode,path,*args):
+        run(['java','-Xmx512M','-cp',os.pathsep.join([str(classes),str(jars[side]),dependency_path]),'dev.horizonlab.parity.VanillaBlockSurvivalOracle',mode,path,*args],side+'-'+mode)
     if checkpoint is None:
         checkpoint_path.unlink(missing_ok=True)
         tags=worldgen.tag_resources(jars['server'])
@@ -227,18 +227,19 @@ def main():
         java('server','export',build)
         facts=json.loads((build/'facts.json').read_text());definition_classes=json.loads((build/'survival-classes.json').read_text())
         definitions=bind_definitions(definition_classes,json.loads((build/'survival-placement-classes.json').read_text()),json.loads((build/'survival-support-tags.json').read_text()))
-        if len(facts['states'])!=35723:raise ValueError('incomplete pinned registry')
+        if len(facts['states'])!=37840:raise ValueError('incomplete pinned registry')
         if len(definitions)!=len(facts['defaults']):raise ValueError('incomplete pinned survival definitions')
         (build/'survival-rules.json').write_text(json.dumps(definitions,separators=(',',':')))
         inputs=build/'inputs.txt';fixture_count=0
+        encode = json.JSONEncoder(separators=(',', ':')).encode
         with inputs.open('w',encoding='utf-8') as output:
             for fixture in corpus(facts,definitions):
-                output.write(json.dumps(fixture,separators=(',',':'))+'\n');fixture_count+=1
+                output.write(encode(fixture)+'\n');fixture_count+=1
         fixture_paths=[inputs,build/'survival-extra-definitions.json',build/'fluid-tags.json',build/'survival-placement-classes.json',build/'survival-support-tags.json',build/'facts.json',build/'survival-classes.json',build/'survival-rules.json',build/'tags.json',build/'block-registry.nbt',build/'cached-collision.nbt',build/'block-properties.nbt',build/'cached-support.nbt']
         tested_fixtures=base.source_hashes(fixture_paths)
-        run(['cargo','build','--release','-p','horizon-world','--example','world_probe'],'compile-rust')
+        run(['cargo','build','--profile','fast','-p','horizon-world','--example','world_probe'],'compile-rust')
         metadata=json.loads(subprocess.check_output(['cargo','metadata','--no-deps','--format-version','1'],cwd=lab.ROOT,text=True))
-        binary=Path(metadata['target_directory'])/'release/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
+        binary=Path(metadata['target_directory'])/'fast/examples'/('world_probe.exe' if os.name=='nt' else 'world_probe')
         base.ensure_sources_unchanged(sources,tested_sources)
         checkpoint={'schema':1,'environment':environment,'sources_sha256':tested_sources,'fixtures_sha256':{str(lab.ROOT/name):digest for name,digest in tested_fixtures.items()},'artifacts_sha256':{str(path):lab.digest(path,'sha256') for path in [binary,*sorted(classes.rglob('*.class'))]},'binary':str(binary),'counts':{'supported_blocks':len(definitions),'supported_states':sum(state['id'] in definitions for state in facts['states']),'survival_rules':len(set(definitions.values())),'survival_rule_kinds':len({rule.split(':',1)[0] for rule in definitions.values()}),'fluid_tag_files':len(fluid_tags),'fixtures':fixture_count},'outputs':{}}
         save_checkpoint(checkpoint_path,checkpoint)
@@ -254,8 +255,8 @@ def main():
     stage('rust',lambda:run([checkpoint['binary'],'block_survival_fixture',build],'rust'))
     references=[]
     for side,jar in jars.items():
-        stage(side,lambda:java(side,side,build))
-        reference=build/f'{side}.txt';matched=base.compare(reference,build/'rust.txt')
+        stage(side,lambda:java(side,side,build,checkpoint['counts']['fixtures']))
+        reference=build/f'{side}.txt';matched=base.compare(reference,build/'rust.txt',context=5)
         references.append({'side':side,'jar_sha256':lab.digest(jar,'sha256'),'output_sha256':lab.digest(reference,'sha256'),'matched_output_lines':matched})
         print(f'{side}: {matched:,} block-survival output lines match Rust',flush=True)
     base.ensure_sources_unchanged(sources,tested_sources)

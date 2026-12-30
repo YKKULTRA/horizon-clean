@@ -4,17 +4,13 @@
 //! Roots whose algorithm or bindings are not implemented are left out of
 //! execution (but keep their place in vanilla's per-step feature ordering, so
 //! decoration seeds of the remaining features are unchanged).
-use super::structure::{
-    BoundingBox,
-    start::{STEPS, place_in_chunk},
-};
 use super::{
     anchor::WorldGenerationContext,
     biome::BiomeId,
-    biome_chunk::BiomeRegion,
+    biome_chunk::{BiomeRegion, BlockBiomeChunk},
     biome_predicate::BiomePredicateBindings,
     biome_source::ResolvedBiomeSource,
-    biome_temperature::BiomeTemperature,
+    biome_temperature::{BiomeTemperature, BiomeTemperatureSettings, TemperatureModifier},
     biome_weather::BiomeWeatherBindings,
     block_feature::FeatureBlockBindings,
     decoration::{DecorationWorld, FeatureDecorationPlan},
@@ -26,13 +22,14 @@ use super::{
     generator::{
         DecorateStats, GenBlockStates, GeneratorData, GeneratorError, ProtoChunk, WorkerState,
     },
+    mod_generators::VanillaStages,
     placement::{FeaturePlacer, LayerBlock, PlacementContext, PlacementQueryError},
-    tags::TagDefinitions,
     terrain::PreLightChunkStage,
-    write_zone::GenerationWriteZone,
+    write_zone::{GenerationWriteZone, UpgradeWriteHeight},
 };
 use super::{
     generator_blocks::BlockBehavior,
+    mod_features::{FaceSupport, journal},
     state_provider::{StateProviderBindings, StateProviderCatalog},
 };
 use crate::{
@@ -43,7 +40,7 @@ use crate::{
     dynamic_support::DynamicSupportWorld,
     fluid::{FluidKind, FluidState},
     heightmap::{HeightmapState, HeightmapType},
-    registry::BlockStateId,
+    registry::{BlockStateId, StateSet},
 };
 use horizon_core::random::{WorldgenRandom, XoroshiroRandom};
 use horizon_core::{
@@ -56,6 +53,10 @@ use std::collections::HashMap;
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+};
+use {
+    super::structure::start::{STEPS, place_in_chunk},
+    horizon_core::bounding_box::BoundingBox,
 };
 
 pub(super) struct Decoration {
@@ -92,6 +93,12 @@ fn possible_biomes(source: &ResolvedBiomeSource) -> Vec<String> {
             .entries()
             .iter()
             .map(|(_, name)| name.clone())
+            .collect(),
+        ResolvedBiomeSource::Regions(source) => source.biomes().map(str::to_owned).collect(),
+        // Preserve the parent's feature order, including when the mapper is an identity.
+        ResolvedBiomeSource::Mapped(base, mapper) => possible_biomes(base)
+            .into_iter()
+            .chain(mapper.additions().iter().cloned())
             .collect(),
         ResolvedBiomeSource::End(source) => [
             &source.center,
@@ -134,6 +141,12 @@ const FLAT_LAKES: [&str; 2] = [
     "minecraft:lake_lava_surface",
 ];
 impl FlatDecoration {
+    /// None of the biome's entries: the structure pieces alone, for a mod's chunk generator that
+    /// asks for no features.
+    pub(super) const NONE: Self = Self {
+        features: false,
+        lakes: false,
+    };
     /// The settings' `features` and `lakes`, for layers that are all air (`void_gen`) or not and a
     /// biome that is the_void or not.
     pub(super) fn new(features: bool, lakes: bool, void_gen: bool, the_void: bool) -> Self {
@@ -169,10 +182,7 @@ impl Decoration {
             return Ok(None);
         };
         let registry = data.registry();
-        let mut feature_tags = TagDefinitions::default();
-        for (name, json) in &resources.feature_tags {
-            feature_tags.apply_json(name, "vanilla", json)?;
-        }
+        let feature_tags = resources.placed_tag_definitions()?;
         let catalog =
             FeatureCatalog::from_resources(&resources.features, &resources.placed, &feature_tags)?;
         let biomes = Arc::new(BiomePredicateBindings::new(
@@ -387,14 +397,16 @@ impl Decoration {
             .filter_map(|(name, feature)| feature.as_ref().err().map(|e| (name.clone(), e.clone())))
             .collect()
     }
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn decorate(
         &self,
         data: &Arc<GeneratorData>,
         seed: i64,
+        feature_seed_salt: i64,
+        dimension: Option<&str>,
         generation: WorldGenerationContext,
         worker: &mut WorkerState,
         region: &mut [ProtoChunk; 9],
+        clip: DecorationClip,
         level_random: &mut dyn super::structure::legacy::PieceRandom,
         structures: Option<&super::generator_structures::StructureState>,
     ) -> Result<DecorateStats, GeneratorError> {
@@ -420,37 +432,88 @@ impl Decoration {
             .filter(|chunk| chunk.is_full())
             .map(|chunk| chunk.position())
             .collect();
-        let mut chunks = Vec::with_capacity(9);
+        let (min_y, height, registry) = (
+            region[4].terrain.min_y(),
+            region[4].terrain.height(),
+            region[4].terrain.registry(),
+        );
+        // Validate every fallible TerrainRegion, BiomeRegion, binding, and
+        // stand-in precondition BEFORE moving caller terrain into stand-ins so
+        // an error can never leave recycled stand-ins (with unrelated chunk
+        // coordinates) inside caller chunks.
+        if region.iter().any(|c| {
+            c.terrain.min_y() != min_y
+                || c.terrain.height() != height
+                || !std::ptr::eq(c.terrain.registry(), registry)
+        }) {
+            return Err(resource(RegionError::InvalidChunks.to_string()));
+        }
+        if !std::ptr::eq(registry, self.bindings.registry()) {
+            return Err(resource(RegionError::InvalidBindings.to_string()));
+        }
         let mut biomes = Vec::with_capacity(9);
-        let (min_y, height) = (region[4].terrain.min_y(), region[4].terrain.height());
-        for chunk in region.iter_mut() {
+        for chunk in region.iter() {
+            biomes.push(chunk.biomes().clone());
+        }
+        let biomes =
+            BiomeRegion::new(biomes, obfuscate_seed(seed)).map_err(|e| resource(e.to_string()))?;
+        // The blocks' facts: `BlockState.isSolidRender` and the rest, the
+        // structure pieces ask them of the blocks around them.
+        let tree_blocks = self
+            .bindings
+            .tree_blocks()
+            .map_err(|e| resource(e.to_string()))?;
+        while worker.decor_standins.len() < 9 {
             // A one-section stand-in while the region holds the terrain: it
-            // is swapped back below, and allocating the full height for nine
-            // stand-ins per region cost more than some features.
+            // is swapped back below and recycled across chunks on this worker.
             let empty = super::terrain::TerrainChunk::new(
-                chunk.position(),
+                center,
                 min_y,
                 16,
                 data.registry(),
                 data.block_states().clone(),
             )
             .map_err(|e| resource(e.to_string()))?;
-            chunks.push(std::mem::replace(&mut chunk.terrain, empty));
-            biomes.push(chunk.biomes().clone());
+            worker.decor_standins.push(empty);
         }
+        let mut standins = std::mem::take(&mut worker.decor_standins);
+        let mut chunks = Vec::with_capacity(9);
+        for chunk in region.iter_mut() {
+            let empty = standins.pop().expect("pre-allocated 9 stand-ins");
+            chunks.push(std::mem::replace(&mut chunk.terrain, empty));
+        }
+        // All `TerrainRegion::new` (including `ChunkIndex::new` uniqueness from
+        // the 3×3 neighborhood check above) and `with_block_bindings`
+        // preconditions were validated before swapping stand-ins into `region`.
         let terrain = TerrainRegion::new(chunks, generation)
             .and_then(|region| region.with_block_bindings(&self.bindings))
-            .map(|region| region.with_world_seed(seed));
-        let terrain = match terrain {
-            Ok(terrain) => terrain,
-            Err(e) => return Err(resource(e.to_string())),
-        };
-        let structures_only = worker.structures_only || !region[4].features;
+            .map(|region| {
+                let region = region.with_world_seed(seed);
+                match dimension {
+                    Some(dimension) => region.with_dimension(dimension),
+                    None => region,
+                }
+            })
+            .map_err(|e| resource(e.to_string()))?;
+        let structures_only = worker.structures_only;
+        // `WorldGenRegion.ensureCanWrite` around an upgrading chunk.
+        let upgrade_height = terrain
+            .chunk(center.x, center.z)
+            .map_err(|e| resource(e.to_string()))?;
+        let upgrade_height = upgrade_height.is_upgrading().then(|| {
+            let (min_y, height) = upgrade_height.height_for_generation();
+            UpgradeWriteHeight::new(min_y, height)
+        });
         let references = region[4].structure_starts.clone();
         let mut block_entities = Vec::new();
         for chunk in region.iter_mut() {
             block_entities.append(&mut chunk.block_entities);
         }
+        let block_biomes = region.each_ref().map(ProtoChunk::current_block_biomes);
+        let block_biomes = block_biomes
+            .iter()
+            .all(Option::is_some)
+            .then(|| block_biomes.map(Option::unwrap));
         let mut world = World {
             block_entities,
             entities: Vec::new(),
@@ -463,41 +526,36 @@ impl Decoration {
                 .as_ref()
                 .and_then(|r| r.blocks.as_ref()),
             region: terrain,
-            biomes: BiomeRegion::new(biomes, obfuscate_seed(seed))
-                .map_err(|e| resource(e.to_string()))?,
+            biomes,
             zone: GenerationWriteZone::new(center, 1),
+            blocked: clip.features,
             center,
-            uniform_biomes: vec![UNKNOWN_BIOME; 9 * (height / 16).max(0) as usize],
-            biome_quarts: region[4].biomes().quart_range(),
+            block_biomes,
             decoration: self,
             temperatures: &mut worker.temperatures,
             behaviours: data.behaviours.as_deref(),
             // WorldGenRegion.isOutsideBuildHeight: the level's range, not the noise's.
             build: (min_y, min_y + height),
             shape_ticks: std::cell::RefCell::new(crate::level::Ticks::new(0)),
-            last_tag: None,
+            seen_tags: Vec::new(),
             floor_bounds: [None; 9],
             shape_capture: std::cell::RefCell::new(Vec::new()),
             full,
+            upgrade_height,
         };
         let mut stats = DecorateStats::default();
         let blocks = self.blocks;
-        // The blocks' facts: `BlockState.isSolidRender` and the rest, the
-        // structure pieces ask them of the blocks around them.
-        let tree_blocks = self
-            .bindings
-            .tree_blocks()
-            .map_err(|e| resource(e.to_string()))?;
         // ChunkGenerator.getWritableArea: the chunk's minimum Y + 1 to its maximum Y.
+        let (low, tall) = upgrade_height.map_or((min_y, height), |_| (-64, 64));
         let chunk_box = BoundingBox::new(
-            [center.x * 16, min_y + 1, center.z * 16],
-            [center.x * 16 + 15, min_y + height - 1, center.z * 16 + 15],
+            [center.x * 16, low + 1, center.z * 16],
+            [center.x * 16 + 15, low + tall - 1, center.z * 16 + 15],
         );
         let mut structure_errors = 0;
-        let result = self.plan.decorate(
+        let result = self.plan.decorate_salted(
             &mut world,
             center,
-            seed,
+            super::decoration::DecorationSeeds::salted(seed, feature_seed_salt),
             STEPS.len(),
             |world, random, decoration_seed, step| {
                 let Some(structures) = structures else {
@@ -506,6 +564,8 @@ impl Decoration {
                 let Some(in_step) = structures.by_step.get(step) else {
                     return Ok(());
                 };
+                // Features placed by a structure piece belong to the structure too.
+                world.blocked = clip.structures;
                 for (index, &structure) in in_step.iter().enumerate() {
                     random.set_feature_seed(decoration_seed, index as i32, step as i32);
                     for start in references.iter().filter(|s| s.structure == structure) {
@@ -536,6 +596,7 @@ impl Decoration {
                         }
                     }
                 }
+                world.blocked = clip.features;
                 Ok(())
             },
             |world, placer, random, id, origin| {
@@ -564,24 +625,44 @@ impl Decoration {
             },
         );
         // `FillLayerFeature.place` for the chunk: air at the layer's Y becomes the layer.
-        if result.is_ok() && !structures_only {
-            for &(y, state) in &self.top_layers {
-                for dz in 0..16 {
-                    for dx in 0..16 {
-                        let at = [center.x * 16 + dx, y, center.z * 16 + dz];
-                        let current = world
-                            .block(at)
-                            .map_err(|e| GeneratorError::Stage("features", e.to_string()))?;
-                        if data.block_states().get(current).is_air() {
-                            world
-                                .set_block(at, state, 2)
-                                .map_err(|e| GeneratorError::Stage("features", e.to_string()))?;
+        // Fold into `result` so any error still restores caller terrain, stand-ins,
+        // block entities, entities, and worker scratch before returning.
+        let result = result
+            .map_err(|e| GeneratorError::Stage("features", e.to_string()))
+            .and_then(|()| {
+                if !structures_only {
+                    for &(y, state) in &self.top_layers {
+                        for dz in 0..16 {
+                            for dx in 0..16 {
+                                let at = [center.x * 16 + dx, y, center.z * 16 + dz];
+                                let current = world.block(at).map_err(|e| {
+                                    GeneratorError::Stage("features", e.to_string())
+                                })?;
+                                if data.block_states().get(current).is_air() {
+                                    world.set_block(at, state, 2).map_err(|e| {
+                                        GeneratorError::Stage("features", e.to_string())
+                                    })?;
+                                }
+                            }
                         }
                     }
                 }
-            }
+                Ok(())
+            });
+        let World {
+            block_entities,
+            entities,
+            region: world_region,
+            ..
+        } = world;
+        for terrain in world_region.into_chunks() {
+            let p = terrain.position();
+            let index = (p.z.wrapping_sub(center.z) + 1) * 3 + p.x.wrapping_sub(center.x) + 1;
+            let standin = std::mem::replace(&mut region[index as usize].terrain, terrain);
+            standins.push(standin);
         }
-        for (pos, nbt) in std::mem::take(&mut world.block_entities) {
+        worker.decor_standins = standins;
+        for (pos, nbt) in block_entities {
             let index = ((pos[2] >> 4).wrapping_sub(center.z) + 1) * 3
                 + (pos[0] >> 4).wrapping_sub(center.x)
                 + 1;
@@ -590,7 +671,7 @@ impl Decoration {
             }
         }
         // WorldGenRegion.addFreshEntity: into the chunk holding the position.
-        for nbt in std::mem::take(&mut world.entities) {
+        for nbt in entities {
             let Some(at) = block_of(&nbt) else {
                 continue;
             };
@@ -601,13 +682,11 @@ impl Decoration {
                 chunk.entities.push(nbt);
             }
         }
-        for terrain in world.region.into_chunks() {
-            let p = terrain.position();
-            let index = (p.z.wrapping_sub(center.z) + 1) * 3 + p.x.wrapping_sub(center.x) + 1;
-            region[index as usize].terrain = terrain;
-        }
-        result.map_err(|e| GeneratorError::Stage("features", e.to_string()))?;
+        result?;
         stats.failed += structure_errors;
+        region[4]
+            .terrain
+            .update_retro_gen_status(PreLightChunkStage::Features.status());
         region[4]
             .terrain
             .set_generation_stage(PreLightChunkStage::Features);
@@ -616,60 +695,19 @@ impl Decoration {
     }
 }
 
-/// `a`, and `b` when it differs.
-fn span<T: PartialEq>(a: T, b: T) -> (T, Option<T>) {
-    let b = (a != b).then_some(b);
-    (a, b)
+/// The region chunk slot of chunk `cx`, `cz`, X-major in Z rows.
+fn chunk_slot(center: ChunkPos, cx: i32, cz: i32) -> Option<usize> {
+    let (dx, dz) = (
+        i64::from(cx) - i64::from(center.x) + 1,
+        i64::from(cz) - i64::from(center.z) + 1,
+    );
+    ((0..3).contains(&dx) && (0..3).contains(&dz)).then_some((dz * 3 + dx) as usize)
 }
-const UNKNOWN_BIOME: u32 = u32::MAX;
-const MIXED_BIOMES: u32 = u32::MAX - 1;
+
 impl World<'_> {
-    /// The biome of a biome section when all its quarts hold the same one
-    /// (and its chunk has biomes); `None` when mixed or outside the region.
-    fn uniform_section(&mut self, cx: i32, cz: i32, section: usize) -> Option<BiomeId> {
-        let (dx, dz) = (
-            i64::from(cx) - i64::from(self.center.x) + 1,
-            i64::from(cz) - i64::from(self.center.z) + 1,
-        );
-        if !(0..3).contains(&dx) || !(0..3).contains(&dz) {
-            return None;
-        }
-        let sections = self.uniform_biomes.len() / 9;
-        if section >= sections {
-            return None;
-        }
-        let slot = (dz * 3 + dx) as usize * sections + section;
-        if self.uniform_biomes[slot] == UNKNOWN_BIOME {
-            let chunk = ChunkPos::new(cx, cz);
-            let ready = self.region.chunk(cx, cz).is_ok_and(|c| {
-                c.highest_generated_status() >= crate::chunk_status::ChunkStatus::Biomes
-            });
-            let values = self
-                .biomes
-                .chunk(chunk)
-                .ok()
-                .and_then(|c| c.section(section));
-            self.uniform_biomes[slot] = match values {
-                Some(values) if ready && values.iter().all(|b| *b == values[0]) => values[0].0,
-                _ => MIXED_BIOMES,
-            };
-        }
-        match self.uniform_biomes[slot] {
-            MIXED_BIOMES => None,
-            id => Some(BiomeId(id)),
-        }
-    }
-    /// The region chunk slot of chunk `cx`, `cz` (as `uniform_section`).
-    fn chunk_slot(&self, cx: i32, cz: i32) -> Option<usize> {
-        let (dx, dz) = (
-            i64::from(cx) - i64::from(self.center.x) + 1,
-            i64::from(cz) - i64::from(self.center.z) + 1,
-        );
-        ((0..3).contains(&dx) && (0..3).contains(&dz)).then_some((dz * 3 + dx) as usize)
-    }
     /// A block write at `[x, y, z]` may raise its chunk's heights up to y + 1.
     fn raise_floor_bound(&mut self, [x, y, z]: [i32; 3]) {
-        if let Some(slot) = self.chunk_slot(x >> 4, z >> 4)
+        if let Some(slot) = chunk_slot(self.center, x >> 4, z >> 4)
             && let Some(bound) = &mut self.floor_bounds[slot]
         {
             *bound = (*bound).max(y.saturating_add(1));
@@ -678,7 +716,7 @@ impl World<'_> {
     /// `floor_bounds` for chunk `cx`, `cz`, computed from its heightmap on
     /// first use; `None` outside the region or without the heightmap.
     fn floor_bound(&mut self, cx: i32, cz: i32) -> Option<i32> {
-        let slot = self.chunk_slot(cx, cz)?;
+        let slot = chunk_slot(self.center, cx, cz)?;
         if self.floor_bounds[slot].is_none() {
             let map = self
                 .region
@@ -694,28 +732,6 @@ impl World<'_> {
             self.floor_bounds[slot] = Some(bound);
         }
         self.floor_bounds[slot]
-    }
-    /// BiomeManager.getBiome without the zoom when every quart it can pick
-    /// lies in biome sections of one and the same biome.
-    fn uniform_biome(&mut self, [x, y, z]: [i32; 3]) -> Option<BiomeId> {
-        let base = [x, y, z].map(|v| v.wrapping_sub(2) >> 2);
-        let (bottom, top) = self.biome_quarts;
-        let section = |q: i32| ((q.clamp(bottom, top) - bottom) >> 2) as usize;
-        // The chunks and sections holding the quarts base..=base + 1.
-        let (x0, x1) = span(base[0] >> 2, base[0].wrapping_add(1) >> 2);
-        let (z0, z1) = span(base[2] >> 2, base[2].wrapping_add(1) >> 2);
-        let (s0, s1) = span(section(base[1]), section(base[1].wrapping_add(1)));
-        let found = self.uniform_section(x0, z0, s0)?;
-        for cx in std::iter::once(x0).chain(x1) {
-            for cz in std::iter::once(z0).chain(z1) {
-                for s in std::iter::once(s0).chain(s1) {
-                    if self.uniform_section(cx, cz, s)? != found {
-                        return None;
-                    }
-                }
-            }
-        }
-        Some(found)
     }
 }
 /// Advances a feature's random stream with no block storage; every write is
@@ -756,13 +772,32 @@ impl PlacementContext for OriginWorld<'_> {
     }
 }
 
+/// One bit per destination chunk in the 3×3 region. A set bit blocks writes
+/// from the corresponding placement pass. Vanilla levels leave both masks empty.
+#[derive(Default)]
+pub(super) struct DecorationClip {
+    features: u16,
+    structures: u16,
+}
+
+impl DecorationClip {
+    pub(super) fn restrict(&mut self, slot: usize, stages: VanillaStages) {
+        self.features |= u16::from(!stages.features) << slot;
+        self.structures |= u16::from(!stages.structures) << slot;
+    }
+}
+
+#[inline]
+fn keeps_write(blocked: u16, center: ChunkPos, cx: i32, cz: i32) -> bool {
+    blocked == 0 || chunk_slot(center, cx, cz).is_none_or(|slot| blocked & (1 << slot) == 0)
+}
+
 /// WorldGenRegion-style view: reads anywhere in the 3×3 region, writes within
 /// the FEATURES step's write radius, biome lookups through the biome zoom.
 struct World<'a> {
-    /// The region's full chunks (`ImposterProtoChunk(chunk, false)`).
     full: Vec<ChunkPos>,
-    block_entities: Vec<([i32; 3], crate::nbt::Compound)>,
-    entities: Vec<crate::nbt::Compound>,
+    block_entities: Vec<([i32; 3], horizon_core::nbt::Compound)>,
+    entities: Vec<horizon_core::nbt::Compound>,
     level_random: &'a mut dyn super::structure::legacy::PieceRandom,
     structure_mobs: Option<Arc<dyn super::generator::StructureMobs>>,
     starts: Vec<Arc<super::structure::start::StructureStart>>,
@@ -771,12 +806,12 @@ struct World<'a> {
     region: TerrainRegion<'static, GenBlockStates>,
     biomes: BiomeRegion<BiomeId>,
     zone: GenerationWriteZone,
+    /// The current placement pass's mask from `DecorationClip`.
+    blocked: u16,
     center: ChunkPos,
-    /// Per biome section of the nine chunks (chunk-major): its one biome id,
-    /// MIXED_BIOMES, or UNKNOWN_BIOME until first asked.
-    uniform_biomes: Vec<u32>,
-    /// The quart Ys biome lookups clamp to (`BiomeChunk::quart_range`).
-    biome_quarts: (i32, i32),
+    /// The nine chunks' biome of every block, by `chunk_slot`; None when one of them has had
+    /// its biomes replaced since they were worked out.
+    block_biomes: Option<[Arc<BlockBiomeChunk<BiomeId>>; 9]>,
     decoration: &'a Decoration,
     temperatures: &'a mut [BiomeTemperature],
     behaviours: Option<&'a crate::level::Behaviours>,
@@ -784,14 +819,16 @@ struct World<'a> {
     build: (i32, i32),
     /// The tick capture `shape_update` passes to `updateShape`.
     shape_ticks: std::cell::RefCell<crate::level::Ticks>,
-    /// `block_matches_tag`'s last tag and its states.
-    last_tag: Option<(Box<str>, Option<Arc<BTreeSet<BlockStateId>>>)>,
-    /// Per region chunk (X-major in Z rows, as `uniform_biomes`): a bound no
+    /// The tags `block_matches_tag` was asked for, and their states: a chunk asks for a few.
+    seen_tags: Vec<(Box<str>, Option<Arc<StateSet>>)>,
+    /// Per region chunk (`chunk_slot`): a bound no
     /// OCEAN_FLOOR_WG first-available height in it exceeds, once asked.
     /// Heightmaps change only through this world's writes, which raise it.
     floor_bounds: [Option<i32>; 9],
     /// Reusable capture storage for shape updates in this decoration region.
     shape_capture: std::cell::RefCell<Vec<crate::level::ticks::CapturedTick>>,
+    /// The only heights written while the center chunk is upgrading.
+    upgrade_height: Option<UpgradeWriteHeight>,
 }
 /// Read-only `LevelAccess` view of the decoration region for
 /// `BlockState.updateShape` (writes go through `World::set_block`).
@@ -799,6 +836,7 @@ struct ShapeLevel<'w, 'a> {
     world: &'w World<'a>,
     random: horizon_core::random::LegacyRandom,
 }
+impl crate::level::BlockEntityNeighbors for ShapeLevel<'_, '_> {}
 impl crate::level::LevelAccess for ShapeLevel<'_, '_> {
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.world
@@ -823,6 +861,48 @@ impl crate::level::LevelAccess for ShapeLevel<'_, '_> {
     }
     fn game_time(&self) -> i64 {
         0
+    }
+    /// The parts' `canSurvive` answer for `state` at `pos`, asked before the block's own rule
+    /// exactly as the live game's level asks it: a mod's answer replaces the rule, so a feature
+    /// and a hand placement agree (#17943).
+    fn before_can_survive(
+        &self,
+        _ticks: &crate::level::Ticks,
+        pos: BlockPos,
+        state: BlockStateId,
+        survives: &mut Option<bool>,
+    ) {
+        *survives = crate::native_worldgen_hooks::can_survive(state, [pos.x, pos.y, pos.z]);
+    }
+    /// The parts of the soil `ground`'s answer for the plant `state` above it, asked before the
+    /// plant's own `mayPlaceOn`, as the live game's level asks it.
+    fn before_can_sustain_plant(
+        &self,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_pos: BlockPos,
+        sustains: &mut Option<bool>,
+    ) {
+        *sustains = crate::native_worldgen_hooks::can_sustain_plant(
+            state,
+            ground,
+            [ground_pos.x, ground_pos.y, ground_pos.z],
+        );
+    }
+    /// The parts' `mayPlaceOn` answer for the plant `state` on `ground` at `ground_pos`, asked
+    /// where the plant's own rule would be.
+    fn before_may_place_on(
+        &self,
+        state: BlockStateId,
+        ground: BlockStateId,
+        ground_pos: BlockPos,
+        may: &mut Option<bool>,
+    ) {
+        *may = crate::native_worldgen_hooks::may_place_on(
+            state,
+            ground,
+            [ground_pos.x, ground_pos.y, ground_pos.z],
+        );
     }
     /// Lighting has not run during FEATURES: the light engine has no data for
     /// these chunks, so sky light reads zero too (MushroomBlock.canSurvive).
@@ -862,6 +942,26 @@ impl World<'_> {
         );
         (updated, ticks.capture.take().unwrap_or_default())
     }
+    /// `state` at `pos` after a shape update against `neighbor`, with the ticks it asked for
+    /// scheduled. Most blocks around a tree are ones that keep their shape, or its leaves.
+    fn updated_shape(
+        &mut self,
+        behaviours: &crate::level::Behaviours,
+        (state, pos): (BlockStateId, [i32; 3]),
+        direction: Direction,
+        (neighbor, neighbor_pos): (BlockStateId, [i32; 3]),
+    ) -> Result<BlockStateId, PlacementQueryError> {
+        if let Some(ticks) = behaviours.quiet_shape_update(state, neighbor) {
+            if ticks {
+                self.schedule_block_tick(pos, state, 1)?;
+            }
+            return Ok(state);
+        }
+        let (updated, ticks) =
+            self.shape_update(behaviours, state, pos, direction, neighbor_pos, neighbor);
+        self.schedule_captured(behaviours, ticks)?;
+        Ok(updated)
+    }
     /// Schedule ticks a shape update requested in the region's proto chunks.
     fn schedule_captured(
         &mut self,
@@ -872,7 +972,7 @@ impl World<'_> {
             for t in &ticks {
                 let at = [t.pos.x, t.pos.y, t.pos.z];
                 if t.fluid {
-                    if let Some(fluid) = crate::fluid::FluidKind::from_index(t.kind as usize) {
+                    if let Some(fluid) = crate::fluid::FluidKind::from_tick_id(t.kind) {
                         self.schedule_fluid_tick(at, fluid, t.delay)?;
                     }
                 } else {
@@ -952,9 +1052,98 @@ impl World<'_> {
     fn is_full_chunk(&self, [x, _, z]: [i32; 3]) -> bool {
         self.full.iter().any(|p| p.x == x >> 4 && p.z == z >> 4)
     }
+    /// Whether an upgrading center chunk lets height `y` be written.
+    fn upgrade_allows(&self, y: i32) -> bool {
+        self.upgrade_height.is_none_or(|height| height.contains(y))
+    }
+    #[inline]
+    fn keeps(&self, [x, _, z]: [i32; 3]) -> bool {
+        keeps_write(self.blocked, self.center, x >> 4, z >> 4)
+    }
+    fn can_write(&self, [x, y, z]: [i32; 3]) -> bool {
+        self.zone.contains_block(BlockPos::new(x, y, z))
+            && self.keeps([x, y, z])
+            && self.upgrade_allows(y)
+    }
 }
+impl journal::Sink for World<'_> {
+    type Error = RegionError;
+
+    fn target(&mut self, at: [i32; 3]) -> Result<journal::Target, RegionError> {
+        // ensure_can_write already checked the zone. Validate residency *before* journalling;
+        // every subsequent set_block uses this same resident chunk and a checked registry id.
+        let chunk = self.region.chunk(at[0] >> 4, at[2] >> 4)?;
+        Ok(
+            if self.is_full_chunk(at)
+                || !(chunk.min_y()..chunk.min_y() + chunk.height()).contains(&at[1])
+            {
+                journal::Target::Ignored
+            } else {
+                journal::Target::Proto
+            },
+        )
+    }
+
+    fn commit(&mut self, edits: Vec<journal::Edit>) -> Result<(), RegionError> {
+        for edit in edits {
+            match edit {
+                journal::Edit::Block(at, state, flags) => {
+                    self.set_block(at, state, flags)?;
+                }
+                journal::Edit::BlockEntity(at, nbt) => self
+                    .set_block_entity(at, nbt)
+                    .map_err(|_| RegionError::InvalidChunks)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn opaque(&self, kind: HeightmapType, state: BlockStateId) -> bool {
+        // All nine chunks share the same state table.
+        kind.is_opaque(self.region.chunks().next().unwrap().block_properties(state))
+    }
+
+    fn in_tag(&self, state: BlockStateId, tag: &str) -> Option<bool> {
+        Some(
+            self.decoration
+                .bindings
+                .tags
+                .get(tag)
+                .is_some_and(|s| s.contains(&state)),
+        )
+    }
+
+    fn sturdy(
+        &mut self,
+        at: [i32; 3],
+        state: BlockStateId,
+        direction: Direction,
+        support: FaceSupport,
+    ) -> Result<bool, PlacementQueryError> {
+        match support {
+            FaceSupport::Full => self.state_face_sturdy(state, at, direction),
+            FaceSupport::Center => self.state_center_sturdy(state, at, direction),
+        }
+    }
+
+    fn attaches(
+        &mut self,
+        neighbour: [i32; 3],
+        state: BlockStateId,
+        direction: Direction,
+    ) -> Result<bool, PlacementQueryError> {
+        self.blocks()?
+            .survival
+            .can_attach(self, state, neighbour, direction)
+            .map_err(query)
+    }
+}
+
 impl FeatureWorld for World<'_> {
     type Error = RegionError;
+    fn mod_feature_sink(&mut self) -> Option<&mut dyn journal::Sink<Error = RegionError>> {
+        Some(self)
+    }
     #[inline]
     fn block(&mut self, position: [i32; 3]) -> Result<BlockStateId, RegionError> {
         self.region.block(position)
@@ -974,10 +1163,7 @@ impl FeatureWorld for World<'_> {
         state: BlockStateId,
         flags: i32,
     ) -> Result<bool, RegionError> {
-        if !self
-            .zone
-            .contains_block(BlockPos::new(position[0], position[1], position[2]))
-        {
+        if !self.can_write(position) {
             return Ok(false);
         }
         // ImposterProtoChunk(chunk, false): setBlockState, setBlockEntity,
@@ -986,33 +1172,31 @@ impl FeatureWorld for World<'_> {
         if self.is_full_chunk(position) {
             return Ok(true);
         }
-        let old = self.region.block(position)?;
-        self.region.set_block_worldgen(position, state)?;
+        let old = self.region.set_block_worldgen(position, state)?;
         self.raise_floor_bound(position);
         // ProtoChunk keeps a block entity that already exists when the same kind
         // of block is set again (a chest turning waterlogged); other changes drop it.
-        let registry = self.decoration.bindings.registry();
-        let same_block = old == state
-            || registry.state(old).map(|s| s.name.as_str())
+        if !self.block_entities.is_empty() && old != state {
+            let registry = self.decoration.bindings.registry();
+            let same_block = registry.state(old).map(|s| s.name.as_str())
                 == registry.state(state).map(|s| s.name.as_str());
-        if !same_block {
-            self.block_entities.retain(|(p, _)| *p != position);
+            if !same_block {
+                self.block_entities.retain(|(p, _)| *p != position);
+            }
         }
         // WorldGenRegion.setBlock: BlockState.getPostProcessPos unless UPDATE_KNOWN_SHAPE.
         if flags & 16 == 0 {
             let [x, y, z] = position;
-            let mark = if self.decoration.postprocess_self.contains(&state) {
-                Some(y)
+            let y = if self.decoration.postprocess_self.contains(&state) {
+                y
             } else if self.decoration.postprocess_above.contains(&state) {
-                Some(y.wrapping_add(1))
+                y.wrapping_add(1)
             } else {
-                None
+                return Ok(true);
             };
-            if let Some(y) = mark {
-                self.region
-                    .chunk_mut(x >> 4, z >> 4)?
-                    .mark_postprocessing(x, y, z);
-            }
+            self.region
+                .chunk_mut(x >> 4, z >> 4)?
+                .mark_postprocessing(x, y, z);
         }
         Ok(true)
     }
@@ -1067,17 +1251,80 @@ fn loot_table_nbt(
     state: BlockStateId,
     table: &str,
     random: &mut impl horizon_core::random::RandomSource,
-) -> Option<crate::nbt::Compound> {
-    use crate::nbt::Tag;
-    let name = registry.state(state)?.name.to_string();
-    if !randomizable_container(&name) {
+) -> Option<horizon_core::nbt::Compound> {
+    loot_table_nbt_for(&registry.state(state)?.name, table, random)
+}
+/// [`loot_table_nbt`] for the block named `name`, for worlds that read the
+/// block's name themselves (the live level's `LevelFeatureWorld`).
+pub(crate) fn loot_table_nbt_for(
+    name: &str,
+    table: &str,
+    random: &mut impl horizon_core::random::RandomSource,
+) -> Option<horizon_core::nbt::Compound> {
+    use horizon_core::nbt::Tag;
+    if !randomizable_container(name) {
         return None;
     }
-    let mut nbt = crate::nbt::Compound::new();
-    nbt.insert("id".into(), Tag::String(name.as_str().into()));
+    let mut nbt = horizon_core::nbt::Compound::new();
+    nbt.insert("id".into(), Tag::String(name.into()));
     nbt.insert("LootTable".into(), Tag::String(table.into()));
     nbt.insert("LootTableSeed".into(), Tag::Long(random.next_long()));
     Some(nbt)
+}
+/// `SpikeFeature.placeSpike`'s crystal as entity NBT: `EndCrystal` with its
+/// beam target and invulnerability, `snapTo(position, yaw, 0)`.
+pub(crate) fn end_crystal_nbt(
+    position: [f64; 3],
+    yaw: f32,
+    beam_target: Option<[i32; 3]>,
+    invulnerable: bool,
+) -> horizon_core::nbt::Compound {
+    use horizon_core::nbt::Tag;
+    let mut nbt = horizon_core::nbt::Compound::new();
+    nbt.insert("id".into(), Tag::String("minecraft:end_crystal".into()));
+    nbt.insert(
+        "Pos".into(),
+        Tag::List(position.iter().map(|v| Tag::Double(v.to_bits())).collect()),
+    );
+    nbt.insert(
+        "Rotation".into(),
+        Tag::List(vec![Tag::Float(yaw.to_bits()), Tag::Float(0)]),
+    );
+    nbt.insert("Invulnerable".into(), Tag::Byte(i8::from(invulnerable)));
+    nbt.insert("ShowBottom".into(), Tag::Byte(1));
+    if let Some(b) = beam_target {
+        nbt.insert("beam_target".into(), Tag::IntArray(b.to_vec()));
+    }
+    nbt
+}
+/// A new End gateway's block entity after
+/// `TheEndGatewayBlockEntity.setExitPosition(exit, exact)`.
+pub(crate) fn end_gateway_exit_nbt(exit: [i32; 3], exact: bool) -> horizon_core::nbt::Compound {
+    use horizon_core::nbt::Tag;
+    let mut nbt = horizon_core::nbt::Compound::new();
+    nbt.insert("id".into(), Tag::String("minecraft:end_gateway".into()));
+    nbt.insert("Age".into(), Tag::Long(0));
+    nbt.insert("exit_portal".into(), Tag::IntArray(exit.to_vec()));
+    if exact {
+        nbt.insert("ExactTeleport".into(), Tag::Byte(1));
+    }
+    nbt
+}
+impl World<'_> {
+    fn state_center_sturdy(
+        &mut self,
+        state: BlockStateId,
+        position: [i32; 3],
+        direction: Direction,
+    ) -> Result<bool, PlacementQueryError> {
+        if let (None, Some(behaviours)) = (self.blocks, self.behaviours) {
+            return Ok(behaviours.is_face_sturdy_center(state, direction));
+        }
+        let support = &self.blocks()?.support;
+        support
+            .is_face_sturdy(self, state, position, direction, SupportType::Center)
+            .map_err(query)
+    }
 }
 impl<'a> World<'a> {
     fn blocks(&self) -> Result<&'a BlockBehavior, PlacementQueryError> {
@@ -1118,12 +1365,15 @@ impl SurvivalWorld for World<'_> {
     }
 }
 impl PlacementContext for World<'_> {
+    fn block_registry(&self) -> Option<&crate::registry::BlockRegistry> {
+        Some(self.decoration.bindings.registry())
+    }
     fn state_collision_empty(
         &mut self,
         state: BlockStateId,
         position: [i32; 3],
     ) -> Result<bool, PlacementQueryError> {
-        let collision = self.blocks()?.collision.clone();
+        let collision = &self.blocks()?.collision;
         collision
             .collision_shape(self, state, position)
             .map(|shape| shape.is_empty())
@@ -1236,7 +1486,7 @@ impl PlacementContext for World<'_> {
         if let (None, Some(behaviours)) = (self.blocks, self.behaviours) {
             return Ok(behaviours.is_face_sturdy(state, direction));
         }
-        let support = self.blocks()?.support.clone();
+        let support = &self.blocks()?.support;
         support
             .is_face_sturdy(self, state, position, direction, SupportType::Full)
             .map_err(query)
@@ -1247,13 +1497,7 @@ impl PlacementContext for World<'_> {
         direction: Direction,
     ) -> Result<bool, PlacementQueryError> {
         let state = self.region.block_state(position)?;
-        if let (None, Some(behaviours)) = (self.blocks, self.behaviours) {
-            return Ok(behaviours.is_face_sturdy_center(state, direction));
-        }
-        let support = self.blocks()?.support.clone();
-        support
-            .is_face_sturdy(self, state, position, direction, SupportType::Center)
-            .map_err(query)
+        self.state_center_sturdy(state, position, direction)
     }
     fn can_occlude(&mut self, state: BlockStateId) -> Result<bool, PlacementQueryError> {
         if let Some(behaviours) = self.behaviours {
@@ -1273,7 +1517,7 @@ impl PlacementContext for World<'_> {
         state: BlockStateId,
         position: [i32; 3],
     ) -> Result<bool, PlacementQueryError> {
-        let collision = self.blocks()?.collision.clone();
+        let collision = &self.blocks()?.collision;
         let shape = collision
             .collision_shape(self, state, position)
             .map_err(query)?;
@@ -1286,7 +1530,13 @@ impl PlacementContext for World<'_> {
                 (0..ny).all(|y| (0..nz).all(|z| shape.is_full(x as i32, y as i32, z as i32)))
             }))
     }
-    fn add_entity(&mut self, mut nbt: crate::nbt::Compound) -> Result<(), PlacementQueryError> {
+    fn add_entity(
+        &mut self,
+        mut nbt: horizon_core::nbt::Compound,
+    ) -> Result<(), PlacementQueryError> {
+        if self.blocked != 0 && block_of(&nbt).is_some_and(|at| !self.keeps(at)) {
+            return Ok(());
+        }
         if let Some(mobs) = self.structure_mobs.clone()
             && nbt.contains_key(&"horizon:finalize".into())
         {
@@ -1319,29 +1569,17 @@ impl PlacementContext for World<'_> {
         beam_target: Option<[i32; 3]>,
         invulnerable: bool,
     ) -> Result<(), PlacementQueryError> {
-        use crate::nbt::Tag;
-        let mut nbt = crate::nbt::Compound::new();
-        nbt.insert("id".into(), Tag::String("minecraft:end_crystal".into()));
-        nbt.insert(
-            "Pos".into(),
-            Tag::List(position.iter().map(|v| Tag::Double(v.to_bits())).collect()),
-        );
-        nbt.insert(
-            "Rotation".into(),
-            Tag::List(vec![Tag::Float(yaw.to_bits()), Tag::Float(0)]),
-        );
-        nbt.insert("Invulnerable".into(), Tag::Byte(i8::from(invulnerable)));
-        nbt.insert("ShowBottom".into(), Tag::Byte(1));
-        if let Some(b) = beam_target {
-            nbt.insert("beam_target".into(), Tag::IntArray(b.to_vec()));
-        }
-        self.add_entity(nbt)
+        self.add_entity(end_crystal_nbt(position, yaw, beam_target, invulnerable))
     }
     fn set_block_entity(
         &mut self,
         position: [i32; 3],
-        nbt: crate::nbt::Compound,
+        nbt: horizon_core::nbt::Compound,
     ) -> Result<(), PlacementQueryError> {
+        // A refused block write keeps the old chunk's block entity too.
+        if !self.keeps(position) || !self.upgrade_allows(position[1]) {
+            return Ok(());
+        }
         self.block_entities.retain(|(p, _)| *p != position);
         self.block_entities.push((position, nbt));
         Ok(())
@@ -1360,18 +1598,13 @@ impl PlacementContext for World<'_> {
         if registry.state(state).map(|s| s.name.as_str()) != Some("minecraft:end_gateway") {
             return Ok(());
         }
-        use crate::nbt::Tag;
-        let mut nbt = crate::nbt::Compound::new();
-        nbt.insert("id".into(), Tag::String("minecraft:end_gateway".into()));
-        nbt.insert("Age".into(), Tag::Long(0));
-        nbt.insert("exit_portal".into(), Tag::IntArray(exit.to_vec()));
-        if exact {
-            nbt.insert("ExactTeleport".into(), Tag::Byte(1));
-        }
-        self.set_block_entity(position, nbt)
+        self.set_block_entity(position, end_gateway_exit_nbt(exit, exact))
     }
     fn world_seed(&mut self) -> Result<i64, PlacementQueryError> {
         self.region.world_seed()
+    }
+    fn dimension(&mut self) -> Result<&str, PlacementQueryError> {
+        self.region.dimension()
     }
     fn update_shape_at_face(
         &mut self,
@@ -1386,28 +1619,22 @@ impl PlacementContext for World<'_> {
         let neighbor_pos = [position[0] + n[0], position[1] + n[1], position[2] + n[2]];
         let state = self.region.block(position).map_err(query)?;
         let neighbor = self.region.block(neighbor_pos).map_err(query)?;
-        let (new_state, ticks) = self.shape_update(
+        let new_state = self.updated_shape(
             behaviours,
-            state,
-            position,
+            (state, position),
             direction,
-            neighbor_pos,
-            neighbor,
-        );
-        self.schedule_captured(behaviours, ticks)?;
+            (neighbor, neighbor_pos),
+        )?;
         if new_state != state {
             self.set_block(position, new_state, flags & !1)
                 .map_err(query)?;
         }
-        let (new_neighbor, ticks) = self.shape_update(
+        let new_neighbor = self.updated_shape(
             behaviours,
-            neighbor,
-            neighbor_pos,
+            (neighbor, neighbor_pos),
             direction.opposite(),
-            position,
-            new_state,
-        );
-        self.schedule_captured(behaviours, ticks)?;
+            (new_state, position),
+        )?;
         if new_neighbor != neighbor {
             self.set_block(neighbor_pos, new_neighbor, flags & !1)
                 .map_err(query)?;
@@ -1453,9 +1680,7 @@ impl PlacementContext for World<'_> {
         Ok(())
     }
     fn ensure_can_write(&mut self, position: [i32; 3]) -> Result<bool, PlacementQueryError> {
-        Ok(self
-            .zone
-            .contains_block(BlockPos::new(position[0], position[1], position[2])))
+        Ok(self.can_write(position))
     }
     /// ProtoChunk.setBlockState: the section and the stage's heightmaps
     /// (nothing on a full chunk: ImposterProtoChunk(chunk, false)).
@@ -1464,7 +1689,7 @@ impl PlacementContext for World<'_> {
         position: [i32; 3],
         state: BlockStateId,
     ) -> Result<(), PlacementQueryError> {
-        if self.is_full_chunk(position) {
+        if self.is_full_chunk(position) || !self.keeps(position) {
             return Ok(());
         }
         self.region
@@ -1473,17 +1698,67 @@ impl PlacementContext for World<'_> {
         self.raise_floor_bound(position);
         Ok(())
     }
+    fn section_column(
+        &mut self,
+        [x, y, z]: [i32; 3],
+        states: &mut [BlockStateId],
+    ) -> Result<bool, PlacementQueryError> {
+        let chunk = self.region.chunk(x >> 4, z >> 4)?;
+        Ok(chunk.read_column([x, y, z], states))
+    }
     /// BulkSectionAccess write: section storage only, no heightmap updates.
     fn set_section_block(
         &mut self,
         [x, y, z]: [i32; 3],
         state: BlockStateId,
     ) -> Result<(), PlacementQueryError> {
+        if !self.keeps([x, y, z]) {
+            return Ok(());
+        }
         self.region
             .chunk_mut(x >> 4, z >> 4)?
             .set_block_raw(x, y, z, state)
             .map_err(|e| query(format!("{e:?}")))?;
         Ok(())
+    }
+    fn set_section_run(
+        &mut self,
+        [x, y, z]: [i32; 3],
+        len: i32,
+        old: BlockStateId,
+        state: BlockStateId,
+    ) -> Result<(), PlacementQueryError> {
+        if !self.keeps([x, y, z]) {
+            return Ok(());
+        }
+        self.region
+            .chunk_mut(x >> 4, z >> 4)?
+            .replace_run([x, y, z], len, old, state)
+            .map_err(|e| query(format!("{e:?}")))
+    }
+    fn replace_section_rows(
+        &mut self,
+        low: [i32; 3],
+        rows: &[[u32; 32]],
+        choose: &mut dyn FnMut(BlockStateId) -> Option<BlockStateId>,
+    ) -> Result<Option<bool>, PlacementQueryError> {
+        // These rows are not asked per block: none while heights are limited.
+        if self.upgrade_height.is_some() {
+            return Ok(None);
+        }
+        // One ore vein can cross several chunks. Check each destination separately.
+        let (zone, center, blocked) = (self.zone, self.center, self.blocked);
+        (self.region)
+            .replace_rows(
+                low,
+                rows,
+                |chunk| {
+                    zone.contains_chunk(chunk) && keeps_write(blocked, center, chunk.x, chunk.z)
+                },
+                choose,
+            )
+            .map(Some)
+            .map_err(|e| query(format!("{e:?}")))
     }
     /// Generation regions contain no entities.
     fn unobstructed_block(&mut self, _: [i32; 3]) -> Result<bool, PlacementQueryError> {
@@ -1516,12 +1791,22 @@ impl PlacementContext for World<'_> {
         let weather = self
             .decoration
             .weather
-            .clone()
+            .as_ref()
             .ok_or(PlacementQueryError::Unavailable)?;
-        let settings = self.temperatures[biome.0 as usize].settings();
+        let temperature = &self.temperatures[biome.0 as usize];
+        let settings = temperature.settings();
+        let snow_start_offset = temperature.snow_start_offset();
+        if cannot_freeze_fast_with_snow_start_offset(
+            settings,
+            position[1],
+            self.sea_level()?,
+            snow_start_offset,
+        ) {
+            return Ok(false);
+        }
         let mut temperature = std::mem::replace(
             &mut self.temperatures[biome.0 as usize],
-            BiomeTemperature::new(settings),
+            BiomeTemperature::with_snow_start_offset(settings, snow_start_offset),
         );
         let result = weather.should_freeze(self, &mut temperature, position, require_edge);
         self.temperatures[biome.0 as usize] = temperature;
@@ -1535,12 +1820,22 @@ impl PlacementContext for World<'_> {
         let weather = self
             .decoration
             .weather
-            .clone()
+            .as_ref()
             .ok_or(PlacementQueryError::Unavailable)?;
-        let settings = self.temperatures[biome.0 as usize].settings();
+        let temperature = &self.temperatures[biome.0 as usize];
+        let settings = temperature.settings();
+        let snow_start_offset = temperature.snow_start_offset();
+        if cannot_snow_fast_with_snow_start_offset(
+            settings,
+            position[1],
+            self.sea_level()?,
+            snow_start_offset,
+        ) {
+            return Ok(false);
+        }
         let mut temperature = std::mem::replace(
             &mut self.temperatures[biome.0 as usize],
-            BiomeTemperature::new(settings),
+            BiomeTemperature::with_snow_start_offset(settings, snow_start_offset),
         );
         let result = weather.should_snow(self, &mut temperature, position);
         self.temperatures[biome.0 as usize] = temperature;
@@ -1556,15 +1851,23 @@ impl PlacementContext for World<'_> {
     fn sea_level(&mut self) -> Result<i32, PlacementQueryError> {
         self.region.sea_level()
     }
+    // A feature can request deferred work even when its block write was rejected
+    // (e.g. lakes mark the blocks above the cavity). Check the destination here too.
     fn schedule_fluid_tick(
         &mut self,
         position: [i32; 3],
         fluid: FluidKind,
         delay: i32,
     ) -> Result<(), PlacementQueryError> {
+        if !self.keeps(position) {
+            return Ok(());
+        }
         self.region.schedule_fluid_tick(position, fluid, delay)
     }
     fn mark_postprocessing(&mut self, position: [i32; 3]) -> Result<(), PlacementQueryError> {
+        if !self.keeps(position) {
+            return Ok(());
+        }
         self.region.mark_postprocessing(position)
     }
     fn water_at(&mut self, position: [i32; 3]) -> Result<bool, PlacementQueryError> {
@@ -1576,11 +1879,34 @@ impl PlacementContext for World<'_> {
         block: BlockStateId,
         delay: i32,
     ) -> Result<(), PlacementQueryError> {
+        if !self.keeps(position) {
+            return Ok(());
+        }
         self.region.schedule_block_tick(position, block, delay)
     }
+    fn noise_biome_is(&mut self, quart: [i32; 3], id: &str) -> Result<bool, PlacementQueryError> {
+        // Read the stored quart directly. biome_identity applies the block-position zoom.
+        let biome = self.region.noise_biome(&self.biomes, quart)?;
+        let name = self
+            .biome_names
+            .get(biome.0 as usize)
+            .ok_or_else(|| query("unknown biome in the generation palette"))?;
+        Ok(name.as_ref() == id)
+    }
     fn biome_identity(&mut self, position: [i32; 3]) -> Result<BiomeId, PlacementQueryError> {
-        if let Some(biome) = self.uniform_biome(position) {
-            return Ok(biome);
+        // Vanilla `ChunkAccess.getBiome` clamps Y to the level height before
+        // the stored-biome lookup, so an above-limit position (emerald
+        // attempts reach y 480) resolves as the top row's biome, with the
+        // zoom corner pick made at the clamped Y.
+        let position = [
+            position[0],
+            position[1].clamp(self.build.0, self.build.1 - 1),
+            position[2],
+        ];
+        if let Some(chunks) = &self.block_biomes
+            && let Some(slot) = chunk_slot(self.center, position[0] >> 4, position[2] >> 4)
+        {
+            return Ok(*chunks[slot].biome(position));
         }
         self.region
             .biome_at(
@@ -1589,6 +1915,9 @@ impl PlacementContext for World<'_> {
             )
             .copied()
             .map_err(Into::into)
+    }
+    fn biome_name(&self, biome: BiomeId) -> Option<&str> {
+        self.biome_names.get(biome.0 as usize).map(AsRef::as_ref)
     }
     fn biome_allows_feature(
         &mut self,
@@ -1614,19 +1943,16 @@ impl PlacementContext for World<'_> {
         tag: &str,
     ) -> Result<bool, PlacementQueryError> {
         let state = self.region.block(position)?;
-        if self
-            .last_tag
-            .as_ref()
-            .is_none_or(|(name, _)| **name != *tag)
-        {
+        let seen = self.seen_tags.iter().position(|(name, _)| **name == *tag);
+        let slot = seen.unwrap_or_else(|| {
             let states = self.decoration.bindings.tags.get(tag).cloned();
-            self.last_tag = Some((tag.into(), states));
-        }
-        let states = self
-            .last_tag
+            self.seen_tags.push((tag.into(), states));
+            self.seen_tags.len() - 1
+        });
+        let states = &self.seen_tags[slot].1;
+        Ok(states
             .as_ref()
-            .and_then(|(_, states)| states.as_ref());
-        Ok(states.is_some_and(|states| states.contains(&state)))
+            .is_some_and(|states| states.contains(&state)))
     }
     fn max_y(&mut self) -> Result<i32, PlacementQueryError> {
         self.region.max_y()
@@ -1652,7 +1978,10 @@ impl PlacementContext for World<'_> {
         size: i32,
         y: i32,
     ) -> Result<Option<bool>, PlacementQueryError> {
-        let (x1, z1) = (x0.wrapping_add(size), z0.wrapping_add(size));
+        let (x1, z1) = (
+            x0.wrapping_add(size).wrapping_sub(1),
+            z0.wrapping_add(size).wrapping_sub(1),
+        );
         if size < 0 || x1 < x0 || z1 < z0 {
             return Ok(None);
         }
@@ -1697,12 +2026,12 @@ impl PlacementContext for World<'_> {
 }
 
 /// The block an entity's `Pos` is in.
-fn block_of(nbt: &crate::nbt::Compound) -> Option<[i32; 3]> {
-    let Some(crate::nbt::Tag::List(p)) = nbt.get(&"Pos".into()) else {
+fn block_of(nbt: &horizon_core::nbt::Compound) -> Option<[i32; 3]> {
+    let Some(horizon_core::nbt::Tag::List(p)) = nbt.get(&"Pos".into()) else {
         return None;
     };
     Some(std::array::from_fn(|i| match p.get(i) {
-        Some(crate::nbt::Tag::Double(b)) => f64::from_bits(*b).floor() as i32,
+        Some(horizon_core::nbt::Tag::Double(b)) => f64::from_bits(*b).floor() as i32,
         _ => 0,
     }))
 }
@@ -1715,9 +2044,59 @@ fn set_feature_bit(bits: &mut Vec<u64>, feature: FeatureIdentity) {
     }
     bits[word] |= 1 << (feature.0 % 64);
 }
+/// Vanilla 26.3 `Biome.shouldFreeze` / `warmEnoughToRain` /
+/// `getHeightAdjustedTemperature` fast check: when `modifier == None` and `y`
+/// is at or below `snow_line::height_cooling_start` (`sea_level + 17`), height
+/// cooling is not applied, so temperature is identically `base_temperature`
+/// (`>= 0.15_f32` is `false` for `< 0.15_f32` or `NaN`). Note `shouldFreeze`
+/// intentionally ignores `has_precipitation`.
+#[inline]
+#[cfg(test)]
+fn cannot_freeze_fast(settings: BiomeTemperatureSettings, y: i32, sea_level: i32) -> bool {
+    cannot_freeze_fast_with_snow_start_offset(settings, y, sea_level, None)
+}
+
+#[inline]
+pub(crate) fn cannot_freeze_fast_with_snow_start_offset(
+    settings: BiomeTemperatureSettings,
+    y: i32,
+    sea_level: i32,
+    snow_start_offset: Option<i32>,
+) -> bool {
+    settings.modifier == TemperatureModifier::None
+        && settings.base_temperature >= 0.15_f32
+        && y <= super::snow_line::height_cooling_start_with_offset(sea_level, snow_start_offset)
+}
+
+/// Vanilla 26.3 `Biome.shouldSnow` checks
+/// `getPrecipitationAt(pos, seaLevel) != Precipitation.SNOW`, which is always
+/// false when `!has_precipitation` at every height in addition to the
+/// `warmEnoughToRain` fast check.
+#[inline]
+#[cfg(test)]
+fn cannot_snow_fast(settings: BiomeTemperatureSettings, y: i32, sea_level: i32) -> bool {
+    cannot_snow_fast_with_snow_start_offset(settings, y, sea_level, None)
+}
+
+#[inline]
+pub(crate) fn cannot_snow_fast_with_snow_start_offset(
+    settings: BiomeTemperatureSettings,
+    y: i32,
+    sea_level: i32,
+    snow_start_offset: Option<i32>,
+) -> bool {
+    !settings.has_precipitation
+        || cannot_freeze_fast_with_snow_start_offset(settings, y, sea_level, snow_start_offset)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::loot_table_nbt;
+    use super::{
+        BiomeTemperature, BiomeTemperatureSettings, BlockPos, ChunkPos, DecorationClip,
+        TemperatureModifier, VanillaStages, cannot_freeze_fast,
+        cannot_freeze_fast_with_snow_start_offset, cannot_snow_fast,
+        cannot_snow_fast_with_snow_start_offset, keeps_write, loot_table_nbt,
+    };
     use crate::registry::BlockRegistry;
     use horizon_core::random::{LegacyRandom, RandomSource};
 
@@ -1779,18 +2158,20 @@ mod tests {
             .unwrap_or_else(|| panic!("no loot table for {name}"));
             assert_eq!(
                 nbt.get(&"id".into()),
-                Some(&crate::nbt::Tag::String(name.into()))
+                Some(&horizon_core::nbt::Tag::String(name.into()))
             );
             assert_eq!(
                 nbt.get(&"LootTable".into()),
-                Some(&crate::nbt::Tag::String(
+                Some(&horizon_core::nbt::Tag::String(
                     "minecraft:chests/simple_dungeon".into()
                 ))
             );
             // The seed is the first long of the random: same seed, same draw.
             assert_eq!(
                 nbt.get(&"LootTableSeed".into()),
-                Some(&crate::nbt::Tag::Long(LegacyRandom::new(4).next_long()))
+                Some(&horizon_core::nbt::Tag::Long(
+                    LegacyRandom::new(4).next_long()
+                ))
             );
         }
     }
@@ -1821,5 +2202,164 @@ mod tests {
                 "{name}"
             );
         }
+    }
+
+    #[test]
+    fn warm_biome_shortcuts_match_vanilla_temperature_and_precipitation_thresholds() {
+        use super::super::biome_temperature::Precipitation;
+
+        let sea_level = 63;
+        let temperatures = [
+            -1.0_f32,
+            0.0_f32,
+            0.15_f32.next_down(),
+            0.15_f32,
+            0.15_f32.next_up(),
+            0.2_f32,
+            0.8_f32,
+            2.0_f32,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let heights = [
+            sea_level - 10,
+            sea_level + 16,
+            sea_level + 17,
+            sea_level + 18,
+            256,
+        ];
+        for &base_temperature in &temperatures {
+            for modifier in [TemperatureModifier::None, TemperatureModifier::Frozen] {
+                for has_precipitation in [false, true] {
+                    let settings = BiomeTemperatureSettings {
+                        base_temperature,
+                        modifier,
+                        has_precipitation,
+                        downfall: 0.5,
+                    };
+                    let mut temp = BiomeTemperature::new(settings);
+                    for &y in &heights {
+                        let skip_freeze = cannot_freeze_fast(settings, y, sea_level);
+                        let skip_snow = cannot_snow_fast(settings, y, sea_level);
+                        for (x, z) in [(0, 0), (17, -29), (-113, 64)] {
+                            let pos = BlockPos::new(x, y, z);
+                            let warm = temp.warm_enough_to_rain(pos, sea_level);
+                            let snows =
+                                temp.precipitation_at(pos, sea_level) == Precipitation::Snow;
+                            if skip_freeze {
+                                assert!(
+                                    warm,
+                                    "cannot_freeze_fast skipped cold pos ({x},{y},{z}) for {settings:?}"
+                                );
+                            }
+                            if skip_snow {
+                                assert!(
+                                    !snows,
+                                    "cannot_snow_fast skipped snowy pos ({x},{y},{z}) for {settings:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Above sea_level + 17, a biome with base_temperature = 0.2_f32 cools below
+        // 0.15_f32 and must NOT take the warm shortcut.
+        let mountain = BiomeTemperatureSettings {
+            base_temperature: 0.2_f32,
+            modifier: TemperatureModifier::None,
+            has_precipitation: true,
+            downfall: 0.5,
+        };
+        assert!(!cannot_freeze_fast(mountain, 256, sea_level));
+        assert!(!cannot_snow_fast(mountain, 256, sea_level));
+        assert!(
+            !BiomeTemperature::new(mountain)
+                .warm_enough_to_rain(BlockPos::new(0, 256, 0), sea_level)
+        );
+
+        // Dry cold biomes can still freeze water (shouldFreeze ignores has_precipitation),
+        // whereas shouldSnow always returns false when !has_precipitation.
+        let dry_cold = BiomeTemperatureSettings {
+            base_temperature: -0.5_f32,
+            modifier: TemperatureModifier::None,
+            has_precipitation: false,
+            downfall: 0.0,
+        };
+        assert!(!cannot_freeze_fast(dry_cold, sea_level, sea_level));
+        assert!(cannot_snow_fast(dry_cold, sea_level, sea_level));
+        assert!(cannot_snow_fast(dry_cold, 256, sea_level));
+    }
+
+    #[test]
+    fn live_feature_weather_shortcuts_use_the_level_snow_start_offset() {
+        use super::super::biome_temperature::Precipitation;
+
+        let settings = BiomeTemperatureSettings {
+            base_temperature: 0.2,
+            modifier: TemperatureModifier::None,
+            has_precipitation: true,
+            downfall: 0.5,
+        };
+        let sea_level = 63;
+        let y = 130;
+        let snow_start_offset = Some(128);
+
+        assert!(!cannot_freeze_fast(settings, y, sea_level));
+        assert!(!cannot_snow_fast(settings, y, sea_level));
+        assert!(cannot_freeze_fast_with_snow_start_offset(
+            settings,
+            y,
+            sea_level,
+            snow_start_offset,
+        ));
+        assert!(cannot_snow_fast_with_snow_start_offset(
+            settings,
+            y,
+            sea_level,
+            snow_start_offset,
+        ));
+        assert_eq!(
+            BiomeTemperature::new(settings).precipitation_at(BlockPos::new(0, y, 0), sea_level),
+            Precipitation::Snow
+        );
+        assert_eq!(
+            BiomeTemperature::with_snow_start_offset(settings, snow_start_offset)
+                .precipitation_at(BlockPos::new(0, y, 0), sea_level),
+            Precipitation::Rain
+        );
+    }
+
+    /// The west neighbour keeps pieces, the north neighbour keeps features, the
+    /// east keeps neither and the south has no owner. Both axes cross zero.
+    #[test]
+    fn writes_follow_the_owners_stages() {
+        let center = ChunkPos::new(0, 0);
+        let mut clip = DecorationClip::default();
+        clip.restrict(
+            3,
+            VanillaStages {
+                structures: true,
+                ..Default::default()
+            },
+        );
+        clip.restrict(
+            1,
+            VanillaStages {
+                features: true,
+                ..Default::default()
+            },
+        );
+        clip.restrict(5, VanillaStages::default());
+        let allows = |x: i32, z: i32| {
+            [clip.features, clip.structures].map(|mask| keeps_write(mask, center, x >> 4, z >> 4))
+        };
+        assert_eq!(allows(-1, 0), [false, true]);
+        assert_eq!(allows(0, -1), [true, false]);
+        assert_eq!(allows(16, 0), [false, false]);
+        assert_eq!(allows(0, 16), [true, true]);
+        // A position outside the region must not alias a different row's slot.
+        assert_eq!(allows(32, -1), [true, true]);
     }
 }

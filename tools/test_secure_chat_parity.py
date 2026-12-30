@@ -14,7 +14,8 @@ player list, as vanilla's client does.
 Two servers, each run on vanilla then on Horizon:
 - offline mode (enforce-secure-profile is then off): signed chat with the
   last-seen window and the signature cache, unsigned chat beside it, /say,
-  /me and /msg with signed and unsigned arguments, a signed argument under
+  /me, /msg and /teammsg with signed and unsigned arguments, pack chat types,
+  a signed argument under
   the wrong name, a forged signature and the broken chain after it, and an
   acknowledgement past the window;
 - online mode with enforce-secure-profile: the status and the login packet
@@ -24,6 +25,7 @@ Two servers, each run on vanilla then on Horizon:
 Compared: every player's transcript, the status' `enforcesSecureChat`, and
 the servers' log lines about chat.
 """
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -34,15 +36,16 @@ import shutil
 import socket
 import subprocess
 import sys
-import time
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
-    from . import lab, oracle_harness as oh, test_rust_parity as base
+    from . import fast_bins, lab, oracle_harness as oh, test_rust_parity as base
     from .test_dedicated_server_parity import Server
 except ImportError:
+    import fast_bins
     import lab
     import oracle_harness as oh
     import test_rust_parity as base
@@ -158,21 +161,27 @@ def status(port):
     def packet(body):
         return lab.varint(len(body)) + body
 
+    def receive(s, size):
+        part = s.recv(size)
+        if not part:
+            raise ConnectionError('server closed during status response')
+        return part
+
     def read_varint(s):
         value = 0
         for i in range(5):
-            b = s.recv(1)[0]
+            b = receive(s, 1)[0]
             value |= (b & 0x7F) << (7 * i)
             if not b & 0x80:
                 return value
     with socket.create_connection(('127.0.0.1', port), timeout=10) as s:
         host = b'127.0.0.1'
-        s.sendall(packet(b'\x00' + lab.varint(777) + lab.varint(len(host)) + host + port.to_bytes(2, 'big') + b'\x01'))
+        s.sendall(packet(b'\x00' + lab.varint(lab.version_info()['protocol_version']) + lab.varint(len(host)) + host + port.to_bytes(2, 'big') + b'\x01'))
         s.sendall(packet(b'\x00'))
         length = read_varint(s)
         data = b''
         while len(data) < length:
-            data += s.recv(length - len(data))
+            data += receive(s, length - len(data))
     text = data[1:]
     n, shift, i = 0, 0, 0
     while True:
@@ -190,47 +199,160 @@ def status(port):
 CHAT_LINE = re.compile(r'^\[\d\d:\d\d:\d\d\] \[([^\]]+)\]: (.*(?:<\w+>|\[Not Secure\]|\[\w+\] |\* \w+ |secure chat|'
                        r'signable|Signed command|acknowledgement|profile key|chat session|expired chat|lost connection|'
                        r'Disconnecting).*)$')
+HORIZON_ONLY_CHAT_GUARD_WARNING = "Horizon's own filter moved to the chat_guard server mod"
 
 
 def chat_lines(lines):
     out = []
     for line in lines:
+        if HORIZON_ONLY_CHAT_GUARD_WARNING in line:
+            continue
         if m := CHAT_LINE.match(line):
+            # Horizon's startup notice that no chat_guard mod is installed matches CHAT_LINE
+            # only through its "[chat_filter] " wording; it is Horizon's own notice, not a
+            # chat log line vanilla has, so it is left out like the kicked-reason wording.
+            if "Horizon's own filter moved to the chat_guard" in m.group(2):
+                continue
             text = re.sub(r'/127\.0\.0\.1:\d+', '/127.0.0.1:_', m.group(2))
             out.append(f'[{m.group(1).rsplit("/", 1)[-1]}] {text}')
     return out
 
 
-def run_side(label, scenario, command, directory, client):
+def install_chat_types(directory):
+    """Override both team decorations and append a namespaced type after the
+    built-ins (the test client's play codec uses the vanilla holder order)."""
+    pack = directory / 'world/datapacks/chat'
+    pack.mkdir(parents=True)
+    (pack / 'pack.mcmeta').write_text(json.dumps({'pack': {
+        'description': 'Chat types', 'min_format': [121, 0], 'max_format': [121, 0]}}))
+    for namespace, name, key, params in [
+            ('minecraft', 'team_msg_command_incoming', 'chat.type.announcement', ['target', 'content']),
+            ('minecraft', 'team_msg_command_outgoing', 'chat.type.emote', ['sender', 'content']),
+            ('test', 'z_custom', 'chat.type.text', ['content', 'sender'])]:
+        path = pack / 'data' / namespace / 'chat_type' / f'{name}.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({
+            'chat': {'translation_key': key, 'parameters': params,
+                     'style': {'italic': True, 'color': 'gold', 'text': 'ignored', 'extra': ['ignored']}},
+            'narration': {'translation_key': 'chat.type.text.narrate', 'parameters': ['sender', 'content']}}))
+
+
+class CapturePair:
+    """Remember the first failure before killing either side or waiting for cleanup."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.children = []
+        self.stopped = threading.Event()
+        self.failure = None
+
+    def track(self, process):
+        with self.lock:
+            if self.stopped.is_set():
+                process.kill()
+            else:
+                self.children.append(process)
+
+    def cancel(self, error):
+        with self.lock:
+            if self.stopped.is_set():
+                return
+            self.failure = error
+            self.stopped.set()
+            for process in self.children:
+                if process.poll() is None:
+                    process.kill()
+
+
+def play_pair(play, sides):
+    pair = CapturePair()
+    # On Windows free_port cannot hold a claim between picking the port and binding it.
+    if os.name == 'nt':
+        try:
+            return {key: play(*key, pair) for key in sides}
+        except BaseException as error:
+            pair.cancel(error)
+            raise pair.failure from None
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            tasks = {pool.submit(play, *key, pair): key for key in sides}
+            return {tasks[task]: task.result() for task in as_completed(tasks)}
+        except BaseException as error:
+            pair.cancel(error)
+            raise pair.failure from None
+
+
+def require_running(server):
+    code = server.process.poll()
+    if code is not None:
+        raise AssertionError(f'{server.log_path}: server exited before shutdown ({code})')
+
+
+def stop_server(server):
+    # Server.stop also returns after killing a server whose graceful stop timed out.
+    server.stop()
+    if server.process.returncode:
+        raise AssertionError(f'{server.log_path}: server shutdown failed ({server.process.returncode})')
+
+
+def capture_client(label, scenario, directory, port, client, pair, server):
+    out = directory.parent / f'{label}-{scenario}.txt'
+    out.unlink(missing_ok=True)
+    client(port, scenario, out, pair, server)
+    # SecureChatClient exits successfully even when a scenario threw before Carol joined.
+    lines = out.read_text(encoding='utf-8').splitlines()
+    errors = [line for line in lines if line.startswith('error')]
+    if errors:
+        raise AssertionError(f'{label}-{scenario}: the client failed: {errors}')
+    return lines
+
+
+def run_side(label, scenario, command, directory, client, pair):
     port = lab.free_port()
     shutil.rmtree(directory, ignore_errors=True)
     directory.mkdir(parents=True)
     props = dict(PROPERTIES, **SCENARIOS[scenario], **{'server-port': str(port)})
     (directory / 'server.properties').write_text(''.join(f'{k}={v}\n' for k, v in props.items()))
     (directory / 'eula.txt').write_text('eula=true\n')
+    # Horizon's own filter is the chat_guard mod now; without it a Horizon server
+    # warns at start that nothing is filtered. Turn it (and the word list behind
+    # text_allowed) off, as the warning itself instructs, so the unrelated
+    # migration notice stays out of the compared chat logs. Vanilla ignores the file.
+    (directory / 'server.toml').write_text('[chat_filter]\nenabled = false\n')
     # Alice and Carol are operators (/say needs it), by their ids.
     ops = [{'uuid': dashed(player_id(name, scenario)), 'name': name, 'level': 4, 'bypassesPlayerLimit': False}
            for name in ('Alice', 'Carol')]
     (directory / 'ops.json').write_text(json.dumps(ops, indent=2))
+    if scenario == 'offline':
+        install_chat_types(directory)
     server = Server(command, directory, f'{label}-{scenario}')
     try:
+        pair.track(server.process)
         server.wait_for(r'Done \(', timeout=600)
+        if scenario == 'offline':
+            server.console('team add red')
+            server.console('team join red Alice')
+            server.console('team join red Bob')
+            server.wait_for(r'Bob.*red', timeout=30)
         # A server can drop a ping in its first moments (the network thread still starting): try again.
         for attempt in range(5):
             try:
                 enforces = status(port).get('enforcesSecureChat', False)
                 break
             except (OSError, IndexError):
-                if attempt == 4:
+                if attempt == 4 or pair.stopped.wait(2):
                     raise
-                time.sleep(2)
-        out = directory.parent / f'{label}-{scenario}.txt'
-        client(port, scenario, out)
+        lines = capture_client(label, scenario, directory, port, client, pair, server)
         # Carol leaves last: stopping before the server saw her go would log another reason.
         server.wait_for(r'Carol lost connection', timeout=30)
-        transcript = [f'status enforcesSecureChat {enforces}'] + out.read_text(encoding='utf-8').splitlines()
-    finally:
+        transcript = [f'status enforcesSecureChat {enforces}'] + lines
+        require_running(server)
+    except BaseException as error:
+        pair.cancel(error)
         server.stop()
+        raise
+    else:
+        stop_server(server)
     # A player the server disconnects (the transcript has the reason it sent, compared there) is logged as
     # "lost connection: <that reason>", or as "Disconnected" when vanilla's network thread closed the connection
     # before its disconnect(reason) ran: a race in vanilla, so the log's reason is left out for them.
@@ -241,11 +363,14 @@ def run_side(label, scenario, command, directory, client):
 
 
 def main():
-    lock, jars, libraries = base.verify_artifacts()
     build = lab.LOCAL / NAME
     build.mkdir(parents=True, exist_ok=True)
     report = build / 'report.json'
     report.unlink(missing_ok=True)
+    for scenario in SCENARIOS:
+        for label in ('vanilla', 'horizon'):
+            (build / f'{label}-{scenario}-all.txt').unlink(missing_ok=True)
+    lock, jars, libraries = base.verify_artifacts()
     classes = build / 'classes'
     shutil.rmtree(classes, ignore_errors=True)
     classes.mkdir()
@@ -254,7 +379,7 @@ def main():
     oh.run_logged(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-nowarn', '-sourcepath',
                    lab.ROOT / 'mods/horizon/src/test/java', '-cp', dependencies, '-d', classes, oracle],
                   build, 'compile-java')
-    oh.run_logged(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--bin', 'horizon-client'], build,
+    oh.run_logged(fast_bins.command('horizon-client'), build,
                   'compile-rust')
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
@@ -268,19 +393,48 @@ def main():
     servers = {
         'vanilla': ['java', '-Xmx2g', '-Duser.timezone=UTC', f'-Dminecraft.api.discovery.host={discovery}',
                     '-cp', dependencies, 'net.minecraft.server.Main', 'nogui'],
-        'horizon': [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui'],
+        'horizon': [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui'],
     }
 
-    def client(port, scenario, out):
-        oh.run_logged([*java, '127.0.0.1', port, build / 'services-private.der', out, scenario, services.url],
-                      build, out.stem, timeout=300)
+    def client(port, scenario, out, pair, server):
+        command = list(map(str, [*java, '127.0.0.1', port, build / 'services-private.der', out, scenario, services.url]))
+        # A live client must run directly. Killing a recording shim would orphan its JVM.
+        env = dict(os.environ, PARITY_JAVA_CACHE='0')
+        with (build / f'{out.stem}-client.log').open('w') as log, subprocess.Popen(
+                command, cwd=lab.ROOT, env=env, stdout=log, stderr=subprocess.STDOUT) as process:
+            pair.track(process)
+            try:
+                deadline = time.monotonic() + 300
+                while True:
+                    require_running(server)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, 300)
+                    try:
+                        code = process.wait(timeout=min(1, remaining))
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except BaseException as error:
+                pair.cancel(error)
+                raise
+            if code:
+                raise subprocess.CalledProcessError(code, command)
+
+    def play(label, scenario, pair):
+        return run_side(label, scenario, servers[label], build / f'{label}-{scenario}', client, pair)
 
     differences = []
     try:
+        # Only one online server may use the mock's join records at a time. Pair it
+        # with the other engine's offline run, keeping one server per engine.
+        runs = {}
+        for vanilla, horizon in [('offline', 'online'), ('online', 'offline')]:
+            runs.update(play_pair(play, [('vanilla', vanilla), ('horizon', horizon)]))
         for scenario in SCENARIOS:
             results = {}
-            for label, command in servers.items():
-                results[label] = run_side(label, scenario, command, build / f'{label}-{scenario}', client)
+            for label in servers:
+                results[label] = runs[label, scenario]
                 transcript, log = results[label]
                 (build / f'{label}-{scenario}-all.txt').write_text('\n'.join(transcript + ['--- log'] + log) + '\n',
                                                                    encoding='utf-8')
@@ -291,9 +445,6 @@ def main():
                         if l[:1] in '+-' and l[:3] not in ('+++', '---')]
                 if diff:
                     differences.append(f'{scenario} {part}:\n  ' + '\n  '.join(diff[:60]))
-            errors = [l for l in results['vanilla'][0] if l.startswith('error')]
-            if errors:
-                differences.append(f'{scenario}: the vanilla run failed: {errors}')
     finally:
         services.stop()
     if differences:
@@ -302,7 +453,8 @@ def main():
         schema=1, minecraft=lock['minecraft']['version'], platform=platform.platform(),
         java=subprocess.check_output(['java', '--version'], text=True).splitlines()[0],
         scope='Secure chat against vanilla\'s dedicated server: chat sessions validated against mock services keys, '
-              'signed chat with last seen and the signature cache, unsigned chat, /say /me /msg with signed and '
+              'signed chat with last seen and the signature cache, unsigned chat, pack chat types, '
+              '/say /me /msg /teammsg with signed and '
               'unsigned arguments, mismatched and forged signatures, the broken chain, a bad acknowledgement; '
               'enforce-secure-profile in online mode (status, login, refusals, a borrowed key); the chat log lines.'))
     print('secure chat: transcripts and chat log lines identical')

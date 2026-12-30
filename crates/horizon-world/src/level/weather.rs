@@ -1,7 +1,7 @@
 //! Biome weather queries for a live level: `ServerLevel.tickPrecipitation`'s
 //! inputs (`Biome.shouldFreeze`, `shouldSnow`, `getPrecipitationAt`) and
 //! `Level.isRainingAt`, from the biome temperatures of the worldgen bundle.
-use super::{Behaviours, LevelAccess, Precipitation, PrecipitationKind, vanilla_sea_level};
+use super::{Behaviours, LevelAccess, Precipitation, PrecipitationKind};
 use crate::{
     fluid::FluidKind,
     worldgen::biome_temperature::{BiomeTemperatureSettings, Precipitation as BiomePrecipitation},
@@ -9,7 +9,7 @@ use crate::{
 use horizon_core::{geometry::Direction, position::BlockPos};
 
 fn sea_level<L: LevelAccess + ?Sized>(level: &L) -> i32 {
-    vanilla_sea_level(level.level_key())
+    level.sea_level()
 }
 
 impl Behaviours {
@@ -18,7 +18,9 @@ impl Behaviours {
         level: &L,
         pos: BlockPos,
     ) -> Option<BiomeTemperatureSettings> {
-        let features = self.live_features()?;
+        let Some(features) = self.live_features() else {
+            return level.biome_temperature(pos);
+        };
         let biome = features.biome_id(level.biome_name(pos)?)?;
         features.biome_temperature(biome)
     }
@@ -27,22 +29,21 @@ impl Behaviours {
         settings: BiomeTemperatureSettings,
         pos: BlockPos,
         sea: i32,
+        snow_start_offset: Option<i32>,
     ) -> BiomePrecipitation {
-        if !settings.has_precipitation {
-            BiomePrecipitation::None
-        } else if settings.height_adjusted(pos, sea) < 0.15 {
-            BiomePrecipitation::Snow
-        } else {
-            BiomePrecipitation::Rain
-        }
+        settings.precipitation_at_with_snow_start_offset(pos, sea, snow_start_offset)
     }
-    /// `getHeightmapPos(MOTION_BLOCKING, pos)`, scanning down from the
-    /// world surface (air neither blocks motion nor holds a fluid).
+    /// `getHeightmapPos(MOTION_BLOCKING, pos)`: the sea level + 1 outside
+    /// -30000000 <= x, z < 30000000 (`Level.getHeight`), else scanning down
+    /// from the world surface (air neither blocks motion nor holds a fluid).
     pub fn motion_blocking_top<L: LevelAccess + ?Sized>(
         &self,
         level: &L,
         pos: BlockPos,
     ) -> BlockPos {
+        if !(pos.x >= -30000000 && pos.z >= -30000000 && pos.x < 30000000 && pos.z < 30000000) {
+            return BlockPos::new(pos.x, sea_level(level).wrapping_add(1), pos.z);
+        }
         let blocks = self.tag("minecraft:blocks_motion_in_heightmap");
         let top = level.world_surface(pos.x, pos.z).min(level.max_y());
         for y in (level.min_y()..top).rev() {
@@ -65,28 +66,31 @@ impl Behaviours {
         let below = BlockPos::new(top.x, top.y - 1, top.z);
         let settings = self.biome_settings(level, top)?;
         let sea = sea_level(level);
+        let snow_start_offset = level.tectonic_snow_start_offset();
         let inside = |p: BlockPos| p.y >= level.min_y() && p.y < level.max_y();
         // Biome.shouldFreeze(level, below, true)
-        let freezes_below = settings.height_adjusted(below, sea) < 0.15
-            && inside(below)
-            && level.block_light(below) < 10
-            && {
-                let state = level.block_state(below);
-                self.block(state) == self.named.water && self.fluid(state).is_source()
-            }
-            && [
-                Direction::West,
-                Direction::East,
-                Direction::North,
-                Direction::South,
-            ]
-            .into_iter()
-            .any(|d| {
-                let n = super::update::rel(below, d);
-                !self.is_water_fluid(self.fluid(level.block_state(n)).kind())
-            });
+        let freezes_below =
+            settings.height_adjusted_with_snow_start_offset(below, sea, snow_start_offset) < 0.15
+                && inside(below)
+                && level.block_light(below) < 10
+                && {
+                    let state = level.block_state(below);
+                    self.block(state) == self.named.water && self.fluid(state).is_source()
+                }
+                && [
+                    Direction::West,
+                    Direction::East,
+                    Direction::North,
+                    Direction::South,
+                ]
+                .into_iter()
+                .any(|d| {
+                    let n = super::update::rel(below, d);
+                    !self.is_water_fluid(self.fluid(level.block_state(n)).kind())
+                });
         // Biome.shouldSnow(level, top)
-        let snows_at_top = Self::precipitation_kind(settings, top, sea) == BiomePrecipitation::Snow
+        let snows_at_top = Self::precipitation_kind(settings, top, sea, snow_start_offset)
+            == BiomePrecipitation::Snow
             && inside(top)
             && level.block_light(top) < 10
             && {
@@ -94,7 +98,7 @@ impl Behaviours {
                 (self.is_air(state) || self.block(state) == self.named.snow)
                     && self.snow_survives(level, top)
             };
-        let kind = match Self::precipitation_kind(settings, below, sea) {
+        let kind = match Self::precipitation_kind(settings, below, sea, snow_start_offset) {
             BiomePrecipitation::None => PrecipitationKind::None,
             BiomePrecipitation::Rain => PrecipitationKind::Rain,
             BiomePrecipitation::Snow => PrecipitationKind::Snow,
@@ -128,7 +132,8 @@ impl Behaviours {
             return false;
         }
         self.biome_settings(level, pos).is_some_and(|s| {
-            Self::precipitation_kind(s, pos, sea_level(level)) == BiomePrecipitation::Rain
+            Self::precipitation_kind(s, pos, sea_level(level), level.tectonic_snow_start_offset())
+                == BiomePrecipitation::Rain
         })
     }
 }

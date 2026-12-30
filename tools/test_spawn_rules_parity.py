@@ -7,7 +7,9 @@ uniform light; Rust (spawn_rules_fixture) runs horizon_client::mobs::spawn_rules
 on the same column. Every mob type is tried on surfaces, caves, water, lava,
 the nether and the end, dangerous blocks, light levels, thunder, difficulty,
 biomes, slime chunks, nearby players and several spawn reasons; each case
-also prints the next draw of its random, pinning the number of draws.
+also prints the next draw of its random, pinning the number of draws. The
+`empty_spawn` cases instead print `NaturalSpawner.isValidEmptySpawnBlock`
+for the feet cell and the exported signal-source bit.
 """
 import argparse
 import json
@@ -62,6 +64,7 @@ SCENARIOS = {
     'snow-block': dict(b=dict(m1='minecraft:snow_block'), sky=15, darken=11, y=70, surface=70, biome='minecraft:snowy_plains'),
     'snow-layer': dict(b=dict(m1='minecraft:grass_block[snowy=true]', p0='minecraft:snow'), sky=15, y=70, surface=71, biome='minecraft:snowy_taiga'),
     'powder-snow-stray': dict(b=dict(m1='minecraft:snow_block', p1='minecraft:powder_snow', p2='minecraft:powder_snow'), sky=15, darken=11, y=90, surface=93, biome='minecraft:frozen_peaks'),
+    'ice-caves': dict(b=dict(m1='minecraft:stone'), sky=0, y=20, surface=80, biome='minecraft:ice_caves'),
     'sand-beach': dict(b=dict(m1='minecraft:sand'), sky=15, y=63, surface=64, biome='minecraft:beach'),
     'sand-desert': dict(b=dict(m1='minecraft:sand'), sky=15, darken=11, y=70, surface=70, biome='minecraft:desert'),
     'red-sand': dict(b=dict(m1='minecraft:red_sand'), sky=15, y=80, surface=80, biome='minecraft:badlands'),
@@ -176,6 +179,23 @@ def obstruction_cases(types):
     return cases
 
 
+def empty_spawn_cases():
+    """`NaturalSpawner.isValidEmptySpawnBlock` on the feet cell: signal
+    sources (a lit or unlit redstone torch, a lever) are refused however
+    harmless they look, while air and an ordinary torch are accepted and a
+    full block is not. Each case also prints the exported signal-source bit,
+    so dropping that line from the mob-data exporter fails here. A blaze
+    (fire-immune) and a zombie cover the species-specific dangerous check."""
+    cases = []
+    for mob in ('blaze', 'zombie'):
+        for block in ('minecraft:air', 'minecraft:torch', 'minecraft:redstone_torch',
+                      'minecraft:redstone_torch[lit=false]', 'minecraft:lever', 'minecraft:stone'):
+            # A case's name is its one token without `=`, so a block state's properties use `-`.
+            name = f'{mob}/empty-spawn/{block}'.replace('=', '-')
+            cases.append(f'{name} type=minecraft:{mob} mode=empty_spawn at0={block} y=64')
+    return cases
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--prepare', action='store_true')
@@ -196,6 +216,7 @@ def main():
     tested = base.source_hashes(sources)
     inputs = build / 'inputs.txt'
     cases = corpus(types)
+    cases += empty_spawn_cases()
     if not args.no_obstruction:
         cases += obstruction_cases(types)
     inputs.write_text(''.join(line + '\n' for line in cases), encoding='utf-8')

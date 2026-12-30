@@ -193,6 +193,10 @@ pub struct Settings {
     pub dynamic_area_y: f32,
     /// Scales every control without changing the saved sizes (0.5-2).
     pub button_scale: f32,
+    /// The touch marker's diameter in GUI pixels (16-64).
+    pub circle_size: f32,
+    /// Buttons the player added (at most 32).
+    pub custom_buttons: Vec<super::CustomButton>,
 }
 
 impl Default for Settings {
@@ -239,6 +243,8 @@ impl Default for Settings {
             dynamic_area_x: 0.25,
             dynamic_area_y: 1.0,
             button_scale: 1.0,
+            circle_size: 32.0,
+            custom_buttons: Vec::new(),
         }
     }
 }
@@ -274,6 +280,12 @@ impl Settings {
         for p in self.layouts.iter_mut().flatten() {
             p.sanitize();
         }
+        self.custom_buttons.truncate(32);
+        self.custom_buttons
+            .retain(|b| super::CustomButton::valid_token(&b.key));
+        for p in self.custom_buttons.iter_mut().flat_map(|b| &mut b.layouts) {
+            p.sanitize();
+        }
         for v in [
             &mut self.sensitivity,
             &mut self.sensitivity_horizontal,
@@ -282,6 +294,7 @@ impl Settings {
             *v = finite_or(*v, 1.0).clamp(0.1, 3.0);
         }
         self.button_scale = finite_or(self.button_scale, 1.0).clamp(0.5, 2.0);
+        self.circle_size = finite_or(self.circle_size, 32.0).clamp(16.0, 64.0);
         self.dynamic_area_x = finite_or(self.dynamic_area_x, 0.25).clamp(0.0, 1.0);
         self.dynamic_area_y = finite_or(self.dynamic_area_y, 1.0).clamp(0.0, 1.0);
     }
@@ -328,6 +341,17 @@ impl Settings {
     }
 }
 
+/// Whether a finger at `point` starts the joystick resting at `home`: on it, or within `width` of
+/// the screen's edge on its side.
+pub fn starts_joystick(home: Placement, aspect: f32, width: f32, point: [f32; 2]) -> bool {
+    let on_its_side = if home.center[0] < 0.5 {
+        point[0] < width
+    } else {
+        point[0] > 1.0 - width
+    };
+    on_its_side || contains(home.rect(aspect), point)
+}
+
 /// Whether `p` lies in the rectangle `[x, y, w, h]` (edges included).
 pub fn contains([x, y, w, h]: [f32; 4], p: [f32; 2]) -> bool {
     (x..=x + w).contains(&p[0]) && (y..=y + h).contains(&p[1])
@@ -340,6 +364,24 @@ fn finite_or(value: f32, fallback: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_touch_on_the_drawn_joystick_moves_on_either_side() {
+        let aspect = 16.0 / 9.0;
+        let starts =
+            |s: &Settings, point| starts_joystick(s.placement(Control::Move), aspect, 0.4, point);
+        let mut s = Settings::default();
+        assert!(starts(&s, [0.13, 0.76]));
+        assert!(!starts(&s, [0.87, 0.76]));
+        s.left_handed = true;
+        assert!(starts(&s, [0.87, 0.76]));
+        assert!(!starts(&s, [0.13, 0.76]));
+        // Moved to the middle, past the strip along the edge.
+        s.left_handed = false;
+        let slot = s.slot(Control::Move);
+        s.layouts[s.mode.index()][slot].center = [0.48, 0.76];
+        assert!(starts(&s, [0.48, 0.76]));
+    }
 
     fn temp_file(name: &str) -> std::path::PathBuf {
         std::env::temp_dir().join(format!("horizon-touch-{name}-{}.json", std::process::id()))
@@ -472,6 +514,17 @@ mod tests {
         s.button_scale = 9.0;
         s.sanitize();
         assert_eq!(s.button_scale, 2.0);
+    }
+
+    #[test]
+    fn the_marker_size_defaults_and_stays_in_range() {
+        let mut s: Settings = serde_json::from_str(r#"{"mode":"tap"}"#).unwrap();
+        assert_eq!(s.circle_size, 32.0);
+        for (bad, fixed) in [(f32::NAN, 32.0), (1.0, 16.0), (500.0, 64.0)] {
+            s.circle_size = bad;
+            s.sanitize();
+            assert_eq!(s.circle_size, fixed);
+        }
     }
 
     #[test]

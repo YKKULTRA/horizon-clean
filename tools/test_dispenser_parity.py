@@ -12,17 +12,19 @@ sounds, game events and the level random. Motion drawn from an entity's own
 unseeded random (vanilla marks it "~") is compared within its spread.
 """
 import json
+import math
 import os
 import random
 import subprocess
 import tempfile
 from pathlib import Path
 try:
-    from . import block_update_harness as h, lab, test_rust_parity as base
+    from . import block_update_harness as h, fast_bins, lab, test_rust_parity as base
     from .integration_env import run_game
 except ImportError:
     from integration_env import run_game
     import block_update_harness as h
+    import fast_bins
     import lab
     import test_rust_parity as base
 
@@ -48,7 +50,7 @@ ITEMS = {
     'drop': [plain('stone', 5), plain('diamond'), plain('stick', 64), plain('oak_sapling', 3), plain('redstone', 2), plain('lead'),
              plain('wheat_seeds', 7)],
     'projectile': [plain('arrow', 3), potion('tipped_arrow', 'poison'), plain('spectral_arrow'), plain('egg', 2), plain('blue_egg'),
-                   plain('brown_egg'), plain('snowball', 4), plain('experience_bottle'), potion('splash_potion', 'healing'),
+                   plain('brown_egg'), plain('snowball', 4), plain('ice_ball', 4), plain('experience_bottle'), potion('splash_potion', 'healing'),
                    potion('lingering_potion', 'swiftness'), plain('firework_rocket', 2), plain('fire_charge', 2), plain('wind_charge', 3)],
     'bucket': [plain('water_bucket'), plain('lava_bucket'), plain('powder_snow_bucket'), plain('salmon_bucket'), plain('cod_bucket'),
                plain('pufferfish_bucket'), plain('tropical_fish_bucket'), plain('axolotl_bucket'), plain('tadpole_bucket'),
@@ -277,6 +279,23 @@ def vehicle_cases(states, seed, only):
         yield case
 
 
+def vehicle_item_cases(states, only):
+    """Boat and minecart items whose `entity_data` names another vehicle of their kind, one of the other kind, or was
+    removed (#28183): `TypedEntityData.getType` is what `PlaceBoatDispenseBehavior` and
+    `AbstractMinecart.createMinecart` make, and `drop_item` follows when that is nothing of theirs."""
+    for item, front, kinds in [('oak_boat', 'water', ['oak_boat', 'cherry_boat', 'oak_chest_boat', 'bamboo_raft', 'minecart', '']),
+                               ('minecart', 'rail', ['minecart', 'tnt_minecart', 'chest_minecart', 'spawner_minecart', 'oak_boat', ''])]:
+        if only and only not in 'minecraft:' + item:
+            continue
+        for facing in DIRECTIONS:
+            for kind in kinds:
+                patch = '"minecraft:entity_data":{id:"minecraft:%s"}' % kind if kind else '"!minecraft:entity_data":{}'
+                yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0],
+                           cells=[[0, 0, 0, states.get('dispenser', facing=facing, triggered='false')],
+                                  [*STEP[facing], states.get(front)]],
+                           items=[[0, 0, 0, 0, '{id:"minecraft:%s",count:1,components:{%s}}' % (item, patch)]])
+
+
 def egg_and_pickup_cases(states, only):
     if not only or only in 'minecraft:pig_spawn_egg':
         for facing in DIRECTIONS:
@@ -284,7 +303,7 @@ def egg_and_pickup_cases(states, only):
             for patch, spawned, count in [(None, 'pig', 2), ('"minecraft:entity_data":{id:"minecraft:cow"}', 'cow', 2),
                                           ('"minecraft:entity_data":{id:"minecraft:sheep"}', 'sheep', 2),
                                           ('"minecraft:entity_data":{id:"cow"}', 'cow', 1),
-                                          ('"!minecraft:entity_data":{}', None, 2)]:
+                                          ('"!minecraft:entity_data":{}', '', 2)]:
                 item = plain('pig_spawn_egg', count) if patch is None else (
                     '{id:"minecraft:pig_spawn_egg",count:%d,components:{%s}}' % (count, patch))
                 cells = [[0, 0, 0, states.get('dispenser', facing=facing, triggered='false')]]
@@ -292,7 +311,18 @@ def egg_and_pickup_cases(states, only):
                     cells.append([dx, dy - 1, dz, states.get('stone')])
                 yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0], cells=cells,
                            items=[[0, 0, 0, 0, item]],
-                           expected_spawn=['minecraft:' + spawned] if spawned else ['minecraft:item'])
+                           # 26.4: spawn_mob fails on a null type; nothing spawns or drops.
+                           expected_spawn=['minecraft:' + spawned] if spawned else [])
+    if not only or only in 'minecraft:villager_spawn_egg minecraft:zombie_villager_spawn_egg':
+        # Villager.applyImplicitComponent(VILLAGER_VARIANT): the egg's type
+        # replaces the plains biome's, printed as `type=` on the `N` line.
+        for egg, variant in [('villager', 'snow'), ('zombie_villager', 'desert')]:
+            item = '{id:"minecraft:%s_spawn_egg",count:1,components:{"minecraft:villager/variant":"minecraft:%s"}}' % (
+                egg, variant)
+            yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0],
+                       cells=[[0, 0, 0, states.get('dispenser', facing='north', triggered='false')],
+                              [0, -1, -1, states.get('stone')]],
+                       items=[[0, 0, 0, 0, item]])
     if not only or only in 'minecraft:shears mooshroom_pickup':
         for kind, brown in [('mooshroom', False), ('mooshroom', True), ('sheep', False)]:
             for baby in (False, True):
@@ -307,6 +337,21 @@ def egg_and_pickup_cases(states, only):
                            expected_pickups=0 if baby else (5 if kind == 'mooshroom' else -1),
                            expected_pickup_delay=0 if kind == 'mooshroom' else 10,
                            entities=[entity])
+
+
+def sulfur_swallow_cases(states, only):
+    """Every sulfur-cube swallow posts one `minecraft:unequip` game event
+    (recorded as a `G` line on both sides and compared): an empty-bodied
+    cube's first swallow and a swallow replacing a body it already held."""
+    if only and only not in 'minecraft:stone minecraft:slime_block sulfur_cube':
+        return
+    for body in (None, plain('slime_block')):
+        entity = {'type': 'minecraft:sulfur_cube', 'pos': [0.5, 0.0, -0.5], 'yaw': 0.0}
+        if body is not None:
+            entity['equip'] = {'body': body}
+        yield dict(seed=1, time=0, mode='dispense', pos=[0, 0, 0],
+                   cells=[[0, 0, 0, states.get('dispenser', facing='north', triggered='false')]],
+                   items=[[0, 0, 0, 0, plain('stone')]], entities=[entity])
 
 
 def cases(facts, count, seed, only):
@@ -359,8 +404,15 @@ def cases(facts, count, seed, only):
             case.pop('thundering', None)
             yield case
     yield from vehicle_cases(states, seed, only)
+    yield from vehicle_item_cases(states, only)
     yield from egg_and_pickup_cases(states, only)
+    yield from sulfur_swallow_cases(states, only)
     kinds = list(ITEMS)
+    if not only:
+        yield {'seed': 42, 'mode': 'dispense', 'pos': [0, 0, 0],
+               'cells': [[0, 0, 0, states.get('dropper', facing='east', triggered='false')]],
+               'items': [[0, 0, 0, 0, plain('stone', 3)]],
+               'entities': [{'type': 'minecraft:chest_minecart', 'pos': [1.5, 0.0, 0.5]}]}
     for n in range(count):
         kind = kinds[n % len(kinds)]
         item = item_choice(rng, kind)
@@ -494,11 +546,17 @@ def numbers_close(java, rust):
     for x, y in zip(a, b):
         if x.startswith('~'):
             try:
-                # An item's own motion spans 0.2 per axis, and a shearing
-                # sheep pushes each wool with its own random by up to 0.1 more.
-                if abs(float(x[1:]) - float(y)) > 0.4:
-                    return False
+                bound, value = float(x[1:]), float(y)
             except ValueError:
+                return False
+            # A non-finite bound (e.g. "nan" from the oracle) or value must
+            # never fall through: IEEE comparisons with NaN are always false,
+            # which would make every value match. Fail closed instead.
+            if not (math.isfinite(bound) and math.isfinite(value)):
+                return False
+            # An item's own motion spans 0.2 per axis, and a shearing
+            # sheep pushes each wool with its own random by up to 0.1 more.
+            if abs(bound - value) > 0.4:
                 return False
         elif x != y:
             return False
@@ -544,7 +602,7 @@ def main():
          '-cp', dependencies, '-d', str(classes), str(java_root / 'dev/horizonlab/parity/VanillaDispenserOracle.java')])
     run(['java', '-Xmx3G', '-cp', str(classes) + os.pathsep + dependencies, 'dev.horizonlab.parity.VanillaDispenserOracle',
          str(resources), str(work / 'cases.jsonl'), str(work / 'native.txt')])
-    run(['cargo', 'build', '-q', '--profile', 'fast', '-p', 'horizon-client', '--bin', 'horizon-client'], cwd=lab.ROOT,
+    run([*fast_bins.command('horizon-client'), '-q'], cwd=lab.ROOT,
         env={**os.environ, 'CARGO_BUILD_JOBS': os.environ.get('CARGO_BUILD_JOBS', '3')})
     executable = lab.cargo_target() / ('fast/horizon-client.exe' if os.name == 'nt' else 'fast/horizon-client')
     with tempfile.TemporaryDirectory(prefix='game-', dir=work) as game_dir:

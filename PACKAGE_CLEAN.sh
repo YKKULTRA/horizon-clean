@@ -12,11 +12,15 @@ cp launcher/target/release/horizon-launcher "$out/"
 for bin in horizon-client horizon-ctl horizon-prepare horizon-server; do
     cp "target/fast/$bin" "$out/game-build/"
 done
+if [[ -f target/fast/horizon-wasm-std.wasm ]]; then
+    cp target/fast/horizon-wasm-std.wasm "$out/game-build/"
+fi
 # Same original preparer sources shipped by upstream's xtask, without Mojang files.
 cp -a tools "$out/game-build/"
 cp -a crates/horizon-prepare "$out/game-build/crates/"
 cp -a mods/horizon/src/test/java "$out/game-build/mods/horizon/src/test/"
 cp research-lock.json LICENSE THIRD_PARTY_NOTICES.md "$out/game-build/"
+cp -a LICENSES "$out/game-build/"
 cp FORK.md "$out/README.md"
 base="$(sed -n 's/^upstream_commit=//p' CLEAN_VERSION)"
 printf 'Source base: %s; clean fork %s\n' "$base" "$(git rev-parse HEAD)" > "$out/game-build/.installed"

@@ -63,6 +63,9 @@ def properties_cases():
     yield 'props-pack-bad', b'resource-pack=https://example.com/a.zip\nresource-pack-id=not-a-uuid\n'
     yield 'props-pack-noid', b'resource-pack=https://example.com/b.zip\nresource-pack-sha1=bad\nresource-pack-prompt=[1,\n'
     yield 'props-pack-prompt-string', b'resource-pack=x\nresource-pack-prompt="hi"\n'
+    yield 'props-pack-prompt-number', b'resource-pack=x\nresource-pack-prompt=42\n'
+    yield 'props-pack-prompt-bool', b'resource-pack=x\nresource-pack-prompt=true\n'
+    yield 'props-pack-prompt-mixed-array', b'resource-pack=x\nresource-pack-prompt=[1,"hi"]\n'
     yield 'props-seeds-number', b'level-seed=-12345\n'
     yield 'props-seeds-text', b'level-seed=  Minecraft  \n'
     yield 'props-seeds-blank', b'level-seed=   \n'
@@ -98,6 +101,12 @@ def list_cases():
     yield 'lists-empty-files', {'ops.json': '', 'whitelist.json': '[]', 'banned-players.json': '  \n',
                                 'banned-ips.json': '[]'}
     yield 'lists-bad-json', {'ops.json': '{"not":"an array"}', 'whitelist.json': '[1,2]'}
+    yield 'lists-trailing-data', {
+        'ops.json': ops + ' []',
+        'whitelist.json': '[{"uuid":"%s","name":"Alex"}] // comment' % U1,
+        'banned-players.json': '[]{}',
+        'banned-ips.json': '[{"ip":"192.0.2.9","created":"2025-06-07 08:09:10 +0000"}] \r\n\t',
+    }
     names = ['Alex', 'Steve', 'Notch', 'jeb_', 'Dinnerbone', 'Grumm', 'Ä', 'player_%d']
     actions = []
     import uuid as _uuid

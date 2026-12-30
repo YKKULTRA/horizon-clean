@@ -28,11 +28,15 @@ Checks:
          moves by its own rules and sends no keys, is flagged and sent back.
 - combat: no server.toml (the anticheat's defaults: `combat` acts), survival: a bot attacking a player
          twice a second and swinging each time, as vanilla's client does, is never flagged and its hits
-         land; one that doesn't swing, and one that attacks two players in the same tick, are flagged,
-         their attacks dropped, and kicked.
-- combat-restart: a player's kicks are kept across a restart (`anticheat-strikes.json`): a bot attacking
-         without swinging is kicked once (1 of 2 before a ban), the server stops and starts again on the same
-         folder, and the same bot, back and cheating again, is banned.
+         land; one that doesn't swing, and one that attacks two players in the same tick, are flagged and
+         their attacks dropped (no auto-kick or auto-ban).
+- moderator-flow: `[anticheat.export] enabled = true`, survival: a no-swing bot creates a case, and
+         `/anticheat status`, `/anticheat cases`, `/anticheat case 1`, `/anticheat label 1 cheat` and JSONL
+         export succeed end-to-end.
+- reach-clicks: no server.toml, survival: a bot attacking a player from 6 blocks away is flagged by `reach`
+         and one swinging 13 times a second without a hand's drift by `autoclicker`; both only log by default,
+         so nobody is restricted or kicked. A bot attacking the same standing player from 2 blocks away and one
+         clicking as often with a hand's drift are never flagged.
 - prediction-vanilla (only with --check): the same with the real vanilla 26.3 client (tools/vanilla_client.py, from the owner's
          own files; on macOS from the logged-in screen session, even a locked one), its keys pressed by
          VanillaMover (mods/horizon/src/test/java): it walks, sprint-jumps, strafes and sneaks, with Speed
@@ -42,21 +46,22 @@ Checks:
 
 Each server runs in a fresh folder with fresh HORIZON_HOME and XDG folders (lab.game_env), on a free port,
 in a flat world (creative unless the check says otherwise: the bots fly). Build first:
-    cargo build --profile fast -p horizon-client -p horizon-client-lib --bin horizon-client --bin horizon-ctl
+    cargo build --profile fast -p horizon-game -p horizon-client-lib --bin horizon-client -p horizon-ctl --bin horizon-ctl
     cargo build --profile fast -p horizon-bots
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
 import queue
 import random
+import re
 import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -83,10 +88,13 @@ PROPERTIES = {
 ON = '''[anticheat]
 enabled = true
 [anticheat.timer]
-setback = 2
-alert = 5
-kick = 20
+mode = "flag_and_temporary_restriction"
+restrict = 2
+alert = 3
+min_samples = 1
 [anticheat.prediction]
+enabled = false
+[anticheat.blatant]
 enabled = false
 '''
 OFF = '[anticheat]\nenabled = false\n'
@@ -94,6 +102,11 @@ OFF = '[anticheat]\nenabled = false\n'
 
 class Failed(Exception):
     pass
+
+
+def player_lines(log, name, check):
+    """The lines of the flag log where player `name` failed `check`, in order: `[time] name failed check (VL ...): ...`."""
+    return [line for line in log.splitlines() if f'] {name} failed {check} (' in line]
 
 
 def start(bins, folder, anticheat, out, name, **extra):
@@ -139,12 +152,12 @@ def check_log_off(bins, scratch, out, seconds):
         server.stop()
     if (folder / 'logs/anticheat.log').exists():
         raise Failed(f'log-off: a flag log was written:\n{(folder / "logs/anticheat.log").read_text()}')
-    if 'disconnected' not in (cheater['error'] or ''):
-        raise Failed(f'log-off: the no-swing bot was not kicked ({cheater["error"]})')
-    told = [l for l in server.since(0) if f'[Anticheat] {cheater["name"]} failed combat' in l and 'kicked' in l]
+    if cheater['error']:
+        raise Failed(f'log-off: the no-swing bot was unexpectedly kicked ({cheater["error"]})')
+    told = [l for l in server.since(0) if f'[Anticheat] {cheater["name"]} failed combat' in l]
     if not told:
-        raise Failed('log-off: the console was not told of the kick')
-    print(f'log-off: no flag log written; the no-swing bot was still kicked and the console told ({told[0].strip()})')
+        raise Failed('log-off: the console was not told of the combat alert')
+    print(f'log-off: no flag log written; no-swing bot restricted without kick and console alerted ({told[0].strip()})')
 
 
 def run_pair(bins, folder, out, name, anticheat, seconds):
@@ -217,8 +230,8 @@ def check_off_acting(bins, scratch, out, seconds):
     if min(attacks.values()) < 10:
         raise Failed(f'off: the cheating bots attacked too little to show anything: {attacks}')
     health = {bot['name']: bot['health'] for bot in runs['Target']['per_bot']}
-    # Nothing drops their attacks: the target both cheaters hit loses most of its health.
-    if not health['OffTarget0'] < 10:
+    # Nothing drops their attacks: at least one target loses most of its health (OffTarget0 may die and respawn at 20.0).
+    if not any(h < 10 for h in health.values()):
         raise Failed(f'off: the cheaters\' hits were dropped, the targets ended with {health} health')
     print(f'off: survival: the no-swing, two-target and no-fall bots are never flagged, kicked '
           f'or banned, and their hits land ({attacks} attacks; health left {health})')
@@ -242,10 +255,10 @@ def check_timer(bins, scratch, out, seconds):
         raise Failed('timer: the 1.5x bot was never sent back')
     if not any(f'[Anticheat] {cheater["name"]} failed timer' in l for l in lines):
         raise Failed('timer: no alert on the console')
-    if 'kicked' not in log or 'disconnected' not in (cheater['error'] or ''):
-        raise Failed(f'timer: the 1.5x bot was not kicked ({cheater["error"]})')
-    print(f'timer: 1.5x bot flagged {flags} times, sent back {cheater["pulled_back"]} times, alerted and '
-          f'kicked; {legit["joined"]} legit bots never flagged')
+    if cheater['error']:
+        raise Failed(f'timer: the 1.5x bot was unexpectedly kicked ({cheater["error"]})')
+    print(f'timer: 1.5x bot flagged {flags} times, sent back {cheater["pulled_back"]} times, alerted (no kick); '
+          f'{legit["joined"]} legit bots never flagged')
 
 
 def check_ground(bins, scratch, out, seconds):
@@ -284,22 +297,18 @@ def check_ground(bins, scratch, out, seconds):
         flags = log.count(f'{cheater["name"]} failed ground')
         if flags < 3 or f'claims the ground {where}' not in log:
             raise Failed(f'ground: {cheater["name"]} was flagged {flags} times ({where}):\n{log}')
-        if 'disconnected' not in (cheater['error'] or ''):
-            raise Failed(f'ground: {cheater["name"]} was not kicked ({cheater["error"]})')
-        # The defaults act: the first kick warns of the ban the second brings.
-        if f'{cheater["name"]} failed ground' not in log or 'kicked (1 of 2 before a ban)' not in log:
-            raise Failed(f'ground: {cheater["name"]}: no kick with its ban count in the log:\n{log}')
+        if cheater['error']:
+            raise Failed(f'ground: {cheater["name"]} was unexpectedly dropped ({cheater["error"]})')
     if 'sent back' in log:
         raise Failed(f'ground: a player was sent back (ground only drops the claim):\n{log}')
     if 'claim dropped' not in log:
         raise Failed(f'ground: no claim dropped in the log:\n{log}')
     console = (out / 'ground-server.log').read_text()
     if 'floating too long' in console:
-        raise Failed('ground: vanilla\'s floating kick ended a dropped claim (only the anticheat kicks):\n'
+        raise Failed('ground: vanilla\'s floating kick ended a dropped claim:\n'
                      + '\n'.join(l for l in console.splitlines() if 'floating' in l))
     walkers = runs['Walk']['joined'] + runs['Stand']['joined']
-    print(f'ground: the no-fall and jesus bots are flagged, their claims dropped (never sent back), and kicked by the '
-          f'anticheat (1 of 2 before a ban), never by the floating kick; {walkers} bots on the ground never flagged')
+    print(f'ground: the no-fall and jesus bots are flagged and their claims dropped (no auto-kick/ban); {walkers} bots on the ground never flagged')
 
 
 class Jitter:
@@ -616,7 +625,7 @@ def check_prediction(bins, scratch, out, seconds, name='prediction', play=None):
     # The other checks stay out of it: this one is about the prediction alone, with the thresholds it gets
     # once trusted (it logs only by default).
     toml = ('[anticheat]\nenabled = true\n[anticheat.timer]\nenabled = false\n[anticheat.ground]\nenabled = false\n'
-            '[anticheat.prediction]\nsetback = 5\nalert = 15\nkick = 60\n')
+            '[anticheat.prediction]\nmode = "flag_and_temporary_restriction"\nrestrict = 5\nalert = 15\nmin_samples = 1\n')
     server, port = start(bins, folder, toml, out, name, gamemode='survival', difficulty='peaceful')
     from lan_e2e import Game  # noqa: E402 (only this check drives a client)
     game = Game('client', bins / f'horizon-ctl{EXE}', lab.RESOURCES.resolve())
@@ -763,7 +772,7 @@ def vanilla_play(keys, console):
 def check_prediction_vanilla(bins, scratch, out, seconds):
     folder = scratch / 'prediction-vanilla'
     toml = ('[anticheat]\nenabled = true\n[anticheat.timer]\nenabled = false\n[anticheat.ground]\nenabled = false\n'
-            '[anticheat.prediction]\nsetback = 5\nalert = 15\nkick = 60\n')
+            '[anticheat.prediction]\nmode = "flag_and_temporary_restriction"\nrestrict = 5\nalert = 15\nmin_samples = 1\n')
     server, port = start(bins, folder, toml, out, 'prediction-vanilla', gamemode='survival', difficulty='peaceful')
     relay = Jitter(port)
     client = None
@@ -801,11 +810,15 @@ def check_prediction_vanilla(bins, scratch, out, seconds):
 
 
 
+def attacks_were_blocked(health, respawns, targets):
+    """None of `targets` lost most of its health or died: a respawn comes with full health."""
+    return all(health[name] > 10 and respawns[name] == 0 for name in targets)
+
+
 def check_combat(bins, scratch, out, seconds):
     folder = scratch / 'combat'
     server, port = start(bins, folder, None, out, 'combat', gamemode='survival', difficulty='peaceful')
     try:
-        # Everyone spawns on one spot, within reach of the others, and a hit's damage stays.
         server.console('gamerule respawn_radius 0')
         server.console('gamerule natural_health_regeneration false')
         with ThreadPoolExecutor(4) as pool:
@@ -819,22 +832,14 @@ def check_combat(bins, scratch, out, seconds):
                                     '--attack', 'Target1,Target2'),
             }
             runs = {k: v.result() for k, v in runs.items()}
-            # Kicked once, the cheaters come back and cheat again: that kick bans (ban_after = 2), and
-            # then the server refuses them.
-            again = {
-                'NoSwing': pool.submit(bots, bins, port, out, 'NoSwing', 1, 'stand', seconds,
-                                       '--attack', 'Target1', '--no-swing'),
-                'Aura': pool.submit(bots, bins, port, out, 'Aura', 1, 'stand', seconds,
-                                    '--attack', 'Target1,Target2'),
-            }
-            again = {k: v.result() for k, v in again.items()}
-            refused = bots(bins, port, out, 'NoSwing', 1, 'stand', 5)
             runs['Target'] = targets.result()
     finally:
         server.stop()
-    bans = json.loads((folder / 'banned-players.json').read_text())
+    bans_file = folder / 'banned-players.json'
+    bans = json.loads(bans_file.read_text()) if bans_file.exists() else []
+    if bans:
+        raise Failed(f'combat: anticheat must never auto-ban: {bans}')
     log = folder / 'logs/anticheat.log'
-    # The other checks only log by default, and the bots move by their own rules.
     log = '\n'.join(l for l in (log.read_text() if log.exists() else '').splitlines() if 'failed combat' in l)
     fair = runs['Fair']['per_bot'][0]
     if fair['attacks'] < 10:
@@ -843,78 +848,141 @@ def check_combat(bins, scratch, out, seconds):
         if bot['name'] in log:
             raise Failed(f'combat: legit {bot["name"]} was flagged:\n{log}')
     health = {bot['name']: bot['health'] for bot in runs['Target']['per_bot']}
-    # The fair bot's hits land; the cheaters' land only until their level reaches `setback`.
-    if not health['Target0'] < 10 < min(health['Target1'], health['Target2']):
-        raise Failed(f'combat: the targets ended with {health} health')
+    respawns = {bot['name']: bot['respawns'] for bot in runs['Target']['per_bot']}
+    fair_landed = health['Target0'] < 10 or respawns['Target0'] > 0
+    cheaters_blocked = attacks_were_blocked(health, respawns, ('Target1', 'Target2'))
+    if not (fair_landed and cheaters_blocked):
+        raise Failed(f'combat: the targets ended with {health} health (respawns={respawns})')
     for name, what in (('NoSwing', 'attacked without swinging'), ('Aura', 'in one tick')):
         cheater = runs[name]['per_bot'][0]
         flags = [l for l in log.splitlines() if f'{cheater["name"]} failed combat' in l]
         if len(flags) < 3 or not all(what in l for l in flags):
             raise Failed(f'combat: {cheater["name"]} was flagged {len(flags)} times ({what}):\n{log}')
-        if not any('attacks dropped' in l for l in flags):
-            raise Failed(f'combat: {cheater["name"]}\'s attacks were never dropped:\n{log}')
-        if 'disconnected' not in (cheater['error'] or ''):
-            raise Failed(f'combat: {cheater["name"]} was not kicked ({cheater["error"]})')
-    banned = {b['name']: b for b in bans}
-    for name in ('NoSwing', 'Aura'):
-        cheater = again[name]['per_bot'][0]
-        ban = banned.get(cheater['name'])
-        if not ban or ban.get('reason') != 'Horizon anticheat: combat' or ban.get('source') != 'Horizon anticheat':
-            raise Failed(f'combat: {cheater["name"]} came back, cheated again and was not banned: {bans}')
-        if 'disconnected' not in (cheater['error'] or ''):
-            raise Failed(f'combat: banned {cheater["name"]} was not sent away ({cheater["error"]})')
-    if len(banned) != 2:
-        raise Failed(f'combat: only the two cheaters are banned: {bans}')
-    if 'banned' not in (refused['per_bot'][0]['error'] or '').lower():
-        raise Failed(f'combat: banned NoSwing logged in again ({refused["per_bot"][0]["error"]})')
-    lines = (folder / 'logs/anticheat.log').read_text()
-    if not all(f'{n}0 failed combat' in lines and 'kicked (1 of 2 before a ban)' in lines and ', banned' in lines
-               for n in ('NoSwing', 'Aura')):
-        raise Failed(f'combat: the log doesn\'t show the kick before the ban:\n{lines}')
-    print(f'combat: the no-swing and two-target bots are flagged, their attacks dropped, and kicked; back, they '
-          f'cheat again and are banned, then refused; the fair bot attacked {fair["attacks"]} times, never '
-          f'flagged; health left: {health}')
+        if not any('attacks restricted' in l for l in flags):
+            raise Failed(f'combat: {cheater["name"]}\'s attacks were never restricted:\n{log}')
+        if cheater['error']:
+            raise Failed(f'combat: {cheater["name"]} was unexpectedly kicked ({cheater["error"]})')
+    print(f'combat: no-swing and two-target bots flagged and attacks restricted (no auto-kick/ban); '
+          f'fair bot attacked {fair["attacks"]} times, never flagged; health left: {health}')
 
 
-def check_combat_restart(bins, scratch, out, seconds):
-    """docs/anticheat.md: a check's kicks are counted "across sessions and restarts". The first kick of a
-    no-swing bot is saved in `anticheat-strikes.json`; after a restart on the same folder, the next one bans."""
-    folder = scratch / 'combat-restart'
-    rounds = []
-    for run in ('first', 'second'):
-        server, port = start(bins, folder, None, out, f'combat-restart-{run}', gamemode='survival',
-                             difficulty='peaceful')
-        try:
-            server.console('gamerule respawn_radius 0')
-            with ThreadPoolExecutor(2) as pool:
-                target = pool.submit(bots, bins, port, out, 'RTarget', 1, 'stand', seconds + 10)
-                server.wait_for('RTarget0 joined the game', 120)
-                cheater = bots(bins, port, out, 'RNoSwing', 1, 'stand', seconds, '--attack',
-                               'RTarget0', '--no-swing')['per_bot'][0]
-                target.result()
-        finally:
-            server.stop()
-        strikes = folder / 'anticheat-strikes.json'
-        rounds.append((cheater, json.loads(strikes.read_text()) if strikes.exists() else None))
-    log = (folder / 'logs/anticheat.log').read_text()
-    (first, after_first), (second, after_second) = rounds
-    if 'disconnected' not in (first['error'] or ''):
-        raise Failed(f'combat-restart: the no-swing bot was not kicked the first time ({first["error"]})')
-    if not after_first or [counts.get('combat') for counts in after_first.values()] != [1]:
-        raise Failed(f'combat-restart: the first kick was not saved as one strike: {after_first}')
-    if 'RNoSwing0 failed combat' not in log or 'kicked (1 of 2 before a ban)' not in log:
-        raise Failed(f'combat-restart: no first kick with its ban count in the log:\n{log}')
-    bans = json.loads((folder / 'banned-players.json').read_text())
-    ban = next((b for b in bans if b['name'] == 'RNoSwing0'), None)
-    if not ban or ban.get('reason') != 'Horizon anticheat: combat':
-        raise Failed(f'combat-restart: back after the restart, the bot cheated again and was not banned: {bans}')
-    if 'disconnected' not in (second['error'] or ''):
-        raise Failed(f'combat-restart: the banned bot was not sent away ({second["error"]})')
-    # The ban starts the count again (docs/anticheat.md).
-    if [counts.get('combat') for counts in after_second.values()] != [0]:
-        raise Failed(f'combat-restart: the ban did not start the count again: {after_second}')
-    print('combat-restart: kicked once (1 strike saved), the server restarted on the same folder, and the same '
-          'bot, cheating again, was banned (its count back at 0)')
+def check_reach_clicks(bins, scratch, out, seconds):
+    """`reach` and `autoclicker` on a real server, each with a cheating bot beside a fair one that does the same
+    thing the way a player can."""
+    folder = scratch / 'reach-clicks'
+    # The autoclicker judges ten seconds of clicks, after the bots have joined.
+    seconds = max(seconds, 30)
+    server, port = start(bins, folder, None, out, 'reach-clicks', gamemode='survival', difficulty='peaceful')
+    try:
+        with ThreadPoolExecutor(5) as pool:
+            attack = ('--attack', 'RTarget0', '--attack-after', '8')
+            runs = {
+                'RTarget': pool.submit(bots, bins, port, out, 'RTarget', 1, 'stand', seconds + 10),
+                'Near': pool.submit(bots, bins, port, out, 'Near', 1, 'stand', seconds, *attack),
+                'Far': pool.submit(bots, bins, port, out, 'Far', 1, 'stand', seconds, *attack),
+                'Robot': pool.submit(bots, bins, port, out, 'Robot', 1, 'stand', seconds, '--clicks', '13'),
+                'Hand': pool.submit(bots, bins, port, out, 'Hand', 1, 'stand', seconds, '--clicks', '13',
+                                    '--click-jitter', '0.15'),
+            }
+            # The target stands still from here on; each attacker stands on its own side of it.
+            for name, x in (('RTarget0', 0.5), ('Near0', -1.5), ('Far0', 6.5)):
+                server.wait_for(f'{name} joined the game', 120)
+                server.console(f'tp {name} {x} -60 0.5')
+            runs = {k: v.result() for k, v in runs.items()}
+    finally:
+        server.stop()
+    log = folder / 'logs/anticheat.log'
+    log = log.read_text() if log.exists() else ''
+    for name, check in (('Far0', 'reach'), ('Robot0', 'autoclicker')):
+        flags = player_lines(log, name, check)
+        if not flags:
+            raise Failed(f'reach-clicks: {name} was never flagged by {check}:\n{log}')
+        if any('restricted=false' not in l or 'kicked' in l for l in flags):
+            raise Failed(f'reach-clicks: {check} acted on {name}, it only logs by default:\n{log}')
+        print(f'reach-clicks: {len(flags)} {check} flags for {name}, the first: {flags[0].strip()}')
+    for name, check in (('Near0', 'reach'), ('Hand0', 'autoclicker'), ('Near0', 'autoclicker')):
+        if player_lines(log, name, check):
+            raise Failed(f'reach-clicks: fair {name} was flagged by {check}:\n{log}')
+    for run in runs.values():
+        for bot in run['per_bot']:
+            if bot['error']:
+                raise Failed(f'reach-clicks: {bot["name"]} was dropped: {bot["error"]}')
+    fair = runs['Near']['per_bot'][0]['attacks']
+    if fair < 10:
+        raise Failed(f'reach-clicks: the fair bot attacked {fair} times')
+    print(f'reach-clicks: the near bot attacked {fair} times and the hand clicked as fast as the robot, '
+          'neither was flagged; nobody was dropped')
+
+
+def exported_events(text):
+    """The payloads of a JSONL export, in order, once every row is on the hash chain."""
+    events, expected = [], (0, '0' * 64)
+    for number, line in enumerate(text.splitlines(), 1):
+        row = json.loads(line)
+        # The hash covers the payload as written: `payload` is the envelope's last field.
+        payload = line.split('"payload":', 1)[1][:-1]
+        digest = hashlib.sha256(f'{row["seq"]}:{row["prev_hash"]}:{row["written_at_ms"]}:{payload}'.encode()).hexdigest()
+        if row['integrity_hash'] != digest:
+            raise Failed(f'export row {number}: its hash does not match its content: {line}')
+        if (row['seq'], row['prev_hash']) != expected:
+            raise Failed(f'export row {number}: it does not follow the row before it: {line}')
+        events.append(row['payload'])
+        expected = (row['seq'] + 1, digest)
+    return events
+
+
+def check_exported_case(events, case, player, check, decision, note):
+    """The export holds a flag of `player` by `check` in `case`, and the console's label for that case."""
+    flag = {'event': 'flag', 'case_id': case, 'player_name': player, 'check': check}
+    label = {'event': 'moderator_label', 'case_id': case, 'decision': decision, 'moderator': 'Console', 'note': note}
+    for wanted in (flag, label):
+        if not any(wanted.items() <= event.items() for event in events):
+            raise Failed(f'moderator-flow: no exported row has {wanted}, among {len(events)} rows:\n'
+                         + '\n'.join(map(json.dumps, events[-10:])))
+
+
+def check_moderator_flow(bins, scratch, out, seconds):
+    """End-to-end moderator flow: flag -> case -> /anticheat cases/case/label -> hash-chained JSONL export."""
+    folder = scratch / 'moderator-flow'
+    cfg = '[anticheat]\n[anticheat.export]\nenabled = true\npath = "logs/anticheat-events.jsonl"\n'
+    server, port = start(bins, folder, cfg, out, 'moderator-flow', gamemode='survival', difficulty='peaceful')
+    try:
+        server.console('gamerule respawn_radius 0')
+        with ThreadPoolExecutor(2) as pool:
+            target = pool.submit(bots, bins, port, out, 'MTarget', 1, 'stand', seconds + 10)
+            server.wait_for('MTarget0 joined the game', 120)
+            bots(bins, port, out, 'MNoSwing', 1, 'stand', min(seconds, 15), '--attack', 'MTarget0', '--no-swing')
+            target.result()
+        def ask(command, answer):
+            """Run `command` and return the match of the console line that answers it."""
+            seen = len(server.since(0))
+            server.console(command)
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                for line in server.since(0)[seen:]:
+                    if found := re.search(answer, line):
+                        return found
+                time.sleep(0.1)
+            raise Failed(f'moderator-flow: "{command}" was not answered with {answer!r}:\n'
+                         + '\n'.join(server.since(0)[seen:][-20:]))
+
+        player, note = 'MNoSwing0', 'verified by e2e'
+        ask('anticheat status', r'Anticheat: on, .*cases: [1-9]\d*, export: on \(0 events lost\)')
+        case, check = ask('anticheat cases', rf'#(\d+) {player} \| (combat) \| ').groups()
+        ask('anticheat top', player)
+        ask(f'anticheat case {case}', rf'Case #{case}: {player}, {check}, ')
+        ask(f'anticheat case {case}', r'Measured: .+ allowed')
+        ask(f'anticheat label {case} cheat {note}', rf'Case #{case} labelled cheat by Console')
+        ask(f'anticheat case {case}', rf'Label: cheat by Console \({note}\)')
+    finally:
+        server.stop()
+    jsonl = folder / 'logs/anticheat-events.jsonl'
+    if not jsonl.exists():
+        raise Failed('moderator-flow: no JSONL export was written')
+    events = exported_events(jsonl.read_text(encoding='utf-8'))
+    check_exported_case(events, int(case), player, check, 'cheat', note)
+    print(f'moderator-flow: case #{case} ({player}, {check}) created, shown and labeled; its flag and label are in '
+          f'the JSONL export, whose {len(events)} rows are all on the hash chain')
 
 
 def check_prediction_water(bins, scratch, out, seconds):
@@ -929,9 +997,11 @@ CHECKS = {'off': check_off, 'timer': check_timer, 'ground': check_ground, 'predi
           'prediction-water': check_prediction_water, 'prediction-items': check_prediction_items,
           'log-off': check_log_off,
           'prediction-vanilla': check_prediction_vanilla,
-          'combat': check_combat, 'combat-restart': check_combat_restart}
+          'combat': check_combat,
+          'moderator-flow': check_moderator_flow, 'reach-clicks': check_reach_clicks}
 # Run when no --check is given: the vanilla client needs a screen session, so it runs only when asked.
-DEFAULT = ['combat', 'combat-restart', 'ground', 'log-off', 'off', 'prediction', 'prediction-items', 'prediction-water', 'timer']
+DEFAULT = ['combat', 'ground', 'log-off', 'moderator-flow', 'off', 'prediction', 'prediction-items', 'prediction-water',
+           'reach-clicks', 'timer']
 
 
 def main():
@@ -947,7 +1017,7 @@ def main():
     # One set of scratch HORIZON_HOME and XDG folders for every server below.
     os.environ.update(lab.game_env())
     failed = []
-    with tempfile.TemporaryDirectory(prefix='anticheat-e2e-') as scratch:
+    with lab.temp_folder('anticheat-e2e-') as scratch:
         for name in args.check or DEFAULT:
             try:
                 CHECKS[name](bins, Path(scratch), out, args.seconds)

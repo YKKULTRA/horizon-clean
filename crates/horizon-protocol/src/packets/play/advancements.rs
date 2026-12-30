@@ -2,9 +2,9 @@
 //! `ServerboundSeenAdvancementsPacket`.
 use crate::{
     Result,
-    buf::{Codec, Reader, Writer},
+    buf::{Codec, Long, Opt, Reader, Str, Writer},
 };
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
 
 /// `DisplayInfo` of an advancement as sent.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,10 +29,10 @@ pub struct Advancement {
     pub x: f32,
     pub y: f32,
 }
-/// `ClientboundUpdateAdvancementsPacket`: whether it replaces what the
-/// client has, the advancements added and removed, the progress of each
-/// changed one (criterion, when obtained in epoch milliseconds), and whether
-/// to show toasts.
+/// `ClientboundUpdateAdvancementsPacket.STREAM_CODEC` (26.4): whether it replaces what the
+/// client has, the advancements added and removed, the progress of each changed one (criterion, when
+/// obtained in epoch milliseconds), and whether to show toasts. `PositionedAdvancement.STREAM_CODEC`
+/// leaves the two tab coordinates after `Advancement.STREAM_CODEC`, displayed or not.
 #[derive(Clone, Debug, PartialEq)]
 pub struct UpdateAdvancements {
     pub reset: bool,
@@ -45,17 +45,13 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
     fn read(r: &mut Reader) -> Result<Self> {
         let reset = r.bool()?;
         let n = r.count(r.remaining())?;
-        let mut added = Vec::with_capacity(n.min(1024));
+        let mut added = r.vec_for(n)?;
         for _ in 0..n {
             let id = r.string(32767)?;
-            let parent = if r.bool()? {
-                Some(r.string(32767)?)
-            } else {
-                None
-            };
+            let parent = Opt::<Str>::read(r)?;
             let display = if r.bool()? {
-                let title = r.nbt()?;
-                let description = r.nbt()?;
+                let title = r.nbt_trusted()?;
+                let description = r.nbt_trusted()?;
                 let icon = crate::item::Template::read(r)?;
                 let frame = r.varint()?;
                 let flags = r.i32()?;
@@ -77,13 +73,20 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
                 None
             };
             let groups = r.count(r.remaining())?;
-            let mut requirements = Vec::with_capacity(groups.min(256));
+            let mut requirements = r.vec_for(groups)?;
             for _ in 0..groups {
                 let k = r.count(r.remaining())?;
-                requirements.push((0..k).map(|_| r.string(32767)).collect::<Result<_>>()?);
+                let mut names = r.vec_for(k)?;
+                for _ in 0..k {
+                    Reader::grow_charged(&mut names, k);
+                    names.push(r.string(32767)?);
+                }
+                Reader::grow_charged(&mut requirements, groups);
+                requirements.push(names);
             }
             let telemetry = r.bool()?;
             let (x, y) = (r.f32()?, r.f32()?);
+            Reader::grow_charged(&mut added, n);
             added.push(Advancement {
                 id,
                 parent,
@@ -95,18 +98,24 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
             });
         }
         let n = r.count(r.remaining())?;
-        let removed = (0..n).map(|_| r.string(32767)).collect::<Result<_>>()?;
+        let mut removed = r.vec_for(n)?;
+        for _ in 0..n {
+            Reader::grow_charged(&mut removed, n);
+            removed.push(r.string(32767)?);
+        }
         let n = r.count(r.remaining())?;
-        let mut progress = Vec::with_capacity(n.min(1024));
+        let mut progress = r.vec_for(n)?;
         for _ in 0..n {
             let id = r.string(32767)?;
             let k = r.count(r.remaining())?;
-            let mut criteria = Vec::with_capacity(k.min(256));
+            let mut criteria = r.vec_for(k)?;
             for _ in 0..k {
                 let name = r.string(32767)?;
-                let at = if r.bool()? { Some(r.i64()?) } else { None };
+                let at = Opt::<Long>::read(r)?;
+                Reader::grow_charged(&mut criteria, k);
                 criteria.push((name, at));
             }
+            Reader::grow_charged(&mut progress, n);
             progress.push((id, criteria));
         }
         let show = r.bool()?;
@@ -123,10 +132,7 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
         w.varint(v.added.len() as i32);
         for a in &v.added {
             w.string(&a.id);
-            w.bool(a.parent.is_some());
-            if let Some(p) = &a.parent {
-                w.string(p);
-            }
+            Opt::<Str>::write(&a.parent, w);
             w.bool(a.display.is_some());
             if let Some(d) = &a.display {
                 w.nbt(&d.title);
@@ -163,10 +169,7 @@ impl Codec<UpdateAdvancements> for UpdateAdvancements {
             w.varint(criteria.len() as i32);
             for (name, at) in criteria {
                 w.string(name);
-                w.bool(at.is_some());
-                if let Some(at) = at {
-                    w.i64(*at);
-                }
+                Opt::<Long>::write(at, w);
             }
         }
         w.bool(v.show);
@@ -197,3 +200,69 @@ impl Codec<SeenAdvancements> for SeenAdvancements {
         }
     }
 }
+
+// Generated retained-allocation traversals; regenerate with protocol-retained-gen.
+use crate::retained::OwnedHeap;
+impl OwnedHeap for AdvancementDisplay {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            title,
+            description,
+            icon,
+            frame,
+            show_toast,
+            hidden,
+            background,
+        } = self;
+        OwnedHeap::owned_heap_bytes(title)
+            .saturating_add(OwnedHeap::owned_heap_bytes(description))
+            .saturating_add(OwnedHeap::owned_heap_bytes(icon))
+            .saturating_add(OwnedHeap::owned_heap_bytes(frame))
+            .saturating_add(OwnedHeap::owned_heap_bytes(show_toast))
+            .saturating_add(OwnedHeap::owned_heap_bytes(hidden))
+            .saturating_add(OwnedHeap::owned_heap_bytes(background))
+    }
+}
+impl OwnedHeap for Advancement {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            id,
+            parent,
+            display,
+            requirements,
+            telemetry,
+            x,
+            y,
+        } = self;
+        OwnedHeap::owned_heap_bytes(id)
+            .saturating_add(OwnedHeap::owned_heap_bytes(parent))
+            .saturating_add(OwnedHeap::owned_heap_bytes(display))
+            .saturating_add(OwnedHeap::owned_heap_bytes(requirements))
+            .saturating_add(OwnedHeap::owned_heap_bytes(telemetry))
+            .saturating_add(OwnedHeap::owned_heap_bytes(x))
+            .saturating_add(OwnedHeap::owned_heap_bytes(y))
+    }
+}
+impl OwnedHeap for UpdateAdvancements {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self {
+            reset,
+            added,
+            removed,
+            progress,
+            show,
+        } = self;
+        OwnedHeap::owned_heap_bytes(reset)
+            .saturating_add(OwnedHeap::owned_heap_bytes(added))
+            .saturating_add(OwnedHeap::owned_heap_bytes(removed))
+            .saturating_add(OwnedHeap::owned_heap_bytes(progress))
+            .saturating_add(OwnedHeap::owned_heap_bytes(show))
+    }
+}
+impl OwnedHeap for SeenAdvancements {
+    fn owned_heap_bytes(&self) -> usize {
+        let Self { action, tab } = self;
+        OwnedHeap::owned_heap_bytes(action).saturating_add(OwnedHeap::owned_heap_bytes(tab))
+    }
+}
+// End generated retained traversals.

@@ -7,7 +7,7 @@
 Releases from before signing carry no SHA256SUMS.sig, so the launcher and `horizon-server update` can't check them
 against Horizon's key. Their archives' SHA-256s, as GitHub computed them at upload, are built into the binaries
 instead, so a rollback to one stays possible and nobody can swap its files later. Every release with a
-SHA256SUMS.sig is left out: its signature is what counts. Run it once, just before the launcher starts refusing
+SHA256SUMS.sig or a SHA256SUMS.v2.sig is left out: its signature is what counts. Run it once, just before the launcher starts refusing
 unsigned releases, when every release since the first signed one is signed; after that the file never changes.
 """
 
@@ -20,17 +20,31 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "crates" / "horizon-release-sign" / "legacy-releases.txt"
-REPO = "YKKULTRA/horizon-clean"
+REPO = "horizon-rust/horizon"
+# A mod index Nightly has only the second one, and Nightlies will (docs/security.md, "The changeover").
+SIGNATURES = {"SHA256SUMS.sig", "SHA256SUMS.v2.sig"}
 HEADER = """\
 # Releases published before signing began, with their archives' SHA-256 as GitHub computed them at upload:
 # `<tag> <asset> <sha256>` per line, written by tools/ci/legacy_releases.py. The launcher and horizon-server
 # install these releases only with exactly these files (docs/security.md, "Signed updates"); every later release
-# is checked against its signed SHA256SUMS instead. Changing this file needs Ludovic's review (.github/CODEOWNERS).
+# is checked against its signed SHA256SUMS instead. Changing this file needs council review (.github/CODEOWNERS).
 """
 
 
 def tag_key(tag):
-    return (0 if tag.startswith("v") else 1, [int(n) for n in re.findall(r"\d+", tag)])
+    # The numeric version is the leading run of dot-separated numbers; anything after it (e.g. "-rc.1")
+    # is a pre-release label and must sort before the final release of that same version. Folding the
+    # label's digits into the version made v1.2.3-rc.1 compare as a larger version than v1.2.3.
+    match = re.match(r"^(\D*)(\d+(?:\.\d+)*)(.*)$", tag)
+    if not match:
+        return (0 if tag.startswith("v") else 1, (), 1, ())
+    prefix = 0 if match.group(1).startswith("v") else 1
+    base = tuple(int(part) for part in match.group(2).split("."))
+    label = match.group(3).lstrip("-").lower()
+    # Keep candidate numbers numeric too: rc.2 precedes rc.10, not the other way around.
+    label_key = tuple((0, int(part)) if part.isdecimal() else (1, part)
+                      for part in re.findall(r"\d+|\D+", label))
+    return (prefix, base, 0 if label else 1, label_key)
 
 
 def entries(releases):
@@ -39,7 +53,7 @@ def entries(releases):
         if release["draft"]:
             continue
         names = {asset["name"] for asset in release["assets"]}
-        if "SHA256SUMS.sig" in names:
+        if names & SIGNATURES:
             continue
         for asset in release["assets"]:
             digest = asset.get("digest") or ""

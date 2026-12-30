@@ -3,16 +3,17 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from tools.ci import overlap_note as ov
 
 ROOT = Path(__file__).resolve().parents[1]
 
 DIFF = """\
-diff --git a/crates/horizon-client/src/game/dragon.rs b/crates/horizon-client/src/game/dragon.rs
+diff --git a/crates/horizon-client/src/game/mobs/dragon.rs b/crates/horizon-client/src/game/mobs/dragon.rs
 index 1..2 100644
---- a/crates/horizon-client/src/game/dragon.rs
-+++ b/crates/horizon-client/src/game/dragon.rs
+--- a/crates/horizon-client/src/game/mobs/dragon.rs
++++ b/crates/horizon-client/src/game/mobs/dragon.rs
 @@ -440 +440,2 @@ impl Dragon {
 -        let a = 1;
 +        let a = 2;
@@ -66,15 +67,77 @@ def fx(*names, path="a.rs"):
 class FunctionTests(unittest.TestCase):
     def test_functions_from_a_diff(self):
         self.assertEqual(ov.functions(DIFF), {
-            ("crates/horizon-client/src/game/dragon.rs", "tick_dragon"),
-            ("crates/horizon-client/src/game/dragon.rs", "helper"),
+            ("crates/horizon-client/src/game/mobs/dragon.rs", "tick_dragon"),
+            ("crates/horizon-client/src/game/mobs/dragon.rs", "helper"),
             ("tools/lan_e2e.py", "check_chest"),
         })
         # `impl Dragon` and `use` headers name no function; a hunk that only adds a new function after
         # `last_existing` doesn't count; probes, tests and deleted files don't either.
 
+    def test_only_adding_an_extern_function_does_not_count(self):
+        # `extern "C" fn` is a function declaration too: adding one inside an existing function is not a change
+        # to that function, as with any other new function.
+        diff = ('diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n'
+                '@@ -1,0 +2,2 @@ fn existing() {\n'
+                '+    extern "C" fn callback() {\n'
+                '+    }\n')
+        self.assertEqual(ov.functions(diff), set())
+
     def test_empty(self):
         self.assertEqual(ov.functions(""), set())
+
+
+class OneNoteTests(unittest.TestCase):
+    def test_two_racing_notes_become_one(self):
+        calls = []
+        comments = {11: "first note", 12: "racing note", 13: "unrelated comment"}
+
+        def fake_gh(*arguments, **options):
+            calls.append(arguments)
+            url = next((value for value in arguments if value.startswith("repos/")), "")
+            if "/comments?" in url:
+                return "11\n12\n"
+            comment = int(url.rsplit("/", 1)[1])
+            if "PATCH" in arguments:
+                comments[comment] = next(value.removeprefix("body=") for value in arguments if value.startswith("body="))
+            elif "DELETE" in arguments:
+                del comments[comment]
+            return ""
+
+        with mock.patch.object(ov, "gh", fake_gh):
+            api = ov.Api("o/r")
+            existing = api.own_note(5)
+            api.write(5, existing, "edited")
+        self.assertEqual(existing, [11, 12])
+        patched = [call for call in calls if "PATCH" in call]
+        deleted = [call for call in calls if "DELETE" in call]
+        self.assertEqual(len(patched), 1)
+        self.assertTrue(any(value.endswith("/issues/comments/11") for value in patched[0]))
+        self.assertEqual(len(deleted), 1)
+        self.assertTrue(any(value.endswith("/issues/comments/12") for value in deleted[0]))
+        self.assertEqual(comments, {11: "edited", 13: "unrelated comment"})
+
+    def test_no_note_creates_one(self):
+        calls = []
+        comments = {("o/r", 5): [], ("o/r", 6): ["unrelated comment"]}
+
+        def fake_gh(*arguments, **options):
+            calls.append(arguments)
+            if "-f" in arguments:
+                url = next(value for value in arguments if value.startswith("repos/"))
+                parts = url.split("/")
+                target = ("/".join(parts[1:3]), int(parts[-2]))
+                comments.setdefault(target, []).append(
+                    next(value.removeprefix("body=") for value in arguments if value.startswith("body=")))
+            return ""
+
+        with mock.patch.object(ov, "gh", fake_gh):
+            api = ov.Api("o/r")
+            self.assertEqual(api.own_note(5), [])
+            api.write(5, [], "new")
+        self.assertEqual(len(calls), 2)
+        self.assertIn("-f", calls[1])
+        self.assertEqual(comments, {("o/r", 5): ["new"], ("o/r", 6): ["unrelated comment"]})
 
 
 class OverlapTests(unittest.TestCase):
@@ -128,6 +191,46 @@ class NoteTests(unittest.TestCase):
         self.assertNotIn("@", text)  # names, never mentions
         self.assertIsNone(ov.note([]))
         self.assertTrue(ov.CLEARED.startswith(ov.MARKER))
+
+
+class FillFunctionsTests(unittest.TestCase):
+    def candidate(self):
+        p = pull(1, files=["tools/ci/overlap_note.py"])
+        p.funcs = {("x.py", "before")}
+        return p
+
+    def test_a_failed_fetch_aborts_instead_of_clearing(self):
+        p = self.candidate()
+        failed = subprocess.CompletedProcess([], 128, "", "fatal: no such ref")
+        with mock.patch.object(ov, "present", return_value=set()), \
+                mock.patch.object(ov.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "^git fetch: "):
+                ov.fill_functions([p])
+        self.assertEqual(p.funcs, {("x.py", "before")})
+
+    def test_a_head_still_missing_after_the_fetch_aborts(self):
+        p = self.candidate()
+        with mock.patch.object(ov, "present", return_value=set()), \
+                mock.patch.object(ov, "git", return_value=""):
+            with self.assertRaises(RuntimeError):
+                ov.fill_functions([p])
+        self.assertEqual(p.funcs, {("x.py", "before")})
+
+    def test_a_failed_diff_aborts_instead_of_clearing(self):
+        p = self.candidate()
+        failed = subprocess.CompletedProcess([], 128, "", "fatal: bad base")
+        with mock.patch.object(ov, "present", return_value={p.head}), \
+                mock.patch.object(ov.subprocess, "run", return_value=failed):
+            with self.assertRaisesRegex(RuntimeError, "^git diff: "):
+                ov.fill_functions([p], base="no-such-base")
+        self.assertEqual(p.funcs, {("x.py", "before")})
+
+    def test_a_good_diff_still_fills(self):
+        p = self.candidate()
+        with mock.patch.object(ov, "present", return_value={p.head}), \
+                mock.patch.object(ov, "git", return_value=DIFF):
+            ov.fill_functions([p])
+        self.assertIn(("tools/lan_e2e.py", "check_chest"), p.funcs)
 
 
 class PresentTests(unittest.TestCase):

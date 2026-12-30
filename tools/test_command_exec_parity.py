@@ -12,6 +12,9 @@ command reported to the player's CommandResultCallback. World, entity and item
 changes are observed through probe commands whose feedback reports them
 (execute if, clear with a zero count, data get, scoreboard queries...).
 Messages that depend on time or a random UUID are compared after masking.
+The explicitly scoped vanilla_help comparison projects declared Horizon-only
+native root usage after checking its complete raw callback count; both raw
+captures and the projection boundary are retained in the report.
 Direct falling-block probes also compare the physical entities in each level,
 independently of the command selector's support for those entity types.
 """
@@ -27,18 +30,28 @@ import sys
 import zipfile
 
 try:
-    from . import lab, test_rust_parity as base
+    from . import fast_bins, lab, test_rust_parity as base
     from .integration_env import run_game
     from . import command_exec_corpus as corpus_module
+    from .command_exec_groups import mob_damage_protection, template_sources
     from . import seed_agent
+    from .command_exec_groups import equipment_drop_attacker
 except ImportError:
+    import fast_bins
     import lab
     import seed_agent
     from integration_env import run_game
     import test_rust_parity as base
+    from command_exec_groups import equipment_drop_attacker
     import command_exec_corpus as corpus_module
+    from command_exec_groups import mob_damage_protection, template_sources
 
 SEED = 1
+
+# vanilla::session_dispatcher adds this documented platform command outside the
+# reference vanilla dispatcher. Do not infer exclusions from unexpected output:
+# any new extension must be declared here explicitly.
+HORIZON_ONLY_COMMAND_ROOTS = frozenset({'modprofile'})
 
 
 def install_datapack_fixtures(world, predicates, functions, jar, advancements=None, loot_tables=None, recipes=None):
@@ -128,12 +141,14 @@ def main():
     parser.add_argument('--orb-water-raw-diagnostic', action='store_true', help='add whole Pos/Motion records')
     parser.add_argument('--orb-lava-fixture', action='store_true', help='guarded server orb lava contact scene')
     parser.add_argument('--orb-lava-raw-diagnostic', action='store_true', help='retain random Pos/Motion as exact raw diagnostics')
+    parser.add_argument('--orb-fire-fixture', action='store_true', help='server orb saved Fire and its burn, tick by tick')
     parser.add_argument('--mob-home-fixture', action='store_true')
     parser.add_argument('--mob-home-holder-removal-diagnostic', action='store_true')
     parser.add_argument('--mob-home-late-detach-control', action='store_true')
     parser.add_argument('--item-contents-fixture', action='store_true')
     parser.add_argument('--item-contents-provider-empty-control', action='store_true')
     parser.add_argument("--boat-item-hit-fixture", action="store_true")
+    parser.add_argument("--boat-void-fixture", action="store_true")
     parser.add_argument("--stand-entity-collision-fixture", action="store_true")
     parser.add_argument("--reference-only", action="store_true")
     parser.add_argument("--boat-leash-view-fixture", action="store_true")
@@ -186,6 +201,7 @@ def main():
     parser.add_argument('--mob-absorption-infinite-fixture', action='store_true', help='infinite Absorption used up, kept, and beside another infinite effect')
     parser.add_argument('--mob-absorption-raw-diagnostic', action='store_true', help='add each mob\'s whole entity data')
     parser.add_argument("--mob-pickup-save-fixture", action="store_true")
+    parser.add_argument('--merchant-restock-fixture', action='store_true')
     parser.add_argument('--merchant-crafted-fixture', action='store_true')
     parser.add_argument('--mob-name-presentation-diagnostic', action='store_true',
                         help='retain all 312 mob-name records, including ten separate name/saved-text presentation observations')
@@ -202,13 +218,6 @@ def main():
     if args.loaded_fixture:
         for name in ['client_config.json', 'rust-client-config.json']:
             (build / name).unlink(missing_ok=True)
-    if args.prepare:
-        lab.prepare()
-    lock, jars, libraries = base.verify_artifacts()
-    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaCommandExecOracle.java'
-    classes = build / 'classes'
-    classes.mkdir(exist_ok=True)
-    dependency_path = os.pathsep.join(map(str, libraries))
 
     def run(command, name, **kw):
         with (build / (name + '.log')).open('w', encoding='utf-8') as log:
@@ -219,6 +228,10 @@ def main():
             sys.exit(f'{name} failed ({result.returncode}):\n{tail}')
 
     groups = corpus_module.groups()
+    # This group's filter hides built-in templates. Never install it in a
+    # shared corpus world, even for a substring such as --only template.
+    if args.only != template_sources.GROUP:
+        groups = [g for g in groups if g[0] != template_sources.GROUP]
     if not args.only:
         groups = [g for g in groups if g[0] not in corpus_module.ISOLATED_BOAT_TREE]
     if not args.only:
@@ -376,6 +389,12 @@ def main():
             from orb_lava_corpus import orb_lava
         groups = [('setup', corpus_module.group_setup()),
                   ('orb lava contact', orb_lava(args.orb_lava_raw_diagnostic))]
+    if args.orb_fire_fixture:
+        try:
+            from .orb_fire_corpus import orb_fire
+        except ImportError:
+            from orb_fire_corpus import orb_fire
+        groups = [('setup', corpus_module.group_setup()), ('orb fire', orb_fire())]
     if args.mob_home_fixture:
         try:
             from .mob_home_corpus import mob_home
@@ -446,6 +465,9 @@ def main():
     if args.selector_bounds_fixture:
         from selector_bounds_corpus import selector_bounds
         groups = [("setup", corpus_module.group_setup()), ("selector entity bounds", selector_bounds())]
+    if args.merchant_restock_fixture:
+        from merchant_restock_corpus import cases
+        groups = [('merchant live restock', cases())]
     if args.baby_modifier_fixture:
         from baby_modifier_corpus import baby_modifier
         groups = [('setup', corpus_module.group_setup()), ('baby modifier mutation', baby_modifier(args.baby_modifier_raw_diagnostic))]
@@ -500,11 +522,24 @@ def main():
     if args.merchant_gate_fixture:
         from merchant_gate_corpus import cases
         groups = [('setup', [corpus_module.cmd('/tick freeze', False), *corpus_module.group_setup()]), ('merchant reputation AI gate', cases())]
+    if args.boat_void_fixture:
+        from test_boat_void_parity import program as boat_void_program
+        groups = [('Boat load and void removal', boat_void_program())]
     if args.groups_file:
         # Generated scripts (tools/parity_fuzz.py): the common setup, then the file's [name, ops] groups only.
         groups = [('setup', corpus_module.group_setup()),
                   *[(name, ops) for name, ops in json.loads(args.groups_file.read_text(encoding='utf-8'))]]
     script = assemble(groups, args.unsynced_randoms)
+    if not any(records(op) for op in script):
+        parser.error('no recorded operations in the selected script; check --only or --groups-file')
+    if args.prepare:
+        lab.prepare()
+    lock, jars, libraries = base.verify_artifacts()
+    oracle = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaCommandExecOracle.java'
+    classes = build / 'classes'
+    classes.mkdir(exist_ok=True)
+    dependency_path = os.pathsep.join(map(str, libraries))
+
     # docs/parity-workflow.md "Randoms that repeat": both engines' unseeded randoms repeat for a script that syncs them.
     synced = any(op['op'] == 'sync_randoms' for op in script)
     script_path = build / 'script.jsonl'
@@ -534,11 +569,44 @@ def main():
         from pufferfish_contact_corpus import advancements as contact_advancements
         advancements.update(contact_advancements())
 
+    try:
+        from .command_exec_groups import enchantment_short_names, loot_command_context
+        from .command_exec_groups.crossbow_effects import ENCHANTMENT, GROUP
+    except ImportError:
+        from command_exec_groups import enchantment_short_names, loot_command_context
+        from command_exec_groups.crossbow_effects import ENCHANTMENT, GROUP
+    loot_context_group = any(name == loot_command_context.GROUP for name, _ in groups)
+    if loot_context_group:
+        predicates.update(loot_command_context.PREDICATES)
+        loot_tables.update(loot_command_context.LOOT_TABLES)
+
+    def install_world_fixtures(world, saved_folder):
+        if any(name == mob_damage_protection.GROUP for name, _ in groups):
+            functions['mob_protection:ready'] = 'return 1\n'
+            mob_damage_protection.install(world)
+        if any(name == template_sources.GROUP for name, _ in groups):
+            template_sources.install(world, jars['server'], saved_folder)
+        if any(name == equipment_drop_attacker.GROUP for name, _ in groups):
+            functions['equipment_drops:ready'] = 'return 1\n'
+            equipment_drop_attacker.install(world)
+        if any(name == GROUP for name, _ in groups):
+            functions['crossbow_test:ready'] = 'return 1\n'
+            path = world / 'datapacks/command-selector-fixture/data/crossbow_test/enchantment/volley.json'
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(ENCHANTMENT), encoding='utf-8')
+        if any(name == enchantment_short_names.GROUP for name, _ in groups):
+            functions['short_names:ready'] = 'return 1\n'
+            enchantment_short_names.install(world)
+        install_datapack_fixtures(world, predicates, functions, jars['server'], advancements, loot_tables, recipes=recipes)
+        if loot_context_group:
+            loot_command_context.install(world)
+
     run(['javac', '--release', lock['minecraft']['java_major'], '-proc:none', '-cp', str(jars['server']) + os.pathsep + dependency_path, '-d', classes, oracle], 'compile-java')
     vanilla_dir = build / 'vanilla'
     shutil.rmtree(vanilla_dir, ignore_errors=True)
     vanilla_dir.mkdir()
-    install_datapack_fixtures(vanilla_dir / 'universe/harness', predicates, functions, jars['server'], advancements, loot_tables, recipes=recipes)
+    # Use each engine's world-save directory, independent of the data pack path.
+    install_world_fixtures(vanilla_dir / 'universe/harness', 'structure')
     java_options = ['-DMC_DEBUG_ENABLED=true', '-DMC_DEBUG_DEV_COMMANDS=true'] if args.raid_village_fixture else []
     if args.merchant_gate_fixture:
         java_options.append('-Dhorizon.merchantFixture=true')
@@ -549,6 +617,8 @@ def main():
         direct_input = build / 'orb-water-inputs.json'
         direct_input.write_text(json.dumps(arithmetic_inputs()), encoding='utf-8')
         java_options = ['-Dhorizon.orbWaterArithmetic=' + str(direct_input)]
+    if args.merchant_restock_fixture:
+        java_options += ['-Dhorizon.merchantFixture=true']
     if args.function_admission_fixture:
         java_options.append('-Dhorizon.functionAdmissionFixture=true')
     if synced:
@@ -567,10 +637,9 @@ def main():
                     any(re.fullmatch(r'[0-9a-f]{1,16}', b) is None for b in r['bits']) for r in direct)):
             sys.exit('Java direct underwater reference prerequisite failed')
     if args.reference_only:
-        reference = [json.loads(line) for line in (build / 'vanilla.jsonl').read_text().splitlines()]
-        recorded = [op for op in script if op['op'] in ('player_state', 'player_loop', 'map_state', 'frame_map_state', 'mob_anger', 'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'map_files', 'merchant_state', 'merchant_saved_stats') or
-                    (op['op'] == 'cmd' and op.get('record', True)) or
-                    (op['op'] == 'tick' and op.get('record'))]
+        with (build / 'vanilla.jsonl').open(encoding='utf-8') as output:
+            reference = [json.loads(line) for line in output]
+        recorded = [op for op in script if records(op)]
         if len(recorded) != len(reference):
             sys.exit('reference-only record count differs')
         for op, row in zip(recorded, reference):
@@ -591,13 +660,13 @@ def main():
     if args.binary:
         binary = args.binary.resolve(strict=True)
     else:
-        run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--bin', 'horizon-client'], 'compile-rust', cwd=lab.ROOT)
+        run(fast_bins.command('horizon-client'), 'compile-rust', cwd=lab.ROOT)
         metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
         binary = Path(metadata['target_directory']) / 'fast' / ('horizon-client.exe' if os.name == 'nt' else 'horizon-client')
     rust_dir = build / 'rust'
     shutil.rmtree(rust_dir, ignore_errors=True)
     rust_dir.mkdir()
-    install_datapack_fixtures(rust_dir / 'saves/harness', predicates, functions, jars['server'], advancements, loot_tables, recipes=recipes)
+    install_world_fixtures(rust_dir / 'saves/harness', 'structures')
     if any(op['op'] == 'crafter_max_map_fixture' for op in script):
         source = vanilla_dir / 'universe/harness/data/minecraft/maps/31.dat'
         target = rust_dir / 'saves/harness/data/minecraft/maps/31.dat'
@@ -607,6 +676,9 @@ def main():
     # either, a discovery address that refuses at once, rather than Mojang's over the network.
     env = lab.game_env(HORIZON_PLAYER_NAME="Player", HORIZON_COMMAND_SCRIPT=script_path,
                        HORIZON_COMMAND_OUTPUT=build / 'rust.jsonl', HORIZON_API_DISCOVERY='http://127.0.0.1:9/')
+    # Match the vanilla oracle's temporary 5x5 DRAGON ticket area without changing
+    # the simulation distance of other command-script harnesses.
+    env['HORIZON_COMMAND_SIMULATION_DISTANCE'] = '2'
     if synced:
         env.update(seed_agent.ENV)
     if args.raid_village_fixture and not args.raid_release_command_diagnostic:
@@ -614,9 +686,8 @@ def main():
     elif args.raid_release_command_diagnostic:
         env.pop('HORIZON_DEV_COMMANDS', None)
     if args.loaded_fixture:
-        env['HORIZON_HARNESS_LOADED_FIXTURE'] = '1'
         env['HORIZON_HARNESS_CLIENT_CONFIG'] = str(build / 'rust-client-config.json')
-    run([binary, '--resources', lab.RESOURCES, '--world', 'harness', '--seed', SEED, '--radius', 2 if args.loaded_fixture else 4], 'rust', game=True, cwd=rust_dir, env=env)
+    run([binary, '--resources', Path(os.environ.get('HORIZON_TEST_RESOURCES', lab.RESOURCES)), '--world', 'harness', '--seed', SEED, '--radius', 2 if args.loaded_fixture else 4], 'rust', game=True, cwd=rust_dir, env=env)
 
     if any(op['op'] == 'raid_state' for op in script):
         from raid_village_corpus import validate_native_inputs
@@ -633,7 +704,7 @@ def main():
         java = json.loads((build / 'client_config.json').read_text())
         if java.get('server_view') != 2 or java.get('server_simulation') != 2 or not java.get('client_loaded'):
             sys.exit(f'Java server/client-loaded prerequisite failed: {java}')
-        if not args.merchant_gate_fixture:
+        if any(name == 'loaded ticket removal' for name, _ in groups):
             for name in ['java.log', 'rust.log']:
                 waits = re.findall(r'harness paced wait: (\d+) ticks, (\d+) ms', (build / name).read_text())
                 if len(waits) != 2 or any(int(n) != ticks or not ticks * 50 <= int(ms) <= upper
@@ -642,13 +713,13 @@ def main():
         native = json.loads((build / 'rust-client-config.json').read_text())
         if native.get('render_setting') != 2 or native.get('simulation_setting') != 2 or not native.get('joined'):
             sys.exit(f'native settings/join prerequisite failed: {native}')
-    vanilla = [json.loads(l) for l in (build / 'vanilla.jsonl').open(encoding='utf-8')]
-    rust = [json.loads(l) for l in (build / 'rust.jsonl').open(encoding='utf-8')]
+    with (build / 'vanilla.jsonl').open(encoding='utf-8') as stream:
+        vanilla = [json.loads(line) for line in stream]
+    with (build / 'rust.jsonl').open(encoding='utf-8') as stream:
+        rust = [json.loads(line) for line in stream]
     if len(vanilla) != len(rust):
         sys.exit(f'record count differs: vanilla {len(vanilla)} rust {len(rust)}')
-    recorded_ops = [op for op in script if op['op'] in ('falling', 'destroy_progress', 'weather_state', 'chunk_ready', 'server_distances', 'map_state', 'frame_map_state', 'light', 'player_state', 'player_loop', 'mob_anger', 'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'map_files', 'merchant_state', 'merchant_saved_stats') or
-                    (op['op'] == 'cmd' and op.get('record', True)) or
-                    (op['op'] == 'tick' and op.get('record'))]
+    recorded_ops = [op for op in script if records(op)]
     if len(recorded_ops) != len(vanilla):
         sys.exit(f'script record count differs: expected {len(recorded_ops)}, got {len(vanilla)}')
     for op, reference in zip(recorded_ops, vanilla):
@@ -674,14 +745,14 @@ def main():
     commands_by_group = []
     index = 0
     for name, lines in groups:
-        n = sum(1 for op in lines if op['op'] in ('falling', 'destroy_progress', 'weather_state', 'chunk_ready', 'server_distances', 'map_state', 'frame_map_state', 'light', 'player_state', 'player_loop', 'mob_anger', 'projectile_saved_type', 'raid_state', 'menu_state', 'craft_menu_state', 'map_files', 'merchant_state', 'merchant_saved_stats') or (op['op'] == 'cmd' and op.get('record', True)) or (op['op'] == 'tick' and op.get('record')))
+        n = sum(1 for op in lines if records(op))
         commands_by_group.append((name, index, index + n))
         index += n
     mismatches = []
     failed_positions = set()
     for position, (v, r) in enumerate(zip(vanilla, rust)):
         assert v['cmd'] == r['cmd'], (v['cmd'], r['cmd'])
-        kind = ('strict_record' if v != r else None) if args.merchant_gate_fixture or args.merchant_crafted_fixture else compare(v, r, recorded_ops[position].get('comparison'))
+        kind = compare_strict(v, r) if args.merchant_gate_fixture or args.merchant_crafted_fixture or args.merchant_restock_fixture else compare(v, r, recorded_ops[position].get('comparison'))
         if kind:
             failed_positions.add(position)
             mismatches.append({'kind': kind, 'cmd': v['cmd'], 'vanilla': v, 'rust': r})
@@ -703,9 +774,13 @@ def main():
               'commands': total, 'mismatches': len(mismatches), 'groups': summary,
               'comparison_overrides': [
                   {'cmd': op['cmd'], 'comparison': op['comparison'],
-                   'vanilla_results': v['results'], 'rust_results': r['results']}
+                   'vanilla_results': v.get('results'), 'rust_results': r.get('results')}
                   for op, v, r in zip(recorded_ops, vanilla, rust) if op.get('comparison')],
-              'scope': 'Feedback and failure messages (text and resolved style), chat lines, and CommandResultCallback results of commands run by the single-player owner of an integrated server; world, entity and item effects through probe commands. Explicit positive_result operations compare presence only; their unmodified raw counts remain in the records and comparison_overrides.'}
+              'vanilla_help_projection': {
+                  'excluded_native_roots': sorted(HORIZON_ONLY_COMMAND_ROOTS),
+                  'native_count_guard': 'One successful integer callback must equal the complete raw usage-line count before subtracting excluded lines.',
+                  'raw_records': ['vanilla.jsonl', 'rust.jsonl']},
+              'scope': 'Feedback and failure messages (text and resolved style), chat lines, and CommandResultCallback results of commands run by the single-player owner of an integrated server; world, entity and item effects through probe commands. Explicit positive_result operations compare presence only; vanilla_help projects only declared Horizon-only native root usage after validating the complete raw callback count. Vanilla expected records are unchanged; unmodified raw counts remain in the records and comparison_overrides.'}
     for override in report['comparison_overrides']:
         print(f'{override["comparison"]}: {override["cmd"]}: '
               f'Java {override["vanilla_results"]}, Horizon {override["rust_results"]}', flush=True)
@@ -713,6 +788,27 @@ def main():
     if mismatches and not args.allow_gaps:
         sys.exit(f'{len(mismatches)} command execution mismatches; see {build}')
     print(f'Command execution parity report: {report_path}')
+
+
+ALWAYS_RECORDED_OPS = frozenset({
+    'falling', 'destroy_progress', 'weather_state', 'chunk_ready',
+    'server_distances', 'map_state', 'frame_map_state', 'light',
+    'player_state', 'player_loop', 'mob_anger', 'mob_repellent', 'projectile_saved_type',
+    'raid_state', 'menu_state', 'craft_menu_state', 'map_files', 'block_states',
+    'merchant_state', 'merchant_saved_stats', 'second_sounds', 'mob_target', 'warden_disturbance',
+})
+
+
+def records(op):
+    """Whether a command-harness script operation writes an output record."""
+    kind = op['op']
+    if kind in ALWAYS_RECORDED_OPS:
+        return True
+    if kind == 'cmd':
+        return op.get('record', True) is not False
+    if kind in ('tick', 'random_tick'):
+        return op.get('record') is True
+    return False
 
 
 def assemble(groups, unsynced_randoms=False):
@@ -853,10 +949,26 @@ def unordered_attributes(record):
 
 
 def masked(record):
-    text = json.dumps(record['messages'], ensure_ascii=False)
-    # GameRuleCommand registers the rules in identity-hash order, different
-    # in every JVM: compare /help's gamerule alternatives as a set.
-    text = GAMERULES.sub(lambda m: '/gamerule (' + '|'.join(sorted(m.group(1).split('|'))) + ')', text)
+    messages = record['messages']
+    if record.get('cmd') == '/help':
+        messages = json.loads(json.dumps(messages))
+        for line in messages:
+            if len(line) != 1:
+                continue
+            match = GAMERULES.fullmatch(line[0][0])
+            if match is None:
+                continue
+            alternatives = match.group(1).split('|')
+            pairs = list(zip(alternatives[::2], alternatives[1::2]))
+            # GameRules.visitGameRuleTypes visits GameRuleMap's identity-hash
+            # keySet, not the built-in registry's insertion order. Only rule
+            # identities are unordered: GameRuleCommand.register always adds
+            # each short name immediately before its minecraft-qualified alias.
+            if len(alternatives) % 2 == 0 and all(
+                    re.fullmatch(r'[a-z0-9_./-]+', short) and qualified == 'minecraft:' + short
+                    for short, qualified in pairs):
+                line[0][0] = '/gamerule (' + '|'.join(name for pair in sorted(pairs) for name in pair) + ')'
+    text = json.dumps(messages, ensure_ascii=False)
     for pattern, replacement in MASKS:
         text = pattern.sub(replacement, text)
     return text
@@ -873,21 +985,83 @@ def positive_result(record):
     return count > 0
 
 
+def vanilla_help(record):
+    """Project native root usage, never repairing an incorrect raw callback."""
+    messages, results = record.get('messages'), record.get('results')
+    if record.get('cmd') != '/help' or not isinstance(messages, list):
+        return None
+    if (not isinstance(results, list) or len(results) != 1 or
+            not isinstance(results[0], list) or len(results[0]) != 2 or
+            results[0][0] is not True or type(results[0][1]) is not int or
+            results[0][1] != len(messages)):
+        return None
+    kept, excluded = [], set()
+    for line in messages:
+        # HelpCommand sends one literal component per root's smart usage.
+        if (not isinstance(line, list) or len(line) != 1 or
+                not isinstance(line[0], list) or len(line[0]) != 2 or
+                not isinstance(line[0][0], str) or not line[0][0].startswith('/')):
+            return None
+        root = line[0][0][1:].split(' ', 1)[0]
+        if root in HORIZON_ONLY_COMMAND_ROOTS:
+            if root in excluded:
+                return None
+            excluded.add(root)
+        else:
+            kept.append(line)
+    return {**record, 'messages': kept, 'results': [[True, results[0][1] - len(excluded)]]}
+
+
+def json_values_equal(left, right):
+    """JSON booleans differ from numbers, but equivalent numeric spellings still match."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(json_values_equal(left[key], right[key]) for key in left)
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(json_values_equal(a, b) for a, b in zip(left, right))
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def valid_callbacks(results):
+    """The oracle's callback records are pairs of (boolean success, integer value)."""
+    return isinstance(results, list) and all(
+        isinstance(pair, list) and len(pair) == 2 and type(pair[0]) is bool and type(pair[1]) is int
+        for pair in results
+    )
+
+
+def compare_strict(v, r):
+    """Merchant fixtures compare whole raw records, without the default message masks."""
+    if not valid_callbacks(v.get('results')) or not valid_callbacks(r.get('results')) or not json_values_equal(v, r):
+        return 'strict_record'
+    return None
+
+
 def compare(v, r, comparison=None):
-    # Explicit per-operation scope for random counts (for example explosion
-    # fire). All raw feedback/results remain in the JSON and report; every
-    # other command still compares exact feedback, styles and results.
+    # Explicit per-operation scope retains all raw feedback/results in the JSON
+    # and report. The default still compares exact feedback, styles and results.
     if comparison == 'positive_result':
         left, right = positive_result(v), positive_result(r)
         return None if left is not None and right is not None and left == right else 'positive_result'
-    if comparison is not None:
+    if comparison == 'vanilla_help':
+        if v.get('cmd') != '/help':
+            return 'vanilla_help'
+        r = vanilla_help(r)
+        if r is None:
+            return 'vanilla_help'
+    elif comparison is not None:
         raise ValueError(f'unknown command comparison: {comparison}')
-    if v.get("state") != r.get("state"):
+    if not json_values_equal(v.get("state"), r.get("state")):
         return "state"
     if masked(v) != masked(r):
         return 'messages'
-    if v['results'] != r['results']:
-        if v['cmd'].startswith('/debug stop'):
+    left, right = v.get('results'), r.get('results')
+    if not valid_callbacks(left) or not valid_callbacks(right):
+        return 'results'
+    if left != right:
+        # Debug stop reports a wall-clock-dependent value, not different callback
+        # success flags or a different number of callbacks.
+        if v['cmd'].startswith('/debug stop') and len(left) == len(right) and all(
+                a[0] and b[0] for a, b in zip(left, right)):
             return None
         return 'results'
     return None
@@ -895,7 +1069,9 @@ def compare(v, r, comparison=None):
 
 def render(record):
     lines = [''.join(span[0] for span in m) for m in record['messages']]
-    return json.dumps({'messages': lines, 'styles': [[span[1] for span in m] for m in record['messages']], 'results': record['results']}, ensure_ascii=False)
+    # Missing callback fields are already mismatches; keep reporting them. The
+    # untouched raw rows in mismatches.jsonl retain missing versus explicit null.
+    return json.dumps({'messages': lines, 'styles': [[span[1] for span in m] for m in record['messages']], 'results': record.get('results')}, ensure_ascii=False)
 
 
 if __name__ == '__main__':

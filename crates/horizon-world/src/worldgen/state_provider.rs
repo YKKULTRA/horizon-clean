@@ -15,7 +15,7 @@ use super::{
     weighted::WeightedList,
 };
 use crate::block_properties::{BlockPropertiesRegistry, BlockProperty, BoundBlockProperty};
-use crate::registry::{BlockRegistry, BlockStateId, BlockStateJsonCodec};
+use crate::registry::{BlockRegistry, BlockStateId, BlockStateJsonCodec, StateSet};
 use horizon_core::random::{InvalidBound, RandomSource};
 use noise::NoiseProvider;
 use properties::StateProperties;
@@ -38,7 +38,7 @@ pub struct StateProviderBindings<'r> {
     rotations: OnceLock<Result<Rotations, String>>,
     integers: BTreeSet<(String, String)>,
     properties: OnceLock<Result<Arc<StateProperties>, String>>,
-    predicate_states: OnceLock<BTreeMap<BlockStateId, Arc<BTreeSet<BlockStateId>>>>,
+    predicate_states: OnceLock<BTreeMap<BlockStateId, Arc<StateSet>>>,
 }
 impl<'r> StateProviderBindings<'r> {
     pub fn registry(&self) -> &'r BlockRegistry {
@@ -204,11 +204,11 @@ impl PredicateBlockResolver for StateProviderBindings<'_> {
     ) -> Result<super::fluid_predicate::BoundFluidSet, DecodeError> {
         self.fluids.resolve(json)
     }
-    fn predicate_block_set(&self, json: &str) -> Result<Arc<BTreeSet<BlockStateId>>, DecodeError> {
+    fn predicate_block_set(&self, json: &str) -> Result<Arc<StateSet>, DecodeError> {
         let raw: Box<RawValue> = serde_json::from_str(json)?;
         let defaults = self.block_set(&raw)?;
         let states = self.predicate_states.get_or_init(|| {
-            let mut states = BTreeMap::<BlockStateId, BTreeSet<BlockStateId>>::new();
+            let mut states = BTreeMap::<BlockStateId, StateSet>::new();
             for id in 0..self.registry.len() {
                 let id = BlockStateId(id as u32);
                 let default = self.blocks[&self.registry.state(id).unwrap().name];
@@ -223,10 +223,7 @@ impl PredicateBlockResolver for StateProviderBindings<'_> {
             return Ok(states[&defaults[0]].clone());
         }
         Ok(Arc::new(
-            defaults
-                .iter()
-                .flat_map(|id| states[id].iter().copied())
-                .collect(),
+            defaults.iter().flat_map(|id| states[id].iter()).collect(),
         ))
     }
 }
@@ -516,6 +513,17 @@ impl BlockStateProvider {
                     .has_integer(state, property)
                     .ok_or(StateProviderError::InvalidState)?
                 {
+                    // 26.4 `RandomizedIntStateProvider.getState` (MC-313484)
+                    // validates the value range against the property before
+                    // sampling: a rejected range logs and returns the state
+                    // unmodified, consuming no draw. A sampled value below
+                    // the property minimum then throws in `setValue`.
+                    if !properties
+                        .integer_range_valid(state, property, values.bounds())
+                        .ok_or(StateProviderError::InvalidState)?
+                    {
+                        return Ok(Some(state));
+                    }
                     let value = values.sample(random)?;
                     Some(
                         properties
@@ -609,7 +617,7 @@ fn rotation_table(registry: &BlockRegistry) -> Result<Rotations, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nbt::Tag;
+    use horizon_core::nbt::Tag;
 
     /// air, stone, oak_log axis x/y/z, furnace facing the four horizontal
     /// ways, observer facing all six with `powered` false then true, and a

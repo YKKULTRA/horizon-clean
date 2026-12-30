@@ -19,8 +19,10 @@
 //! ```
 //! use horizon_client_render::hud::HudAtlas;
 //! use horizon_client_render::hud_kit::tabs::{self, TabStrip};
+//! use horizon_client_render::resource_source::ResourceSource;
 //!
-//! let atlas = HudAtlas::build(std::path::Path::new("/nonexistent")).unwrap();
+//! let resources = ResourceSource::directory(std::path::PathBuf::from("/nonexistent"));
+//! let atlas = HudAtlas::build(&resources).unwrap();
 //! let names = ["General", "Camera", "Build"].map(String::from);
 //! let strip = tabs::collapsed(&atlas, &names, 0, [8.0, 100.0, 112.0, 16.0]);
 //! assert_eq!(strip.label, "General");
@@ -108,6 +110,10 @@ pub struct Strip {
     pub pips: Vec<([f32; 4], bool)>,
 }
 
+pub(crate) fn collapsed_inset(atlas: &HudAtlas) -> f32 {
+    atlas.font.width("‹").max(atlas.font.width("›")) + ARROW_GAP
+}
+
 /// The strip for `names` with `selected` in `area` (`[x, y, w, h]`, GUI px): the selected name
 /// between `‹ ›` arrows, cut to fit, with pips under the area. Past the end, the last page.
 pub fn collapsed(atlas: &HudAtlas, names: &[String], selected: usize, area: [f32; 4]) -> Strip {
@@ -116,16 +122,13 @@ pub fn collapsed(atlas: &HudAtlas, names: &[String], selected: usize, area: [f32
     let selected = selected.min(n.saturating_sub(1));
     let text_y = y + ((h - LINE) / 2.0).floor();
     let centre = x + w / 2.0;
-    let arrow_w = atlas.font.width("‹").max(atlas.font.width("›"));
-    let room = (w - 2.0 * (arrow_w + ARROW_GAP)).max(0.0);
+    let inset = collapsed_inset(atlas);
+    let room = (w - 2.0 * inset).max(0.0);
     let name = names.get(selected).map_or("", String::as_str);
     let label = fit::ellipsize(atlas, name, room).into_owned();
     let label_w = atlas.font.width(&label).ceil();
     let left = (centre - label_w / 2.0).floor();
-    let arrows = [
-        [left - ARROW_GAP - arrow_w, text_y],
-        [left + label_w + ARROW_GAP, text_y],
-    ];
+    let arrows = [[left - inset, text_y], [left + label_w + ARROW_GAP, text_y]];
     // As many pips as fit across the area, a window round the selected one.
     let fit = (((w - PIP[0]) / PIP_STEP).floor() as usize + 1).min(n);
     let first = selected.saturating_sub(fit / 2).min(n - fit.min(n));
@@ -341,9 +344,7 @@ pub fn draw_tabs(batch: &mut HudBatch, atlas: &HudAtlas, strip: &TabStrip, alpha
 mod tests {
     use super::*;
 
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets")).unwrap()
-    }
+    use crate::hud::test_atlas as atlas;
 
     fn names(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -395,7 +396,7 @@ mod tests {
         }
         // The first page: its `‹` is drawn in the dimmed colour, its `›` in the arrow's.
         let alpha = |strip: &Strip, i: usize| {
-            let mut batch = HudBatch::new([854, 480]);
+            let mut batch = HudBatch::scratch([854, 480]);
             draw(&mut batch, &atlas, strip);
             let [ax, _] = strip.arrows[i];
             (batch.vertices.iter())
@@ -568,7 +569,7 @@ mod tests {
         let atlas = atlas();
         let pages: Vec<String> = (0..9).map(|i| format!("Page {i}")).collect();
         let area = [40.0, 10.0, 200.0, 12.0];
-        let mut batch = HudBatch::new([854, 480]);
+        let mut batch = HudBatch::scratch([854, 480]);
         let strip = tab_strip(&atlas, &pages, 4, area, 0.0);
         draw_tabs(&mut batch, &atlas, &strip, 1.0);
         for v in &batch.vertices {
@@ -597,7 +598,7 @@ mod tests {
         let pages: Vec<String> = (0..9).map(|i| format!("Page {i}")).collect();
         let area = [40.0, 10.0, 200.0, 12.0];
         let strip = tab_strip(&atlas, &pages, 4, area, 13.0);
-        let mut batch = HudBatch::new([854, 480]);
+        let mut batch = HudBatch::scratch([854, 480]);
         draw_tabs(&mut batch, &atlas, &strip, 1.0);
         assert!(!batch.vertices.is_empty());
         for v in &batch.vertices {
@@ -607,12 +608,12 @@ mod tests {
                 "{x} {y}"
             );
         }
-        let mut faded = HudBatch::new([854, 480]);
+        let mut faded = HudBatch::scratch([854, 480]);
         draw_tabs(&mut faded, &atlas, &strip, 0.0);
         assert!(faded.vertices.iter().all(|v| v.color >> 24 == 0));
         // A collapsed strip fades as a whole too.
         let narrow = tab_strip(&atlas, &pages, 4, [0.0, 0.0, 80.0, 12.0], 0.0);
-        let mut faded = HudBatch::new([854, 480]);
+        let mut faded = HudBatch::scratch([854, 480]);
         draw_tabs(&mut faded, &atlas, &narrow, 0.0);
         assert!(!faded.vertices.is_empty());
         assert!(faded.vertices.iter().all(|v| v.color >> 24 == 0));

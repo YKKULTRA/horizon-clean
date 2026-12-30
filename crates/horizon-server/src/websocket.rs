@@ -6,10 +6,11 @@
 use base64::Engine;
 use sha1::{Digest, Sha1};
 use std::{
+    collections::VecDeque,
     io::{self, Read, Write},
     net::TcpStream,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// What `Sec-WebSocket-Accept` answers for a `Sec-WebSocket-Key`.
@@ -117,8 +118,19 @@ impl Link {
             }
             Self::Tls(tls) => {
                 let mut connection = tls.connection.lock().unwrap();
-                connection.writer().write_all(data)?;
-                tls.send(&mut connection)
+                // The connection holds back only so much that isn't sent yet, 64 KiB by default.
+                let mut rest = data;
+                loop {
+                    let taken = connection.writer().write(rest)?;
+                    tls.send(&mut connection)?;
+                    rest = &rest[taken..];
+                    if rest.is_empty() {
+                        return Ok(());
+                    }
+                    if taken == 0 {
+                        return Err(io::ErrorKind::WriteZero.into());
+                    }
+                }
             }
         }
     }
@@ -166,30 +178,162 @@ impl Write for &Link {
     }
 }
 
+/// How long an authenticated client may say nothing before its socket is
+/// closed: any inbound bytes (a message, a ping, a pong) restart the clock,
+/// and the reader pings every [`PING_EVERY`] of that silence, which a real
+/// WebSocket client answers with a pong without the application doing
+/// anything. So an idle-but-alive client stays connected indefinitely, while
+/// one that vanished without a FIN (or stopped answering) gives its thread
+/// and its place among the management server's connections back within this
+/// long instead of parking them for good. Generous next to the 10 s the
+/// upgrade request gets in `management.rs`.
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const PING_EVERY: Duration = Duration::from_secs(60);
+
 /// One open WebSocket. Reads come from one thread; any thread may send.
 pub struct Socket {
     link: Link,
     reading: Mutex<()>,
+    /// The writer echoes this after any replies already queued, never from the reader.
+    peer_close: Mutex<Option<Vec<u8>>>,
+    /// Serialize the final Close with all writes, including keep-alive frames.
+    closed: Mutex<bool>,
+    ping_every: Duration,
+    idle_timeout: Duration,
+    /// When the last inbound bytes arrived.
+    last_seen: Mutex<Instant>,
+    /// Bytes read from the link past the last message's end, for the next
+    /// `read_text` call: a fill reads a chunk whatever the caller asked for.
+    incoming: Mutex<VecDeque<u8>>,
 }
 
 impl Socket {
     pub fn new(link: Link) -> io::Result<Self> {
-        link.set_read_timeout(None)?;
+        Self::with_timeouts(link, PING_EVERY, IDLE_TIMEOUT)
+    }
+
+    /// [`Socket::new`] with the keep-alive ping interval and idle timeout
+    /// given (tests use short ones).
+    pub(crate) fn with_timeouts(
+        link: Link,
+        ping_every: Duration,
+        idle_timeout: Duration,
+    ) -> io::Result<Self> {
+        let ping_every = if ping_every.is_zero() {
+            idle_timeout
+        } else {
+            ping_every
+        };
+        link.set_read_timeout(Some(ping_every))?;
         Ok(Self {
             link,
             reading: Mutex::new(()),
+            peer_close: Mutex::new(None),
+            closed: Mutex::new(false),
+            ping_every,
+            idle_timeout,
+            last_seen: Mutex::new(Instant::now()),
+            incoming: Mutex::new(VecDeque::new()),
         })
     }
 
+    /// Read `pending`'s bytes (then more from the link) into `out`; an EOF
+    /// first is [`io::ErrorKind::UnexpectedEof`], as `read_exact` reports.
+    fn read_exact(
+        &self,
+        pending: &mut VecDeque<u8>,
+        next_ping: &mut Instant,
+        out: &mut [u8],
+    ) -> io::Result<()> {
+        let mut filled = 0;
+        while filled < out.len() {
+            if pending.is_empty() && self.fill(pending, next_ping)? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the client closed the connection",
+                ));
+            }
+            let taken = pending.len().min(out.len() - filled);
+            for slot in &mut out[filled..filled + taken] {
+                *slot = pending.pop_front().unwrap();
+            }
+            filled += taken;
+        }
+        Ok(())
+    }
+
+    /// Top `pending` up from the link, waiting at most until the next
+    /// keep-alive ping is due or the idle timeout runs out, whichever is
+    /// first: a wait that expires pings the client (and waits again), unless
+    /// the client has now been silent for the whole idle timeout, which is a
+    /// [`io::ErrorKind::TimedOut`] error for the caller to close on. Any
+    /// bytes restart both clocks. 0 once the client closed the connection.
+    /// Bytes the client sent while the caller was processing the previous
+    /// message are queued on the link, not yet read, so an overdue deadline
+    /// still gets one bounded read before it is declared: only a read that
+    /// finds nothing times out.
+    fn fill(&self, pending: &mut VecDeque<u8>, next_ping: &mut Instant) -> io::Result<usize> {
+        loop {
+            let now = Instant::now();
+            let last_seen = *self.last_seen.lock().unwrap();
+            let idle_deadline = last_seen + self.idle_timeout;
+            let overdue = now >= idle_deadline;
+            if !overdue && now >= *next_ping {
+                self.send(PING, &[])?;
+                *next_ping = now + self.ping_every;
+                continue;
+            }
+            let wait = if overdue {
+                Duration::from_millis(1)
+            } else {
+                (*next_ping)
+                    .min(idle_deadline)
+                    .saturating_duration_since(now)
+            };
+            if wait.is_zero() {
+                continue;
+            }
+            self.link.set_read_timeout(Some(wait))?;
+            let mut buf = [0u8; 16 * 1024];
+            match self.link.read(&mut buf) {
+                Ok(0) => return Ok(0),
+                Ok(n) => {
+                    pending.extend(&buf[..n]);
+                    let seen = Instant::now();
+                    *self.last_seen.lock().unwrap() = seen;
+                    *next_ping = seen + self.ping_every;
+                    return Ok(n);
+                }
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    if Instant::now() >= *self.last_seen.lock().unwrap() + self.idle_timeout {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "the client has been idle too long",
+                        ));
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// The next text message, or `None` once the client closed the socket.
+    /// A client silent for [`Socket::new`]'s idle timeout is a
+    /// [`io::ErrorKind::TimedOut`] error instead.
     pub fn read_text(&self) -> io::Result<Option<String>> {
         let _reading = self.reading.lock().unwrap();
-        let mut stream = &self.link;
+        let mut incoming = self.incoming.lock().unwrap();
+        let pending: &mut VecDeque<u8> = &mut incoming;
+        let mut next_ping = *self.last_seen.lock().unwrap() + self.ping_every;
         let mut message = Vec::new();
         let mut text = false;
         loop {
             let mut head = [0u8; 2];
-            if let Err(e) = stream.read_exact(&mut head) {
+            if let Err(e) = self.read_exact(pending, &mut next_ping, &mut head) {
                 return if e.kind() == io::ErrorKind::UnexpectedEof {
                     Ok(None)
                 } else {
@@ -203,12 +347,12 @@ impl Socket {
             let length = match head[1] & 0x7f {
                 126 => {
                     let mut b = [0u8; 2];
-                    stream.read_exact(&mut b)?;
+                    self.read_exact(pending, &mut next_ping, &mut b)?;
                     u64::from(u16::from_be_bytes(b))
                 }
                 127 => {
                     let mut b = [0u8; 8];
-                    stream.read_exact(&mut b)?;
+                    self.read_exact(pending, &mut next_ping, &mut b)?;
                     u64::from_be_bytes(b)
                 }
                 n => u64::from(n),
@@ -224,15 +368,16 @@ impl Socket {
                 return Err(invalid("the message is longer than 65536 bytes"));
             }
             let mut mask = [0u8; 4];
-            stream.read_exact(&mut mask)?;
+            self.read_exact(pending, &mut next_ping, &mut mask)?;
             let mut payload = vec![0u8; length as usize];
-            stream.read_exact(&mut payload)?;
+            self.read_exact(pending, &mut next_ping, &mut payload)?;
             for (i, b) in payload.iter_mut().enumerate() {
                 *b ^= mask[i % 4];
             }
             match opcode {
                 CLOSE => {
-                    let _ = self.send(CLOSE, &payload[..payload.len().min(2)]);
+                    payload.truncate(2);
+                    *self.peer_close.lock().unwrap() = Some(payload);
                     return Ok(None);
                 }
                 PING => self.send(0x0a, &payload)?,
@@ -263,7 +408,8 @@ impl Socket {
 
     /// Closes with a status code (1000: normal).
     pub fn close(&self, code: u16) {
-        let _ = self.send(CLOSE, &code.to_be_bytes());
+        let echo = self.peer_close.lock().unwrap().take();
+        let _ = self.send(CLOSE, echo.as_deref().unwrap_or(&code.to_be_bytes()));
         self.link.shutdown();
     }
 
@@ -281,6 +427,11 @@ impl Socket {
             }
         }
         frame.extend_from_slice(payload);
+        let mut closed = self.closed.lock().unwrap();
+        if *closed {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        *closed = opcode == CLOSE;
         self.link.write_all(&frame)
     }
 }
@@ -317,7 +468,53 @@ mod tests {
         f
     }
 
+    /// Longer than the 64 KiB rustls holds back for a connection by default.
     #[test]
+    fn a_long_message_goes_whole_over_tls() {
+        use crate::management_tls as tls;
+        let dir = std::env::temp_dir().join(format!("horizon-wss-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let password = tls::generate(&dir, "").unwrap();
+        let server = tls::load(&dir, tls::GENERATED, &password).unwrap();
+        let store = std::fs::read(dir.join(tls::GENERATED)).unwrap();
+        let store = p12_keystore::KeyStore::from_pkcs12(&store, &password).unwrap();
+        let certificate = &store.private_key_chain().unwrap().1.chain()[0];
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate.as_der().to_vec().into()).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(Arc::new(tls::ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let long = "x".repeat(300_000);
+        let sent = long.clone();
+        let sending = std::thread::spawn(move || {
+            let link = Link::tls(&listener.accept().unwrap().0, server.config).unwrap();
+            let socket = Socket::new(link).unwrap();
+            assert_eq!(socket.read_text().unwrap().as_deref(), Some("list"));
+            socket.send_text(&sent)
+        });
+        let client =
+            rustls::ClientConnection::new(Arc::new(client), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut stream = rustls::StreamOwned::new(client, stream);
+        stream.write_all(&frame(true, TEXT, b"list")).unwrap();
+        let mut head = [0; 10];
+        stream.read_exact(&mut head).unwrap();
+        assert_eq!(head[..2], [0x80 | TEXT, 127]);
+        assert_eq!(head[2..], (long.len() as u64).to_be_bytes());
+        let mut body = vec![0; long.len()];
+        let whole = stream.read_exact(&mut body);
+        sending.join().unwrap().unwrap();
+        whole.unwrap();
+        assert!(body == long.as_bytes());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn messages_come_whole_and_pings_get_pongs() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
@@ -333,18 +530,18 @@ mod tests {
         assert_eq!(socket.read_text().unwrap().as_deref(), Some("{\"a\":1}"));
         assert_eq!(socket.read_text().unwrap(), Some(long));
         assert_eq!(socket.read_text().unwrap(), None);
+        // A pipelined Close must follow the outstanding reply and be the final frame.
         socket.send_text("ok").unwrap();
-        let mut got = [0u8; 8];
-        client.read_exact(&mut got).unwrap();
-        // The pong, then the close's echo; the text after it.
-        assert_eq!(&got[..4], &[0x8a, 2, b'h', b'i']);
-        assert_eq!(&got[4..8], &[0x88, 2, 0x03, 0xe8]);
-        let mut text = [0u8; 4];
-        client.read_exact(&mut text).unwrap();
-        assert_eq!(&text, &[0x81, 2, b'o', b'k']);
+        socket.close(1001);
+        assert!(socket.send_text("late").is_err());
+        assert_eq!(server_frame(&mut client), (0x0a, b"hi".to_vec()));
+        assert_eq!(server_frame(&mut client), (TEXT, b"ok".to_vec()));
+        assert_eq!(server_frame(&mut client), (CLOSE, vec![0x03, 0xe8]));
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
     }
 
     #[test]
+    #[ignore = "daily"]
     fn control_frames_must_be_whole_and_short() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         for (sent, ok) in [
@@ -365,7 +562,92 @@ mod tests {
         }
     }
 
+    /// A server frame of at most 125 bytes, as `Socket::send` writes pings and pongs.
+    fn server_frame(client: &mut TcpStream) -> (u8, Vec<u8>) {
+        let mut head = [0u8; 2];
+        client.read_exact(&mut head).unwrap();
+        let mut payload = vec![0u8; (head[1] & 0x7f) as usize];
+        client.read_exact(&mut payload).unwrap();
+        (head[0] & 0x0f, payload)
+    }
+
     #[test]
+    #[ignore = "daily"]
+    fn a_silent_client_times_out_instead_of_parking_the_reader() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let socket = Socket::with_timeouts(
+            Link::plain(&listener.accept().unwrap().0).unwrap(),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let error = socket.read_text().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+        // The reader pinged the client while waiting for it.
+        assert_eq!(server_frame(&mut client), (PING, Vec::new()));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_frame_queued_while_processing_is_not_idle() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let socket = Socket::with_timeouts(
+            Link::plain(&listener.accept().unwrap().0).unwrap(),
+            Duration::from_millis(50),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        client.write_all(&frame(true, TEXT, b"queued")).unwrap();
+        // The caller comes back for the next message only after the idle
+        // timeout: the frame was queued on the link meanwhile, so it counts
+        // as activity instead of a timeout.
+        std::thread::sleep(Duration::from_millis(350));
+        assert_eq!(socket.read_text().unwrap().as_deref(), Some("queued"));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn pongs_keep_an_idle_client_alive_past_the_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let socket = Arc::new(
+            Socket::with_timeouts(
+                Link::plain(&listener.accept().unwrap().0).unwrap(),
+                Duration::from_millis(50),
+                Duration::from_millis(400),
+            )
+            .unwrap(),
+        );
+        let reader = {
+            let socket = socket.clone();
+            std::thread::spawn(move || socket.read_text())
+        };
+        // Twelve ping/pong rounds take at least 12 * 50 ms of silence each
+        // restarted: longer than the 400 ms timeout a silent client gets.
+        for _ in 0..12 {
+            assert_eq!(server_frame(&mut client), (PING, Vec::new()));
+            client.write_all(&frame(true, 0x0a, b"")).unwrap();
+        }
+        client.write_all(&frame(true, TEXT, b"alive")).unwrap();
+        assert_eq!(reader.join().unwrap().unwrap().as_deref(), Some("alive"));
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn unmasked_and_oversized_frames_are_refused() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();

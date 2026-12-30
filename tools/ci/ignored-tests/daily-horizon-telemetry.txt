@@ -1,0 +1,15 @@
+# The daily tests of horizon-telemetry: each is #[ignore = "daily"] in its source and runs once a day in the daily run,
+# where it must pass (README.md). Rows: PACKAGE TEST TARGET daily REASON, sorted; tools/ci/move_to_daily.py writes them.
+horizon-telemetry a_failing_server_is_retried_later_and_keeps_the_items test:consent_gating daily network
+horizon-telemetry a_refused_batch_is_dropped test:consent_gating daily network
+horizon-telemetry an_outdated_consent_sends_nothing test:consent_gating daily network
+horizon-telemetry an_upgraded_install_mints_persists_and_reuses_its_delete_secret test:consent_gating daily network
+horizon-telemetry everything_off_sends_nothing_and_deletes_what_waited test:consent_gating daily network
+horizon-telemetry never_asked_sends_nothing test:consent_gating daily network
+horizon-telemetry only_the_allowed_kinds_leave_in_one_compressed_batch test:consent_gating daily network
+horizon-telemetry the_preview_is_what_would_be_sent_and_deletion_names_the_install test:consent_gating daily network
+horizon-telemetry a_batch_too_large_once_compressed_is_sent_in_halves test:consent_gating daily network
+horizon-telemetry a_batch_refused_as_too_large_is_tried_smaller test:consent_gating daily network
+horizon-telemetry a_refusal_that_is_not_about_the_items_keeps_them test:consent_gating daily network
+horizon-telemetry a_change_of_consent_stops_the_batches_after_it test:consent_gating daily network
+horizon-telemetry nothing_is_sent_without_the_lock test:consent_gating daily network

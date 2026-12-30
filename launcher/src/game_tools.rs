@@ -24,7 +24,9 @@ const CTL: &str = if cfg!(windows) {
 };
 
 /// The control endpoint of a game started by `play`: a Unix socket, or on Windows the
-/// file naming a localhost port and its token.
+/// file naming a localhost port and its token. The game chmods a Unix socket 0600 on bind
+/// and refuses a data folder others can write to, so neither the socket nor its folder
+/// being merely traversable (0755) exposes it.
 pub fn socket_path() -> PathBuf {
     backend::data_dir().join(if cfg!(unix) {
         "game-control.sock"
@@ -66,20 +68,28 @@ fn default_endpoint(
     .join("horizon-control.sock")
 }
 
+/// This process's user: the owner of `/proc/self` where there is one, else of the home folder
+/// (`control::own_uid` in horizon-client).
+#[cfg(unix)]
+fn own_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self")
+        .ok()
+        .or_else(|| std::fs::metadata(std::env::var_os("HOME")?).ok())
+        .map(|m| m.uid())
+}
+
 /// The user's id when the temporary directory is shared by every user (`control::fallback_dir`
-/// in horizon-client): the owner of `/proc/self`, else of the home folder.
+/// in horizon-client): [`own_uid`], when the temporary directory is shared.
 fn shared_temp_uid(temp: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::fs::PermissionsExt;
         let shared = std::fs::metadata(temp).is_ok_and(|m| m.permissions().mode() & 0o002 != 0);
         if !shared {
             return None;
         }
-        std::fs::metadata("/proc/self")
-            .ok()
-            .or_else(|| std::fs::metadata(std::env::var_os("HOME")?).ok())
-            .map(|m| m.uid())
+        own_uid()
     }
     #[cfg(not(unix))]
     {
@@ -110,11 +120,26 @@ fn current_endpoint() -> PathBuf {
     )
 }
 
+/// A Unix socket worth mistaking for the game: a real socket, owned by this user (or root) and
+/// not world-writable (`control::check_socket_file` in horizon-client, its client-side
+/// half). A game of an older version leaves its socket 0755 (0775 under a group umask), its
+/// umask: other users cannot write to that, so cannot connect either. A socket anyone can
+/// write to does not answer here, however a shared folder came to hold it.
+#[cfg(unix)]
+fn trusted_socket(path: &Path) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.file_type().is_socket()
+            && meta.permissions().mode() & 0o002 == 0
+            && (meta.uid() == 0 || own_uid().is_some_and(|uid| uid == meta.uid()))
+    })
+}
+
 /// Whether a game answers on an endpoint. The file alone says nothing: a crashed game leaves it.
 fn answers(path: &Path) -> bool {
     #[cfg(unix)]
     if path.extension().is_none_or(|e| e != "json") {
-        return std::os::unix::net::UnixStream::connect(path).is_ok();
+        return trusted_socket(path) && std::os::unix::net::UnixStream::connect(path).is_ok();
     }
     tcp_answers(path).unwrap_or(false)
 }
@@ -143,29 +168,89 @@ pub struct GameTools {
     /// The installed version this `horizon-ctl` belongs to.
     tag: String,
     /// The endpoint it talks to.
-    endpoint: PathBuf,
+    endpoint: Option<PathBuf>,
+    /// Pins the selected build and its resources through the supervisor's exit.
+    _guard: Option<backend::RuntimeGuard>,
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
     tools: Vec<Value>,
 }
 
+enum Target<'a> {
+    Endpoint(PathBuf),
+    Isolated {
+        guard: backend::RuntimeGuard,
+        developer: bool,
+        home: &'a Path,
+        jars: Option<&'a Path>,
+    },
+}
+
 impl GameTools {
     /// Start `horizon-ctl mcp` of an installed version and read its tools.
     pub fn start(tag: &str) -> Result<Self, String> {
-        Self::start_on(tag, current_endpoint())
+        // Discovery only asks for tool descriptions. Do not connect to, or
+        // authenticate with, an existing game until the caller uses a tool.
+        Self::start_on(tag, Target::Endpoint(socket_path()))
     }
 
-    fn start_on(tag: &str, endpoint: PathBuf) -> Result<Self, String> {
+    pub fn isolated(
+        tag: &str,
+        guard: backend::RuntimeGuard,
+        developer: bool,
+        home: &Path,
+        jars: Option<&Path>,
+    ) -> Result<Self, String> {
+        Self::start_on(
+            tag,
+            Target::Isolated {
+                guard,
+                developer,
+                home,
+                jars,
+            },
+        )
+    }
+
+    fn start_on(tag: &str, target: Target<'_>) -> Result<Self, String> {
         let ctl = backend::version_dir(tag).join(CTL);
         if !ctl.exists() {
             return Err(format!("{tag} has no {CTL}"));
         }
-        let mut child = horizon_launcher::process::command(&ctl)
-            .arg("--socket")
-            .arg(&endpoint)
-            .arg("mcp")
+        let mut command = horizon_launcher::process::command(&ctl);
+        let (endpoint, guard) = match target {
+            Target::Endpoint(path) => {
+                command.arg("--socket").arg(&path).arg("mcp");
+                (Some(path), None)
+            }
+            Target::Isolated {
+                guard,
+                developer,
+                home,
+                jars,
+            } => {
+                command
+                    .args(["mcp", "--isolated"])
+                    // The controller checks this instance's No AI setting on each call.
+                    // It gives the game its own fresh home.
+                    .env("HORIZON_HOME", home)
+                    .env_remove("HORIZON_CONTROL")
+                    .env_remove("HORIZON_SESSION_FILE")
+                    .env_remove("HORIZON_ACCOUNT_SESSIONS")
+                    .env_remove("HORIZON_AGENT_JARS")
+                    .env(
+                        "HORIZON_AGENT_DEVELOPER_SINGLE_PLAYER",
+                        if developer { "1" } else { "0" },
+                    );
+                if let Some(dir) = jars {
+                    command.env("HORIZON_AGENT_JARS", dir);
+                }
+                (None, Some(guard))
+            }
+        };
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -176,22 +261,34 @@ impl GameTools {
         let mut tools = Self {
             tag: tag.to_owned(),
             endpoint,
+            _guard: guard,
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout,
             next_id: 0,
             tools: Vec::new(),
         };
-        tools.rpc(
+        let init = tools.rpc(
             // The child is whichever `horizon-ctl` the player has installed, so open with the
             // handshake revision: older versions do not know the stateless one.
             "initialize",
             json!({ "protocolVersion": horizon_mcp::LEGACY, "capabilities": {},
                     "clientInfo": { "name": "horizon-launcher", "version": backend::VERSION } }),
         )?;
+        if tools.endpoint.is_none() && init["serverInfo"]["name"] != "horizon-ctl-isolated" {
+            return Err(
+                "This build has no isolated controller. Install a matching agent build.".into(),
+            );
+        }
         tools.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))?;
         let listed = tools.rpc("tools/list", json!({}))?;
-        tools.tools = prefixed(&listed["tools"]);
+        let isolated = tools.endpoint.is_none();
+        if isolated && !supports_session(&listed["tools"]) {
+            return Err(
+                json!({"kind":"api","error":"isolated_launch_schema_mismatch"}).to_string(),
+            );
+        }
+        tools.tools = prefixed(&listed["tools"], isolated);
         Ok(tools)
     }
 
@@ -200,23 +297,36 @@ impl GameTools {
         &self.tools
     }
 
+    pub fn stopped(&mut self) -> bool {
+        self.stdin.is_none() || matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
     /// Call a `game_` tool; the result is horizon-ctl's (text and image content). The game can
     /// start, stop or turn Agent Control on between two calls, and an installed horizon-ctl keeps
     /// the endpoint it started with, so another endpoint means another child.
     pub fn call(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         let inner = name.strip_prefix(PREFIX).ok_or("not a game tool")?;
-        let endpoint = current_endpoint();
-        if endpoint != self.endpoint {
-            *self = Self::start_on(&self.tag, endpoint)?;
+        if let Some(previous) = &self.endpoint {
+            let endpoint = current_endpoint();
+            if endpoint.as_path() != previous {
+                *self = Self::start_on(&self.tag, Target::Endpoint(endpoint))?;
+            }
         }
         let result = self.rpc("tools/call", json!({ "name": inner, "arguments": args }))?;
-        Ok(explain_unreachable(result))
+        Ok(if self.endpoint.is_some() {
+            explain_unreachable(result)
+        } else {
+            result
+        })
     }
 
     fn send(&mut self, message: &Value) -> Result<(), String> {
-        writeln!(self.stdin, "{message}")
-            .and_then(|_| self.stdin.flush())
-            .map_err(|e| format!("horizon-ctl stopped: {e}"))
+        let stdin = self.stdin.as_mut().ok_or("horizon-ctl stopped")?;
+        if let Err(error) = writeln!(stdin, "{message}").and_then(|_| stdin.flush()) {
+            self.stdin.take();
+            return Err(format!("horizon-ctl stopped: {error}"));
+        }
+        Ok(())
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
@@ -227,7 +337,10 @@ impl GameTools {
         loop {
             line.clear();
             match self.stdout.read_line(&mut line) {
-                Ok(0) | Err(_) => return Err("horizon-ctl stopped".into()),
+                Ok(0) | Err(_) => {
+                    self.stdin.take();
+                    return Err("horizon-ctl stopped".into());
+                }
                 Ok(_) => {}
             }
             let Ok(reply) = serde_json::from_str::<Value>(&line) else {
@@ -246,13 +359,42 @@ impl GameTools {
 
 impl Drop for GameTools {
     fn drop(&mut self) {
+        if self.endpoint.is_none() {
+            // EOF tells the owner to save and reap the game before locks go away.
+            self.stdin.take();
+            let end = std::time::Instant::now() + Duration::from_secs(35);
+            while std::time::Instant::now() < end {
+                match self.child.try_wait() {
+                    Ok(Some(_)) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(_) => break,
+                }
+            }
+        }
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
 
+fn supports_session(tools: &Value) -> bool {
+    tools.as_array().is_some_and(|list| {
+        list.iter().any(|tool| {
+            let props = &tool["inputSchema"]["properties"];
+            tool["name"] == "launch"
+                && ["game", "resources", "mode", "require-mod"]
+                    .iter()
+                    .all(|&key| props[key]["type"] == "string")
+                && props["mode"]["enum"].as_array().is_some_and(|modes| {
+                    ["logic", "rendered"]
+                        .iter()
+                        .all(|&mode| modes.iter().any(|entry| entry == mode))
+                })
+        })
+    })
+}
+
 /// horizon-ctl's tools as the launcher offers them.
-fn prefixed(tools: &Value) -> Vec<Value> {
+fn prefixed(tools: &Value, isolated: bool) -> Vec<Value> {
     tools
         .as_array()
         .into_iter()
@@ -261,11 +403,13 @@ fn prefixed(tools: &Value) -> Vec<Value> {
         .map(|t| {
             let mut t = t.clone();
             t["name"] = format!("{PREFIX}{}", t["name"].as_str().unwrap_or_default()).into();
-            t["description"] = format!(
-                "In the running game (start it with play): {}",
-                t["description"].as_str().unwrap_or_default()
-            )
-            .into();
+            let scope = if isolated {
+                "In the private game started by play_isolated"
+            } else {
+                "In the running game (start it with play)"
+            };
+            t["description"] =
+                format!("{scope}: {}", t["description"].as_str().unwrap_or_default()).into();
             t
         })
         .collect()
@@ -330,14 +474,38 @@ mod tests {
         });
     }
 
-    /// What a crashed game leaves: the file, and nothing on its port.
+    /// The token of a crashed game's file: no live endpoint here accepts it.
+    const STALE_TOKEN: &str = "crashed-game";
+
+    /// What a crashed game leaves: the file, and nothing on its port. The system may hand that
+    /// port to anything, a parallel test's live endpoint included, so the file's token is one no
+    /// live endpoint here accepts.
     fn stale_endpoint(path: &Path) {
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
-        write_endpoint(path, port, "secret");
+        write_endpoint(path, port, STALE_TOKEN);
+    }
+
+    /// The race behind a Windows red: a stale file's port reused by another test's live endpoint.
+    #[test]
+    fn a_stale_endpoint_whose_port_another_game_took_does_not_answer() {
+        let dir = scratch("reused");
+        let (own, default, live) = (
+            dir.join("game-control.json"),
+            dir.join("default.json"),
+            dir.join("live.json"),
+        );
+        live_endpoint(&live);
+        let port = serde_json::from_str::<Value>(&std::fs::read_to_string(&live).unwrap()).unwrap()
+            ["port"]
+            .as_u64()
+            .unwrap() as u16;
+        write_endpoint(&default, port, STALE_TOKEN);
+        assert_eq!(choose_endpoint(own.clone(), default), own);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -429,13 +597,78 @@ mod tests {
         }
     }
 
+    /// A socket anyone can write to is not this user's game, were it planted in a shared
+    /// folder at the endpoint; owner-only is the game's own bound socket.
+    #[cfg(unix)]
+    #[test]
+    fn a_world_writable_socket_is_not_the_game() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("sockmode");
+        let path = dir.join("game-control.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(!answers(&path));
+        // An older game's socket under a group umask (0775) is still this user's own.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(answers(&path));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(answers(&path));
+        drop(_listener);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn discovering_the_controller_never_contacts_the_players_endpoint() {
+        const CHILD: &str = "HORIZON_TEST_GAME_DISCOVERY";
+        if std::env::var_os(CHILD).is_some() {
+            // Discovery fails cleanly if the installed build has no controller.
+            assert!(GameTools::start("missing-build").is_err());
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let endpoint = root.path().join("ordinary.json");
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        write_endpoint(&endpoint, listener.local_addr().unwrap().port(), "unused");
+        let status = horizon_launcher::process::command(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "game_tools::tests::discovering_the_controller_never_contacts_the_players_endpoint",
+            ])
+            .env(CHILD, "1")
+            .env("HORIZON_HOME", root.path().join("game"))
+            .env("HORIZON_LAUNCHER_HOME", root.path().join("launcher"))
+            .env("HORIZON_CONTROL", endpoint)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn isolated_launch_refuses_a_controller_with_ordinary_or_partial_options() {
+        let mut tools = json!([{"name":"launch","inputSchema":{"properties":{
+            "game":{"type":"string"},"resources":{"type":"string"},
+            "require-mod":{"type":"string"},"offscreen":{"type":"boolean"}
+        }}}]);
+        assert!(!supports_session(&tools));
+        let mode = &mut tools[0]["inputSchema"]["properties"]["mode"];
+        *mode = json!({"type":"string","enum":["rendered"]});
+        assert!(!supports_session(&tools));
+        tools[0]["inputSchema"]["properties"]["mode"]["enum"] = json!(["logic", "rendered"]);
+        assert!(supports_session(&tools));
+    }
+
     #[test]
     fn offers_the_game_tools_prefixed_without_launch() {
         let listed = json!([
             { "name": "launch", "description": "start", "inputSchema": {} },
             { "name": "click_slot", "description": "Click a slot", "inputSchema": { "type": "object" } },
         ]);
-        let tools = prefixed(&listed);
+        let tools = prefixed(&listed, false);
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["name"], "game_click_slot");
         assert!(tools[0]["description"]

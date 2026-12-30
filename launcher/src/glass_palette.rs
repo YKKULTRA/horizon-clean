@@ -13,6 +13,7 @@ use horizon_launcher::browser::Project;
 use horizon_launcher::instances::Kind as InstanceKind;
 use horizon_theme::glass::ink;
 use std::path::PathBuf;
+use std::sync::{Arc, Weak};
 
 /// Commands listed at most (`slice(0, 8)`).
 const SHOWN: usize = 8;
@@ -22,16 +23,48 @@ pub(super) struct Palette {
     focus: FocusHandle,
     /// The highlighted command.
     index: usize,
-    /// The registry's mods for the query [`asked`](Self::asked) last.
     pub(super) mods: Vec<Project>,
     asked: String,
-    /// The registry search's number: an answer to an older one is dropped.
-    pub(super) search: u64,
+    /// Only this open palette, on this target and query, owns the token.
+    search: Arc<()>,
+}
+
+impl Palette {
+    pub(super) fn new(focus: FocusHandle) -> Self {
+        Self {
+            query: LineEdit::new(String::new(), 80, 40),
+            focus,
+            index: 0,
+            mods: Vec::new(),
+            asked: String::new(),
+            search: Arc::default(),
+        }
+    }
+
+    pub(super) fn reset_mods(&mut self) {
+        self.mods.clear();
+        self.asked.clear();
+        self.search = Arc::default();
+    }
+
+    pub(super) fn begin_mods(&mut self, query: &str) -> Weak<()> {
+        self.reset_mods();
+        self.asked.push_str(query);
+        Arc::downgrade(&self.search)
+    }
+
+    pub(super) fn accept_mods(&mut self, search: &Weak<()>, mods: Vec<Project>) -> bool {
+        if !search.ptr_eq(&Arc::downgrade(&self.search)) {
+            return false;
+        }
+        self.mods = mods;
+        true
+    }
 }
 
 #[derive(Clone)]
 enum Run {
-    Play(String),
+    Play(String, PathBuf),
     Go(Page),
     NewInstance,
     Folder(PathBuf),
@@ -45,27 +78,39 @@ struct Command {
     run: Run,
 }
 
+/// A row can outlive a refresh. Match its original folder and repeat the
+/// registry uniqueness check before changing selection or starting a game.
+pub(super) fn play_target<'a>(
+    list: &'a [instances::Instance],
+    id: &str,
+    work: &std::path::Path,
+) -> Option<&'a instances::Instance> {
+    let i = list.iter().find(|i| i.id == id && i.work == work)?;
+    match i.kind {
+        InstanceKind::Pack => crate::instances_page::registry_pack_on_home(list, work),
+        InstanceKind::Default | InstanceKind::Own => Some(i),
+        InstanceKind::Port => None,
+    }
+}
+
 impl Launcher {
     /// ⌘K: the palette opens, or closes when it is open.
     pub(super) fn palette_toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_some() {
+        if let Some(open) = self.palette.take() {
+            self.palette_leaving = Some(open);
             window.focus(&self.root_focus, cx);
             return;
         }
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        self.palette = Some(Palette {
-            query: LineEdit::new(String::new(), 80, 40),
-            focus,
-            index: 0,
-            mods: Vec::new(),
-            asked: String::new(),
-            search: 0,
-        });
+        self.palette = Some(Palette::new(focus));
     }
 
     fn palette_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
+        // Kept a moment, to ease out as it came in.
+        if let Some(open) = self.palette.take() {
+            self.palette_leaving = Some(open);
+        }
         window.focus(&self.root_focus, cx);
     }
 
@@ -76,18 +121,20 @@ impl Launcher {
             .map_or_else(|| "Horizon".to_owned(), |i| i.name.clone());
         let mut all = Vec::new();
         for i in &self.instances.list {
-            if matches!(i.kind, InstanceKind::Default | InstanceKind::Own) {
+            if matches!(i.kind, InstanceKind::Default | InstanceKind::Own)
+                || (i.kind == InstanceKind::Pack
+                    && crate::instances_page::registry_pack_on_home(&self.instances.list, &i.work)
+                        .is_some())
+            {
                 all.push(Command {
                     label: trf("Play {name}", &[("name", &i.name)]),
                     hint: tr("Instance").to_string(),
-                    run: Run::Play(i.id.clone()),
+                    run: Run::Play(i.id.clone(), i.work.clone()),
                 });
             }
         }
         // `in_top_bar`: a page the top bar hides stays out of the palette too.
-        for (page, label, _) in
-            Page::in_top_bar(self.wardrobe_shown()).chain([(Page::Settings, "Settings", "")])
-        {
+        for (page, label, _) in Page::in_top_bar().chain([(Page::Settings, "Settings", "")]) {
             all.push(Command {
                 label: trf("Open {page}", &[("page", tr(label))]),
                 hint: tr("Page").to_string(),
@@ -135,15 +182,14 @@ impl Launcher {
     fn palette_run(&mut self, run: Run, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_close(window, cx);
         match run {
-            Run::Play(id) => {
-                let Some(instance) = self.instances.list.iter().find(|i| i.id == id).cloned()
-                else {
+            Run::Play(id, work) => {
+                let Some(instance) = play_target(&self.instances.list, &id, &work).cloned() else {
                     return;
                 };
                 self.select_instance(&instance);
                 self.go(Page::Play);
                 // Play only when the Play button would; otherwise the page says what it needs.
-                let running = self.client.is_some() || self.starting_client.is_some();
+                let running = self.selected_game_busy();
                 let prepared = self.selected().is_some_and(|t| backend::is_prepared(t));
                 if instance.java.is_some() || starts_now(prepared, self.preparing, running) {
                     self.play();
@@ -156,8 +202,7 @@ impl Launcher {
                 crate::glass_toast::open(cx, &home);
             }
             Run::Install(p) => {
-                let p = *p;
-                self.mods_install(p.source, p.id.clone(), Some(p));
+                self.mods_install(crate::mods_page::InstallRequest::Palette(p));
             }
             Run::Remove(id) => {
                 let _ = self.mods_remove(&id);
@@ -167,17 +212,19 @@ impl Launcher {
 
     /// From two letters on, the registry is asked once for each new query.
     fn palette_ask(&mut self) {
+        self.mods_load();
         let Some(p) = self.palette.as_mut() else {
             return;
         };
         let q = p.query.text().trim().to_lowercase();
-        if q.chars().count() < 2 || q == p.asked {
+        if q == p.asked {
             return;
         }
-        p.asked = q.clone();
-        p.search += 1;
-        let search = p.search;
-        self.palette_mods(&q, search);
+        let search = p.begin_mods(&q);
+        self.mods.palette_offers.clear();
+        if q.chars().count() >= 2 {
+            self.palette_mods(q, search);
+        }
     }
 
     pub(super) fn palette_overlay(
@@ -185,6 +232,35 @@ impl Launcher {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
+        if self.palette.is_some() {
+            self.palette_leaving = None;
+            let p = motion::toward("palette", true, motion::POP);
+            return self.palette_layer(p, false, window, cx);
+        }
+        // Closed: it eases out as it came in, drawn from what it held when it closed.
+        let p = motion::toward("palette", false, motion::POP);
+        if p <= 0. {
+            self.palette_leaving = None;
+            return None;
+        }
+        let ghost = self.palette_leaving.take()?;
+        self.palette = Some(ghost);
+        let layer = self.palette_layer(p, true, window, cx);
+        self.palette_leaving = self.palette.take();
+        layer
+    }
+
+    /// The palette over the dimmed launcher, `shown` of the way in (0 to 1). `leaving`: it is
+    /// easing out, and takes no presses.
+    fn palette_layer(
+        &mut self,
+        shown: f32,
+        leaving: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let rise = motion::POP_RISE * (1. - shown);
+        let shown = shown.clamp(0., 1.);
         let p = self.palette.as_ref()?;
         let t = self.theme;
         let raw = p.query.text().to_string();
@@ -213,6 +289,7 @@ impl Launcher {
         let field = div()
             .id("palette-search")
             .track_focus(&focus)
+            .child(crate::pad_nav::field(&focus))
             .flex()
             .items_center()
             .gap(px(12.))
@@ -264,6 +341,8 @@ impl Launcher {
                 cx.stop_propagation();
                 cx.notify();
             }));
+        let field =
+            crate::a11y::text_input("palette-search", field, tr("Search commands"), raw.as_str());
 
         let mut rows = div()
             .id("palette-list")
@@ -322,11 +401,18 @@ impl Launcher {
         // The card is glass over the dimmed launcher (`hzl-glass` over the scrim): its piece of
         // the scene under the same dimming, and the plates' 6 % white.
         let card = ui::dialog_plate(20.)
+            .top(px(-rise))
+            .opacity(shown)
             .id("palette")
             .occlude()
             .w(px(560_f32.min(w - 32.)))
             .p(px(8.))
-            .child(div().relative().child(field).child(rows))
+            .child(
+                div()
+                    .relative()
+                    .child(field)
+                    .child(crate::pad_nav::viewport_scope(rows)),
+            )
             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation());
         Some(
             div()
@@ -341,7 +427,15 @@ impl Launcher {
                 .pt(px(h * 0.14))
                 .occlude()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                .child(ui::scrim_backdrop())
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .opacity(shown)
+                        .child(ui::scrim_backdrop()),
+                )
                 .child(
                     div()
                         .absolute()
@@ -349,6 +443,7 @@ impl Launcher {
                         .left_0()
                         .size_full()
                         .bg(ui::scrim())
+                        .opacity(shown)
                         .on_mouse_down(
                             gpui::MouseButton::Left,
                             cx.listener(|this, _: &MouseDownEvent, window, cx| {
@@ -357,7 +452,11 @@ impl Launcher {
                             }),
                         ),
                 )
-                .child(card),
+                .child(card)
+                // Easing out, it is already closed: a cover takes the presses meant for it.
+                .when(leaving, |d| {
+                    d.child(div().absolute().top_0().left_0().size_full().occlude())
+                }),
         )
     }
 }

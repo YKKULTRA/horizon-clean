@@ -50,6 +50,10 @@ pub struct Bone {
     /// The `attachments` this declaring bone carries: an item anchor's name and its offset,
     /// flipped on this bone's inverted axes (EMF's `EMFPartData.getAttachments`).
     pub attachments: Vec<(String, [f32; 3])>,
+    /// `texture`: the resource path (`assets/minecraft/textures/entity/sheep/sheep_wool.png`)
+    /// this bone and the bones below it draw with instead of the model's, until one names its
+    /// own (EMF's `EMFModelPartCustom.textureOverride`).
+    pub texture: Option<String>,
     pub quads: Vec<Quad>,
     pub children: Vec<Bone>,
 }
@@ -75,7 +79,7 @@ pub struct EntityModel {
     pub texture: Option<String>,
     pub parts: Vec<PartModel>,
     /// What was left out and why: entries whose `.jpm` is missing or broken, a `baseId` naming
-    /// no model, what is past the limits, per-part textures and sprites (not drawn yet).
+    /// no model, what is past the limits, `sprites` (not drawn yet).
     pub warnings: Vec<String>,
 }
 
@@ -129,15 +133,17 @@ impl Def for Layers {
 /// what is charged is what each one walks and copies, not what the files hold: a bone costs
 /// one, a submodel also its keys (each lookup walks them), a part also its layers (each lookup
 /// tries them); a box its faces or its keys, whichever is more (at least one); any other item
-/// of `boxes` or `submodels` one; an item of `animations` its pairs (at least one), and a pair
+/// of `boxes` or `submodels` one, and one of `attachments`; an item of `animations` its pairs (at least one), and a pair
 /// kept one more for a number or boolean. On top of that every string read or copied out of the
-/// files (part names, ids, animation targets and expressions, axes, numbers written as text)
+/// files (part names, ids, attachment names, animation targets and expressions, axes, numbers written as text)
 /// costs one per started 64 bytes, each time. `cut`: something was left out for want of them;
-/// `unread`: a part or submodel has a texture or sprites of its own.
+/// `unread`: a part or submodel has `sprites` of its own.
 struct Bake {
     left: usize,
     cut: bool,
     unread: bool,
+    /// The `.jem`'s path, which a bone's `texture` is relative to.
+    path: String,
 }
 impl Bake {
     /// Takes `cost`; when less is left, takes the rest, notes the cut and says false.
@@ -161,15 +167,25 @@ fn string<'a>(v: Option<&'a Json>, bake: &mut Bake) -> Option<&'a str> {
     v?.as_str().filter(|s| bake.spend(text_cost(s)))
 }
 
+/// What reading a `.jpm` file gave back.
+pub enum PartFile {
+    /// The file's text.
+    Text(String),
+    /// The file is missing or cannot be read.
+    Missing,
+    /// The file is larger than [`MAX_BYTES`], so it was not read.
+    TooLarge,
+}
+
 /// Parses the `.jem` at resource path `path` (`assets/minecraft/optifine/cem/zombie.jem`).
-/// `read` returns the text of a resource path (the `.jpm` files `model` names), None when missing;
-/// it should return None for a file larger than [`MAX_BYTES`] rather than read it, as the `.jem`
-/// and the `.jpm` files it loads may not pass that together. An error means the file as a whole
-/// can't be read; a broken entry only adds a warning.
+/// `read` returns the text of a resource path (the `.jpm` files `model` names), [`PartFile::Missing`]
+/// when it is missing or unreadable, and [`PartFile::TooLarge`] for a file larger than
+/// [`MAX_BYTES`] rather than read it, as the `.jem` and the `.jpm` files it loads may not pass that
+/// together. An error means the file as a whole can't be read; a broken entry only adds a warning.
 pub fn parse_jem(
     path: &str,
     text: &str,
-    read: &mut dyn FnMut(&str) -> Option<String>,
+    read: &mut dyn FnMut(&str) -> PartFile,
 ) -> Result<EntityModel, String> {
     if text.len() > MAX_BYTES {
         return Err(format!("{path}: larger than {MAX_BYTES} bytes"));
@@ -179,6 +195,7 @@ pub fn parse_jem(
         left: MAX_NODES,
         cut: false,
         unread: false,
+        path: path.to_owned(),
     };
     let size = size2(root.get("textureSize"), &mut bake).unwrap_or(DEFAULT_TEXTURE_SIZE);
     let texture = root
@@ -189,7 +206,7 @@ pub fn parse_jem(
         texture,
         ..EntityModel::default()
     };
-    let mut jpms: HashMap<String, Result<Rc<Layer>, String>> = HashMap::new();
+    let mut jpms: HashMap<String, Result<Rc<Layer>, JpmFailure>> = HashMap::new();
     let mut bytes = text.len();
     // The first entry with an id is the one `baseId` finds.
     let mut by_id: HashMap<String, Layers> = HashMap::new();
@@ -200,17 +217,21 @@ pub fn parse_jem(
             break;
         }
         let mut layers = Layers(vec![Layer::new(entry.to_vec())]);
+        let mut part_file_over_limit = false;
         // `model`: the part model in a `.jpm`, under this entry's own keys.
         if let Some(model) = get(entry, "model") {
             let jpm = model
                 .as_str()
-                .ok_or_else(|| format!("{path}: a model that isn't a file name"))
+                .ok_or_else(|| JpmFailure::Keep(format!("{path}: a model that isn't a file name")))
                 .and_then(|m| jpm(path, m, read, &mut jpms, &mut bytes));
             match jpm {
                 Ok(jpm) => layers.0.push(jpm),
-                Err(e) => {
+                // `EMFPartData.prepare`: a part model that cannot be read skips
+                // `copyFrom`, leaving the entry's own properties in place.
+                Err(JpmFailure::Keep(e)) => out.warnings.push(e),
+                Err(JpmFailure::Limit(e)) => {
                     out.warnings.push(e);
-                    continue;
+                    part_file_over_limit = true;
                 }
             }
         }
@@ -257,7 +278,9 @@ pub fn parse_jem(
         let bone = bone(&layers, size, &mut bake);
         let emptied = bake.cut && !has_quads(&bone);
         bake.cut |= earlier;
-        if emptied {
+        // A part file over the byte budget is left out when the entry has no geometry of its
+        // own: the vanilla part stays.
+        if emptied || (part_file_over_limit && !has_quads(&bone)) {
             continue;
         }
         out.parts.push(PartModel {
@@ -274,11 +297,20 @@ pub fn parse_jem(
         ));
     }
     if bake.unread {
-        out.warnings.push(format!(
-            "{path}: per-part textures and sprites aren't drawn yet"
-        ));
+        out.warnings
+            .push(format!("{path}: per-part sprites aren't drawn yet"));
     }
     Ok(out)
+}
+
+/// Why a `.jpm` could not be loaded.
+#[derive(Clone)]
+enum JpmFailure {
+    /// Missing or broken: `EMFPartData.prepare` skips `copyFrom`, so the entry keeps its own
+    /// properties.
+    Keep(String),
+    /// Over a Horizon byte limit: a replacement without its own geometry is left out.
+    Limit(String),
 }
 
 /// The `.jpm` that `model` (in the `.jem` at `path`) names, read and parsed once per file.
@@ -286,26 +318,38 @@ pub fn parse_jem(
 fn jpm(
     path: &str,
     model: &str,
-    read: &mut dyn FnMut(&str) -> Option<String>,
-    cache: &mut HashMap<String, Result<Rc<Layer>, String>>,
+    read: &mut dyn FnMut(&str) -> PartFile,
+    cache: &mut HashMap<String, Result<Rc<Layer>, JpmFailure>>,
     bytes: &mut usize,
-) -> Result<Rc<Layer>, String> {
+) -> Result<Rc<Layer>, JpmFailure> {
     let Some(file) = paths::resolve(path, model) else {
-        return Err(format!("{path}: {model} is outside the pack"));
+        return Err(JpmFailure::Keep(format!(
+            "{path}: {model} is outside the pack"
+        )));
     };
     cache
         .entry(file.clone())
         .or_insert_with(|| {
-            let text = read(&file).ok_or_else(|| format!("{path}: missing {file}"))?;
+            let text = match read(&file) {
+                PartFile::Text(text) => text,
+                PartFile::Missing => {
+                    return Err(JpmFailure::Keep(format!("{path}: missing {file}")));
+                }
+                PartFile::TooLarge => {
+                    return Err(JpmFailure::Limit(format!(
+                        "{file}: larger than {MAX_BYTES} bytes"
+                    )));
+                }
+            };
             *bytes = bytes.saturating_add(text.len());
             if *bytes > MAX_BYTES {
-                return Err(format!(
+                return Err(JpmFailure::Limit(format!(
                     "{file}: the model's files are larger than {MAX_BYTES} bytes together"
-                ));
+                )));
             }
-            match Json::parse(&text).map_err(|e| format!("{file}: {e}"))? {
+            match Json::parse(&text).map_err(|e| JpmFailure::Keep(format!("{file}: {e}")))? {
                 Json::Obj(pairs) => Ok(Layer::new(pairs)),
-                _ => Err(format!("{file}: not an object")),
+                _ => Err(JpmFailure::Keep(format!("{file}: not an object"))),
             }
         })
         .clone()
@@ -403,7 +447,8 @@ fn size2(v: Option<&Json>, bake: &mut Bake) -> Option<[f32; 2]> {
 /// it pays for the walk of its keys; its strings, boxes and submodels what [`Bake`] says.
 fn bone(def: &(impl Def + ?Sized), size: [f32; 2], bake: &mut Bake) -> Bone {
     bake.left -= 1;
-    bake.unread |= def.key("texture").is_some() || def.key("sprites").is_some();
+    bake.unread |= def.key("sprites").is_some();
+    let own_texture = string(def.key("texture"), bake).map(str::to_owned);
     let axes = string(def.key("invertAxis"), bake).unwrap_or("");
     let invert = [axes.contains('x'), axes.contains('y'), axes.contains('z')];
     let sign = |i: usize| if invert[i] { -1.0 } else { 1.0 };
@@ -429,25 +474,31 @@ fn bone(def: &(impl Def + ?Sized), size: [f32; 2], bake: &mut Bake) -> Bone {
     // `attachments`: the item anchors this declaring bone carries (`right_handheld_item`,
     // `fox_item`...), each offset flipped on the inverted axes, as EMF's part data does —
     // the file's frame is y up, the baked tree's y down.
-    let attachments = def
+    let mut attachments = Vec::new();
+    for (name, v) in def
         .key("attachments")
         .and_then(Json::as_object)
-        .map(|pairs| {
-            pairs
-                .iter()
-                .filter_map(|(name, v)| {
-                    let at = nums::<3>(Some(v), bake)?;
-                    Some((name.clone(), std::array::from_fn(|i| sign(i) * at[i])))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+        .unwrap_or_default()
+    {
+        if !bake.spend(1 + text_cost(name)) {
+            break;
+        }
+        let at = nums::<3>(Some(v), bake);
+        // An offset written as text that didn't fit was read as zeros.
+        if bake.cut {
+            break;
+        }
+        if let Some(at) = at {
+            attachments.push((name.clone(), std::array::from_fn(|i| sign(i) * at[i])));
+        }
+    }
     let mut out = Bone {
         id: string(def.key("id"), bake).map(str::to_owned),
         pivot: translate,
         rotation: std::array::from_fn(|i| sign(i) * rotate[i].to_radians()),
         scale,
         attachments,
+        texture: own_texture.and_then(|t| texture(&bake.path, &t)),
         ..Bone::default()
     };
     let shape = Shape {
@@ -639,7 +690,7 @@ mod tests {
     const JEM: &str = "assets/minecraft/optifine/cem/zombie.jem";
 
     fn parse(text: &str) -> EntityModel {
-        parse_jem(JEM, text, &mut |_| None).unwrap()
+        parse_jem(JEM, text, &mut |_| PartFile::Missing).unwrap()
     }
     fn face(bone: &Bone, normal: [f32; 3]) -> &Quad {
         bone.quads.iter().find(|q| q.normal == normal).unwrap()
@@ -943,7 +994,7 @@ mod tests {
             ]}"#,
             &mut |p| {
                 asked.push(p.to_owned());
-                Some(file(if p.ends_with("vest.jpm") {
+                PartFile::Text(file(if p.ends_with("vest.jpm") {
                     "0, 0, 0, 8, 8, 8"
                 } else {
                     "0, 0, 0, 4, 2, 4"
@@ -982,7 +1033,7 @@ mod tests {
     }
 
     #[test]
-    fn broken_entries_are_left_out_with_a_warning() {
+    fn broken_entries_warn_and_keep_their_own_properties() {
         let mut asked = Vec::new();
         let model = parse_jem(
             JEM,
@@ -994,21 +1045,47 @@ mod tests {
             ]}",
             &mut |p| {
                 asked.push(p.to_owned());
-                None
+                PartFile::Missing
             },
         )
         .unwrap();
         assert_eq!(asked, ["assets/minecraft/optifine/cem/missing.jpm"]);
         let names: Vec<&str> = model.parts.iter().map(|p| p.part.as_str()).collect();
-        assert_eq!(names, ["body", "tail"]);
-        assert_eq!(model.parts[0].bone.quads.len(), 6);
-        assert_eq!(model.parts[1].scale, 1.0);
+        assert_eq!(names, ["head", "head", "body", "tail"]);
+        assert_eq!(model.parts[0].bone.quads.len(), 0);
+        assert_eq!(model.parts[1].bone.quads.len(), 0);
+        assert_eq!(model.parts[2].bone.quads.len(), 6);
+        assert_eq!(model.parts[3].scale, 1.0);
         assert_eq!(model.warnings.len(), 3, "{:?}", model.warnings);
         assert!(model.warnings[1].contains("outside the pack"));
-        assert!(parse_jem(JEM, "{", &mut |_| None).is_err());
+        assert!(parse_jem(JEM, "{", &mut |_| PartFile::Missing).is_err());
     }
 
     #[test]
+    fn a_missing_part_file_keeps_the_entrys_own_properties() {
+        let model = parse_jem(
+            JEM,
+            r#"{"models": [{"part": "head", "model": "gone.jpm", "scale": 2,
+                "boxes": [{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}],
+                "animations": [{"this.tx": 1}]}]}"#,
+            &mut |_| PartFile::Missing,
+        )
+        .unwrap();
+        assert_eq!(model.warnings.len(), 1, "{:?}", model.warnings);
+        assert!(
+            model.warnings[0].contains("missing"),
+            "{:?}",
+            model.warnings
+        );
+        assert_eq!(model.parts.len(), 1);
+        let head = &model.parts[0];
+        assert_eq!((head.part.as_str(), head.scale), ("head", 2.0));
+        assert_eq!(head.bone.quads.len(), 6);
+        assert_eq!(head.animations, [("this.tx".to_owned(), "1".to_owned())]);
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_file_builds_at_most_its_limits() {
         // Faces: the part and its bone, then boxes of six, the last one cut to the faces left.
         let one = r#"{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}"#;
@@ -1085,6 +1162,59 @@ mod tests {
         assert!(model.warnings[0].contains("models"));
     }
 
+    /// Entries sharing a `.jpm` each copy its attachments, so each pays for them.
+    #[test]
+    fn attachments_count_for_every_entry_that_copies_them() {
+        let one = r#"{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}"#;
+        let long = "n".repeat(640);
+        for (name, n) in [("a", 10_000), (long.as_str(), 1_000)] {
+            let pairs: Vec<String> = (0..n)
+                .map(|i| format!(r#""{name}{i}": [0, 0, 0]"#))
+                .collect();
+            let jpm = format!(
+                r#"{{"boxes": [{one}], "attachments": {{{}}}}}"#,
+                pairs.join(",")
+            );
+            let entries = vec![r#"{"part": "head", "model": "x.jpm"}"#; 100].join(",");
+            let model = parse_jem(
+                "assets/minecraft/optifine/cem/zombie.jem",
+                &format!(r#"{{"models": [{entries}]}}"#),
+                &mut |_| PartFile::Text(jpm.clone()),
+            )
+            .unwrap();
+            let kept: usize = model.parts.iter().map(|p| p.bone.attachments.len()).sum();
+            assert!((n..MAX_NODES).contains(&kept), "{kept}");
+            assert!(model.parts.len() < 7, "{}", model.parts.len());
+            assert_eq!(model.warnings.len(), 1);
+            // A part they leave no room for is left out, not emptied.
+            assert!(model.parts.iter().all(|p| p.bone.quads.len() == 6));
+        }
+    }
+
+    /// An offset only part of which could be paid for would sit at the wrong place.
+    #[test]
+    fn an_attachment_whose_offset_does_not_fit_is_left_out() {
+        // The head costs three and its box two; its submodel a key and its bone, the
+        // attachment itself two, and its three numbers one each.
+        let after = |left: usize| {
+            let empty = vec!["{}"; MAX_NODES - left - 3].join(",");
+            let model = parse(&format!(
+                r#"{{"models": [{{"part": "body", "submodels": [{empty}]}},
+                    {{"part": "head",
+                      "boxes": [{{"coordinates": [0, 0, 0, 1, 1, 1], "uvUp": [0, 0, 1, 1]}}],
+                      "submodels": [{{"attachments": {{"item": ["1", "2", "3"]}}}}]}}]}}"#
+            ));
+            (
+                model.parts[1].bone.children[0].attachments.clone(),
+                model.warnings.len(),
+            )
+        };
+        assert_eq!(after(12), (vec![("item".to_owned(), [1.0, 2.0, 3.0])], 0));
+        for left in [9, 10, 11] {
+            assert_eq!(after(left), (vec![], 1), "{left}");
+        }
+    }
+
     #[test]
     fn the_last_nodes_still_take_a_box_and_using_them_all_is_no_cut() {
         // The first part spends all but `left`: its name, its layer, its bone and its empty
@@ -1152,13 +1282,36 @@ mod tests {
         // Valid JSON, so only its size can refuse it.
         let padded = |json: &str, len: usize| format!("{json}{}", " ".repeat(len - json.len()));
         let big = padded(r#"{"models": []}"#, MAX_BYTES + 1);
-        let err = parse_jem(JEM, &big, &mut |_| None).unwrap_err();
+        let err = parse_jem(JEM, &big, &mut |_| PartFile::Missing).unwrap_err();
         assert!(err.contains("larger"), "{err}");
         let big = padded("{}", MAX_BYTES + 1);
         let model = parse_jem(
             JEM,
             r#"{"models": [{"part": "head", "model": "big.jpm"}, {"part": "body"}]}"#,
-            &mut |_| Some(big.clone()),
+            &mut |_| PartFile::Text(big.clone()),
+        )
+        .unwrap();
+        assert_eq!(model.parts.len(), 1);
+        assert_eq!(model.parts[0].part, "body");
+        assert_eq!(model.warnings.len(), 1);
+        assert!(model.warnings[0].contains("larger"), "{:?}", model.warnings);
+        // An entry with its own geometry keeps it when its part file is over the budget.
+        let model = parse_jem(
+            JEM,
+            r#"{"models": [{"part": "head", "model": "big.jpm",
+                "boxes": [{"coordinates": [0, 0, 0, 1, 1, 1], "textureOffset": [0, 0]}]}]}"#,
+            &mut |_| PartFile::Text(big.clone()),
+        )
+        .unwrap();
+        assert_eq!(model.parts.len(), 1);
+        assert_eq!(model.parts[0].bone.quads.len(), 6);
+        assert_eq!(model.warnings.len(), 1);
+        assert!(model.warnings[0].contains("larger"), "{:?}", model.warnings);
+        // A single file over the limit is refused before reading and leaves the vanilla part.
+        let model = parse_jem(
+            JEM,
+            r#"{"models": [{"part": "head", "model": "huge.jpm"}, {"part": "body"}]}"#,
+            &mut |_| PartFile::TooLarge,
         )
         .unwrap();
         assert_eq!(model.parts.len(), 1);
@@ -1175,11 +1328,13 @@ mod tests {
             JEM,
             r#"{"models": [{"part": "head", "model": "a.jpm"}, {"part": "body", "model": "b.jpm"},
                 {"part": "tail", "model": "a.jpm"}]}"#,
-            &mut |_| Some(half.clone()),
+            &mut |_| PartFile::Text(half.clone()),
         )
         .unwrap();
         let names: Vec<&str> = model.parts.iter().map(|p| p.part.as_str()).collect();
         assert_eq!(names, ["head", "tail"]);
+        assert_eq!(model.parts[0].bone.quads.len(), 6);
+        assert_eq!(model.parts[1].bone.quads.len(), 6);
         assert_eq!(model.warnings.len(), 1);
         assert!(model.warnings[0].contains("larger"), "{:?}", model.warnings);
         // The `.jem`'s own bytes count with them.
@@ -1187,7 +1342,7 @@ mod tests {
         let model = parse_jem(
             JEM,
             r#"{"models": [{"part": "head", "model": "a.jpm"}]}"#,
-            &mut |_| Some(most.clone()),
+            &mut |_| PartFile::Text(most.clone()),
         )
         .unwrap();
         assert!(model.parts.is_empty(), "{:?}", model.parts);
@@ -1206,7 +1361,7 @@ mod tests {
             r#"{{"boxes": [{one}], "animations": [{{"this.rx": "{}"}}]}}"#,
             "1".repeat(1 << 20)
         );
-        let model = parse_jem(JEM, &jem, &mut |_| Some(jpm.clone())).unwrap();
+        let model = parse_jem(JEM, &jem, &mut |_| PartFile::Text(jpm.clone())).unwrap();
         let copied: usize = model
             .parts
             .iter()
@@ -1222,7 +1377,7 @@ mod tests {
             r#"{{"submodel": {{{}, "boxes": [{one}]}}}}"#,
             keys.join(",")
         );
-        let model = parse_jem(JEM, &jem, &mut |_| Some(jpm.clone())).unwrap();
+        let model = parse_jem(JEM, &jem, &mut |_| PartFile::Text(jpm.clone())).unwrap();
         assert!(model.parts.len() < MAX_ENTRIES);
         assert_eq!(model.warnings.len(), 1, "{:?}", model.warnings);
         assert!(model.warnings[0].contains("left out"));
@@ -1236,12 +1391,13 @@ mod tests {
             r#"{"models": [{"part": "head", "model": "gone.jpm"}, {"part": "body", "model": "gone.jpm"}]}"#,
             &mut |_| {
                 asked += 1;
-                None
+                PartFile::Missing
             },
         )
         .unwrap();
         assert_eq!(asked, 1);
-        assert!(model.parts.is_empty());
+        assert_eq!(model.parts.len(), 2);
+        assert!(model.parts.iter().all(|p| p.bone.quads.is_empty()));
         assert_eq!(model.warnings.len(), 2, "{:?}", model.warnings);
     }
 
@@ -1257,7 +1413,7 @@ mod tests {
                 {"id": "base", "model": "a.jpm", "textureSize": [64, 64]},
                 {"part": "body", "baseId": "base"}
             ]}"#,
-            &mut |_| Some(jpm.to_owned()),
+            &mut |_| PartFile::Text(jpm.to_owned()),
         )
         .unwrap();
         assert_eq!(model.parts.len(), 2);
@@ -1353,14 +1509,28 @@ mod tests {
     }
 
     #[test]
-    fn unread_keys_are_named_once() {
+    fn sprites_are_named_once_and_part_textures_are_read() {
         let model = parse(
-            r#"{"models": [{"part": "head", "texture": "a"}, {"part": "body", "sprites": []}]}"#,
+            r#"{"models": [{"part": "head", "sprites": []}, {"part": "body", "sprites": []}]}"#,
         );
         assert_eq!(model.warnings.len(), 1);
-        assert!(model.warnings[0].contains("textures and sprites"));
-        let model = parse(r#"{"models": [{"part": "head", "submodels": [{"texture": "a"}]}]}"#);
-        assert_eq!(model.warnings.len(), 1);
-        assert!(model.warnings[0].contains("textures and sprites"));
+        assert!(model.warnings[0].contains("sprites"));
+        // A part's and a submodel's own textures, resolved like the model's; none below
+        // them is left None (the drawing side carries a texture down).
+        let model = parse(
+            r#"{"models": [{"part": "body", "texture": "textures/entity/sheep/sheep_wool.png",
+                "submodels": [{"id": "fringe"}, {"id": "horns", "texture": "horns"}]}]}"#,
+        );
+        assert!(model.warnings.is_empty(), "{:?}", model.warnings);
+        let body = &model.parts[0].bone;
+        assert_eq!(
+            body.texture.as_deref(),
+            Some("assets/minecraft/textures/entity/sheep/sheep_wool.png")
+        );
+        assert_eq!(body.children[0].texture, None);
+        assert_eq!(
+            body.children[1].texture.as_deref(),
+            Some("assets/minecraft/optifine/cem/horns.png")
+        );
     }
 }

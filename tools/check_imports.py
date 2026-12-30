@@ -5,8 +5,9 @@ Windows .exe: every DLL in the import and delay-import tables must ship with
 Windows (no VCRUNTIME140.dll, vulkan-1.dll, ...): Vulkan and the like are
 loaded at run time, so a missing driver is an error message, not a dialog.
 Linux ELF: the loader must be the standard one (not a /nix/store path) and the
-needed libraries the ones every desktop distribution has. `--server`: a server
-build, which may not need ALSA or udev either (minimal server images lack them).
+needed libraries the ones every desktop distribution has. Library search paths
+must point to packaged locations relative to $ORIGIN. `--server`: a server build,
+which may not need ALSA or udev either (minimal server images lack them).
 `--musl`: require the musl loader and libraries instead of glibc.
 """
 
@@ -38,6 +39,8 @@ MUSL_LOADER = "/lib/ld-musl-x86_64.so.1"
 MUSL_SYSTEM = {"libc.musl-x86_64.so.1", "libgcc_s.so.1", "libasound.so.2", "libudev.so.1"}
 # The game's sound (cpal) and controllers (gilrs): a desktop has them, a server image may not.
 LINUX_DESKTOP_ONLY = {"libasound.so.2", "libudev.so.1"}
+# Libraries beside the binary or in its lib directory. The AppImage launcher lives in usr/bin.
+LINUX_RUNPATHS = {"$ORIGIN", "$ORIGIN/lib", "$ORIGIN/../lib"}
 
 
 def windows_allowed(name):
@@ -111,6 +114,8 @@ def elf_needs(data):
     strtab = next((file_offset(v) for t, v in entries if t == 5), None)
 
     def string(index):
+        if strtab is None:
+            raise ValueError("dynamic string referenced without DT_STRTAB")
         start = strtab + index
         return data[start:data.index(b"\0", start)].decode()
 
@@ -122,24 +127,35 @@ def elf_needs(data):
 def check(path, server=False, musl=False):
     data = Path(path).read_bytes()
     problems = []
-    if data[:2] == b"MZ":
-        if musl:
-            problems.append("expected a musl ELF binary, got a Windows executable")
-        names = pe_imports(data)
-        problems += [f"imports {n}, which Windows does not ship" for n in names if not windows_allowed(n)]
-        summary = ", ".join(sorted(set(n.lower() for n in names)))
-    else:
-        interpreter, needed, runpath = elf_needs(data)
-        loader = MUSL_LOADER if musl else LINUX_LOADER
-        libraries = MUSL_SYSTEM if musl else LINUX_SYSTEM
-        # The desktop musl build must be dynamic: GPU and window libraries use dlopen.
-        if interpreter != loader and (musl or interpreter is not None):
-            problems.append(f"loader is {interpreter}, not {loader}")
-        problems += [f"needs {n}, which not every distribution has" for n in needed if n not in libraries]
-        if server:
-            problems += [f"needs {n}, which a server may not have" for n in needed if n in LINUX_DESKTOP_ONLY]
-        problems += [f"has a run path to {p}" for p in runpath if "/nix/store" in p]
-        summary = f"{interpreter}; " + ", ".join(needed)
+    try:
+        if data[:2] == b"MZ":
+            if musl:
+                problems.append("expected a musl ELF binary, got a Windows executable")
+            names = pe_imports(data)
+            problems += [f"imports {n}, which Windows does not ship" for n in names if not windows_allowed(n)]
+            summary = ", ".join(sorted(set(n.lower() for n in names)))
+        else:
+            interpreter, needed, runpath = elf_needs(data)
+            loader = MUSL_LOADER if musl else LINUX_LOADER
+            libraries = MUSL_SYSTEM if musl else LINUX_SYSTEM
+            # The desktop musl build must be dynamic: GPU and window libraries use dlopen.
+            if interpreter != loader and (musl or interpreter is not None):
+                problems.append(f"loader is {interpreter}, not {loader}")
+            problems += [f"needs {n}, which not every distribution has" for n in needed if n not in libraries]
+            if server:
+                problems += [f"needs {n}, which a server may not have" for n in needed if n in LINUX_DESKTOP_ONLY]
+            for paths in runpath:
+                # An empty entry searches the working directory.
+                for entry in paths.split(":"):
+                    if entry.replace("${ORIGIN}", "$ORIGIN") not in LINUX_RUNPATHS:
+                        problems.append(f"has an unapproved run path {entry!r}")
+            summary = f"{interpreter}; " + ", ".join(needed)
+    except (ValueError, struct.error, UnicodeError, IndexError, OverflowError) as error:
+        # A file with a valid-looking magic but a broken structure is one bad
+        # binary, not a reason to abort the whole gate: report it as this file's
+        # problem and let main() finish aggregating the other binaries.
+        print(f"  {path} {error}", file=sys.stderr)
+        return False
     print(f"{path}: {summary}")
     for problem in problems:
         print(f"  {path} {problem}", file=sys.stderr)

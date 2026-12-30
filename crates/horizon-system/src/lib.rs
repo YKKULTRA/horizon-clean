@@ -10,12 +10,18 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+pub mod power;
 pub mod scrub;
 
 /// What `program args` prints, trimmed, when it succeeds and prints something. On Windows the
 /// program opens no console window: a GUI launcher or a game started without one would flash a
 /// terminal for every probe.
 pub fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    // A background test can opt out of starting shell helpers (including
+    // PowerShell's COM windows). Callers already handle absent measurements.
+    if std::env::var_os("HORIZON_NO_COMMAND_PROBES").is_some() {
+        return None;
+    }
     let mut command = std::process::Command::new(program);
     command.args(args);
     #[cfg(windows)]
@@ -225,6 +231,8 @@ fn os_version() -> Option<String> {
         read("/etc/os-release").and_then(|t| field(&t, "PRETTY_NAME"))
     } else if cfg!(target_os = "macos") {
         command_output("sw_vers", &["-productVersion"]).map(|v| format!("macOS {v}"))
+    } else if cfg!(target_os = "freebsd") {
+        command_output("uname", &["-sr"])
     } else if cfg!(windows) {
         windows_version()
     } else {
@@ -238,6 +246,8 @@ pub fn cpu() -> Option<String> {
         read("/proc/cpuinfo").and_then(|t| linux_cpu_name(&t))
     } else if cfg!(target_os = "macos") {
         command_output("sysctl", &["-n", "machdep.cpu.brand_string"])
+    } else if cfg!(target_os = "freebsd") {
+        command_output("sysctl", &["-n", "hw.model"])
     } else if cfg!(windows) {
         windows_cpu()
     } else {
@@ -284,33 +294,54 @@ fn processor_name_from_reg_query(query: &str) -> Option<String> {
     })
 }
 
+#[cfg(windows)]
+fn windows_ram_bytes() -> Option<u64> {
+    horizon_threads::physical_ram_bytes()
+}
+
+#[cfg(not(windows))]
+fn windows_ram_bytes() -> Option<u64> {
+    None
+}
+
+#[cfg(windows)]
+fn windows_cores() -> Option<u16> {
+    horizon_threads::physical_core_count()
+}
+
+#[cfg(not(windows))]
+fn windows_cores() -> Option<u16> {
+    None
+}
+
 /// Installed memory, in bytes.
 pub fn ram_bytes() -> Option<u64> {
-    if cfg!(target_os = "linux") {
-        let kib = read("/proc/meminfo").and_then(|t| field(&t, "MemTotal"))?;
-        kib.split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()
-            .map(|k| k * 1024)
-    } else if cfg!(target_os = "macos") {
-        command_output("sysctl", &["-n", "hw.memsize"])?
-            .parse()
-            .ok()
-    } else if cfg!(windows) {
-        command_output(
-            "powershell",
-            &[
-                "-NoProfile",
-                "-Command",
-                "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
-            ],
-        )?
-        .parse()
-        .ok()
-    } else {
-        None
-    }
+    static RAM_BYTES: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *RAM_BYTES.get_or_init(|| {
+        // Android is `target_os = "android"` and has the same /proc/meminfo: without it a phone
+        // counted as a machine of unknown memory, and every RAM-tiered cache took its desktop size.
+        if cfg!(any(target_os = "linux", target_os = "android")) {
+            let kib = read("/proc/meminfo").and_then(|t| field(&t, "MemTotal"))?;
+            kib.split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+                .map(|k| k * 1024)
+        } else if cfg!(target_os = "macos") {
+            command_output("sysctl", &["-n", "hw.memsize"])?
+                .parse()
+                .ok()
+        } else if cfg!(target_os = "freebsd") {
+            command_output("sysctl", &["-n", "hw.physmem"])?
+                .trim()
+                .parse()
+                .ok()
+        } else if cfg!(windows) {
+            windows_ram_bytes()
+        } else {
+            None
+        }
+    })
 }
 
 /// The machine's hardware threads. On Linux the processors /proc/cpuinfo lists, as `cores` counts
@@ -326,6 +357,10 @@ fn threads() -> u16 {
                 })
                 .count() as u16
         })
+    } else if cfg!(target_os = "freebsd") {
+        command_output("sysctl", &["-n", "hw.ncpu"])
+            .and_then(|t| t.trim().parse::<u16>().ok())
+            .unwrap_or(0)
     } else {
         0
     };
@@ -334,19 +369,25 @@ fn threads() -> u16 {
 
 /// Physical cores.
 fn cores() -> Option<u16> {
-    if cfg!(target_os = "linux") {
-        cores_from_cpuinfo(&read("/proc/cpuinfo")?)
-    } else if cfg!(target_os = "macos") {
-        command_output("sysctl", &["-n", "hw.physicalcpu"])?
-            .parse()
-            .ok()
-    } else if cfg!(windows) {
-        powershell("(Get-CimInstance Win32_Processor | Measure-Object NumberOfCores -Sum).Sum")?
-            .parse()
-            .ok()
-    } else {
-        None
-    }
+    static CORES: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
+    *CORES.get_or_init(|| {
+        if cfg!(target_os = "linux") {
+            cores_from_cpuinfo(&read("/proc/cpuinfo")?)
+        } else if cfg!(target_os = "macos") {
+            command_output("sysctl", &["-n", "hw.physicalcpu"])?
+                .parse()
+                .ok()
+        } else if cfg!(target_os = "freebsd") {
+            let sysctl = |key: &str| {
+                command_output("sysctl", &["-n", key]).and_then(|t| t.trim().parse::<u16>().ok())
+            };
+            sysctl("kern.smp.cores").or_else(|| sysctl("hw.ncpu"))
+        } else if cfg!(windows) {
+            windows_cores()
+        } else {
+            None
+        }
+    })
 }
 
 /// Distinct (package, core) pairs; a listing without them (ARM boards) counts its processors.
@@ -397,6 +438,10 @@ fn cpu_mhz() -> (Option<u32>, Option<u32>) {
                 .map(|hz| (hz / 1_000_000) as u32)
         };
         (hz("hw.cpufrequency"), hz("hw.cpufrequency_max"))
+    } else if cfg!(target_os = "freebsd") {
+        let base = command_output("sysctl", &["-n", "hw.clockrate"])
+            .and_then(|t| t.trim().parse::<u32>().ok());
+        (base, None)
     } else if cfg!(windows) {
         let base =
             powershell("(Get-CimInstance Win32_Processor | Select-Object -First 1).MaxClockSpeed")
@@ -526,37 +571,14 @@ fn field_spaced(text: &str, key: &str) -> Option<String> {
     })
 }
 
-/// `ac` or `battery`; `None` where it can't be read.
+/// `ac` or `battery`; `None` where it can't be read. Read once, here and now: what the crash
+/// report and telemetry keep as the machine's state at the start. [`power::sample`] is the live
+/// channel, sampled off the frame loop.
 pub fn power() -> Option<&'static str> {
-    if cfg!(target_os = "macos") {
-        let batt = command_output("pmset", &["-g", "batt"])?;
-        return Some(if batt.contains("'Battery Power'") {
-            "battery"
-        } else {
-            "ac"
-        });
+    match power::read_source() {
+        power::Source::Unknown => None,
+        source => Some(source.as_str()),
     }
-    if cfg!(windows) {
-        // BatteryStatus 1: discharging.
-        let status =
-            powershell("(Get-CimInstance Win32_Battery | Select-Object -First 1).BatteryStatus")?;
-        return Some(if status.trim() == "1" {
-            "battery"
-        } else {
-            "ac"
-        });
-    }
-    let mut on_battery = None;
-    for entry in std::fs::read_dir("/sys/class/power_supply").ok()?.flatten() {
-        let read =
-            |name: &str| std::fs::read_to_string(entry.path().join(name)).unwrap_or_default();
-        match read("type").trim() {
-            "Mains" if read("online").trim() == "1" => return Some("ac"),
-            "Battery" => on_battery = Some("battery"),
-            _ => {}
-        }
-    }
-    on_battery
 }
 
 /// `laptop` or `desktop`: the firmware's chassis type, else whether there is a battery.
@@ -585,6 +607,13 @@ fn form() -> Option<&'static str> {
         } else {
             "desktop"
         })
+    } else if cfg!(target_os = "freebsd") {
+        let units = command_output("sysctl", &["-n", "hw.acpi.battery.units"])?;
+        Some(if units.trim().parse::<u32>().ok()? > 0 {
+            "laptop"
+        } else {
+            "desktop"
+        })
     } else if cfg!(windows) {
         let n = powershell("@(Get-CimInstance Win32_Battery).Count")?;
         Some(if n.trim() == "0" { "desktop" } else { "laptop" })
@@ -605,6 +634,113 @@ pub fn vram_mb(vendor: &str) -> Option<u32> {
     })
 }
 
+/// Dedicated memory in MiB for a particular discrete adapter. Unlike [`vram_mb`], don't
+/// report the largest board from the same vendor on multi-GPU machines. The PCI address
+/// identifies a Linux board. When only a model name is available, take the smaller size
+/// among exact matches. Run on a worker as the driver query can take time.
+pub fn adapter_vram_mb(vendor: &str, model: &str, pci_bus: &str) -> Option<u32> {
+    if cfg!(target_os = "linux") {
+        if vendor == "nvidia" {
+            let text = command_output(
+                "nvidia-smi",
+                &[
+                    "--query-gpu=pci.bus_id,name,memory.total",
+                    "--format=csv,noheader,nounits",
+                ],
+            )?;
+            return nvidia_memory(&text, model, pci_bus);
+        }
+        if !pci_bus.is_empty() {
+            return drm_memory(Some(pci_bus));
+        }
+    } else if cfg!(windows) {
+        return model_memory(windows_memory(&windows_vram()?), model);
+    } else if cfg!(target_os = "macos") {
+        let text = command_output("system_profiler", &["SPDisplaysDataType"])?;
+        return model_memory(mac_memory(&text), model);
+    }
+    None
+}
+
+fn model_memory<'a>(cards: impl Iterator<Item = (&'a str, u32)>, model: &str) -> Option<u32> {
+    cards
+        .filter(|(name, _)| !model.is_empty() && name.eq_ignore_ascii_case(model))
+        .map(|(_, mib)| mib)
+        .min()
+}
+
+fn windows_memory(text: &str) -> impl Iterator<Item = (&str, u32)> {
+    text.lines().filter_map(|line| {
+        let (name, bytes) = line.split_once('|')?;
+        let mib = bytes.trim().parse::<u64>().ok()? >> 20;
+        Some((name.trim(), mib as u32))
+    })
+}
+
+fn mac_memory(text: &str) -> impl Iterator<Item = (&str, u32)> {
+    let mut model = "";
+    text.lines().filter_map(move |line| {
+        let (key, value) = line.split_once(':')?;
+        if key.trim() == "Chipset Model" {
+            model = value.trim();
+        }
+        if !key.trim().starts_with("VRAM") {
+            return None;
+        }
+        Some((model, size_mb(value)?))
+    })
+}
+
+fn nvidia_memory(text: &str, model: &str, pci_bus: &str) -> Option<u32> {
+    text.lines()
+        .filter_map(|line| {
+            let (bus, rest) = line.split_once(',')?;
+            let (name, mib) = rest.rsplit_once(',')?;
+            let matches = if pci_bus.is_empty() {
+                !model.is_empty() && name.trim().eq_ignore_ascii_case(model)
+            } else {
+                // nvidia-smi prints the domain with eight digits, Vulkan with four.
+                bus.trim()
+                    .trim_start_matches('0')
+                    .eq_ignore_ascii_case(pci_bus.trim_start_matches('0'))
+            };
+            matches.then(|| mib.trim().parse().ok())?
+        })
+        .min()
+}
+
+fn drm_memory(pci_bus: Option<&str>) -> Option<u32> {
+    // amdgpu (and Intel's discrete xe/i915 cards) in sysfs.
+    std::fs::read_dir("/sys/class/drm")
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let dev = e.path().join("device");
+            if let Some(bus) = pci_bus
+                && !std::fs::canonicalize(&dev)
+                    .ok()?
+                    .file_name()?
+                    .to_str()?
+                    .eq_ignore_ascii_case(bus)
+            {
+                return None;
+            }
+            let bytes = read(&dev.join("mem_info_vram_total").to_string_lossy())
+                .or_else(|| read(&dev.join("lmem_total_bytes").to_string_lossy()))?;
+            bytes.trim().parse::<u64>().ok().map(|b| (b >> 20) as u32)
+        })
+        .filter(|mb| pci_bus.is_some() || *mb >= 512)
+        .max()
+}
+
+fn windows_vram() -> Option<String> {
+    // AdapterRAM stops at 4 GB; the driver's registry value doesn't.
+    powershell(
+        "Get-ItemProperty 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' \
+         -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.DriverDesc)|$($_.'HardwareInformation.qwMemorySize')\" }",
+    )
+}
+
 fn read_vram_mb(vendor: &str) -> Option<u32> {
     if cfg!(target_os = "linux") {
         if vendor.contains("nvidia") {
@@ -616,42 +752,21 @@ fn read_vram_mb(vendor: &str) -> Option<u32> {
             .filter_map(|l| l.trim().parse::<u32>().ok())
             .max();
         }
-        // amdgpu (and Intel's discrete xe/i915 cards) in sysfs.
-        std::fs::read_dir("/sys/class/drm")
-            .ok()?
-            .flatten()
-            .filter_map(|e| {
-                let dev = e.path().join("device");
-                let bytes = read(&dev.join("mem_info_vram_total").to_string_lossy())
-                    .or_else(|| read(&dev.join("lmem_total_bytes").to_string_lossy()))?;
-                bytes.trim().parse::<u64>().ok().map(|b| (b >> 20) as u32)
-            })
-            .filter(|mb| *mb >= 512)
-            .max()
+        drm_memory(None)
     } else if cfg!(target_os = "macos") {
         // Apple silicon shares the system's memory: no "VRAM" line.
         let text = command_output("system_profiler", &["SPDisplaysDataType"])?;
-        text.lines()
-            .filter_map(|l| {
-                let (k, v) = l.split_once(':')?;
-                k.trim().starts_with("VRAM").then(|| size_mb(v))?
-            })
-            .max()
+        mac_memory(&text).map(|(_, mib)| mib).max()
     } else if cfg!(windows) {
-        // AdapterRAM stops at 4 GB; the driver's registry value doesn't.
-        let out = powershell(
-            "Get-ItemProperty 'HKLM:\\SYSTEM\\ControlSet001\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0*' \
-             -ErrorAction SilentlyContinue | ForEach-Object { \"$($_.DriverDesc)|$($_.'HardwareInformation.qwMemorySize')\" }",
-        )?;
-        out.lines()
-            .filter_map(|l| {
-                let (name, bytes) = l.split_once('|')?;
-                let ok = vendor.is_empty()
+        let out = windows_vram()?;
+        windows_memory(&out)
+            .filter(|(name, _)| {
+                vendor.is_empty()
                     || name.to_ascii_lowercase().contains(vendor)
                     || (vendor == "nvidia" && name.contains("GeForce"))
-                    || (vendor == "amd" && name.contains("Radeon"));
-                ok.then(|| bytes.trim().parse::<u64>().ok().map(|b| (b >> 20) as u32))?
+                    || (vendor == "amd" && name.contains("Radeon"))
             })
+            .map(|(_, mib)| mib)
             .max()
     } else {
         None
@@ -746,7 +861,7 @@ impl Machine {
 
 /// The one-minute load average: above about the number of threads the machine was busy.
 pub fn load_average() -> Option<f64> {
-    if cfg!(target_os = "macos") {
+    if cfg!(any(target_os = "macos", target_os = "freebsd")) {
         // "{ 1.23 1.10 1.00 }"
         command_output("sysctl", &["-n", "vm.loadavg"])?
             .trim_start_matches('{')
@@ -764,42 +879,153 @@ pub fn load_average() -> Option<f64> {
     }
 }
 
-/// Resident memory of a process, in bytes (macOS, Linux).
+/// Resident memory of a process, in bytes: its working set on Windows.
 pub fn rss_bytes(pid: u32) -> Option<u64> {
-    if cfg!(target_os = "macos") {
-        return command_output("ps", &["-o", "rss=", "-p", &pid.to_string()])?
+    #[cfg(windows)]
+    {
+        windows_process::rss_bytes(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        if cfg!(any(target_os = "macos", target_os = "freebsd")) {
+            return command_output("ps", &["-o", "rss=", "-p", &pid.to_string()])?
+                .parse::<u64>()
+                .ok()
+                .map(|kb| kb * 1024);
+        }
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
+        line.split_whitespace()
+            .nth(1)?
             .parse::<u64>()
             .ok()
-            .map(|kb| kb * 1024);
+            .map(|kb| kb * 1024)
     }
-    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
-    let line = status.lines().find(|l| l.starts_with("VmRSS:"))?;
-    line.split_whitespace()
-        .nth(1)?
-        .parse::<u64>()
-        .ok()
-        .map(|kb| kb * 1024)
 }
 
-/// CPU time a process has used, user and system, in seconds (macOS, Linux).
+/// CPU time a process has used, user and system, in seconds.
 pub fn cpu_seconds(pid: u32) -> Option<f64> {
-    if cfg!(target_os = "macos") {
-        // "[[dd-]hh:]mm:ss.cc"
-        let time = command_output("ps", &["-o", "time=", "-p", &pid.to_string()])?;
-        let (rest, days) = match time.split_once('-') {
-            Some((d, rest)) => (rest.to_owned(), d.parse::<f64>().ok()?),
-            None => (time, 0.0),
-        };
-        let seconds = rest.split(':').try_fold(0.0, |acc, part| {
-            part.parse::<f64>().ok().map(|v| acc * 60.0 + v)
-        })?;
-        return Some(days * 86_400.0 + seconds);
+    #[cfg(windows)]
+    {
+        windows_process::cpu_seconds(pid)
     }
-    // utime and stime, fields 14 and 15, in clock ticks (100 per second on Linux).
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
-    let ticks: f64 = fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
-    Some(ticks / 100.0)
+    #[cfg(not(windows))]
+    {
+        if cfg!(any(target_os = "macos", target_os = "freebsd")) {
+            // macOS and FreeBSD: "[[dd-]hh:]mm:ss.cc"
+            let time = command_output("ps", &["-o", "time=", "-p", &pid.to_string()])?;
+            let (rest, days) = match time.split_once('-') {
+                Some((d, rest)) => (rest.to_owned(), d.parse::<f64>().ok()?),
+                None => (time, 0.0),
+            };
+            let seconds = rest.split(':').try_fold(0.0, |acc, part| {
+                part.parse::<f64>().ok().map(|v| acc * 60.0 + v)
+            })?;
+            return Some(days * 86_400.0 + seconds);
+        }
+        // utime and stime, fields 14 and 15, in clock ticks (100 per second on Linux).
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+        let ticks: f64 =
+            fields.get(11)?.parse::<f64>().ok()? + fields.get(12)?.parse::<f64>().ok()?;
+        Some(ticks / 100.0)
+    }
+}
+
+/// A process's working set and CPU time from kernel32, by its id: this process, or another the
+/// caller started (the dedicated server's game, the benchmark's client).
+#[cfg(windows)]
+mod windows_process {
+    use std::ffi::c_void;
+
+    /// Enough for `GetProcessTimes` and `K32GetProcessMemoryInfo` (Windows 7 and later).
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    /// `PROCESS_MEMORY_COUNTERS`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct MemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+
+    /// `FILETIME`: 100 ns units, as two halves.
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    impl FileTime {
+        fn seconds(&self) -> f64 {
+            ((u64::from(self.high) << 32) | u64::from(self.low)) as f64 / 1e7
+        }
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut MemoryCounters,
+            size: u32,
+        ) -> i32;
+        fn GetProcessTimes(
+            process: *mut c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+
+    /// An open process handle, closed when dropped.
+    struct Process(*mut c_void);
+
+    impl Process {
+        fn open(pid: u32) -> Option<Self> {
+            // SAFETY: no pointers; a null handle is the failure.
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            (!handle.is_null()).then_some(Self(handle))
+        }
+    }
+
+    impl Drop for Process {
+        fn drop(&mut self) {
+            // SAFETY: the handle OpenProcess returned, closed once.
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    pub(super) fn rss_bytes(pid: u32) -> Option<u64> {
+        let process = Process::open(pid)?;
+        let mut counters = MemoryCounters {
+            cb: size_of::<MemoryCounters>() as u32,
+            ..MemoryCounters::default()
+        };
+        // SAFETY: a live handle and a counters struct of the size `cb` says.
+        let ok = unsafe { K32GetProcessMemoryInfo(process.0, &mut counters, counters.cb) } != 0;
+        ok.then_some(counters.working_set_size as u64)
+    }
+
+    pub(super) fn cpu_seconds(pid: u32) -> Option<f64> {
+        let process = Process::open(pid)?;
+        let mut times: [FileTime; 4] = Default::default();
+        let [creation, exit, kernel, user] = &mut times;
+        // SAFETY: a live handle and four FILETIME outputs.
+        let ok = unsafe { GetProcessTimes(process.0, creation, exit, kernel, user) } != 0;
+        ok.then(|| kernel.seconds() + user.seconds())
+    }
 }
 
 /// The GPU's maker from its name and the vendor ID wgpu reports (0: none, as on Metal).
@@ -831,6 +1057,74 @@ pub fn gpu_vendor(name: &str, vendor_id: u32) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dedicated_memory_follows_the_selected_adapter() {
+        let cards = "00000000:01:00.0, NVIDIA Card, 12282\n00000000:AF:00.0, NVIDIA Card, 2048";
+        assert_eq!(
+            super::nvidia_memory(cards, "NVIDIA Card", "0000:af:00.0"),
+            Some(2048)
+        );
+        assert_eq!(
+            super::nvidia_memory(cards, "NVIDIA Card", "0000:01:00.0"),
+            Some(12282)
+        );
+        assert_eq!(
+            super::nvidia_memory(cards, "NVIDIA Card", "0000:03:00.0"),
+            None
+        );
+        assert_eq!(super::nvidia_memory(cards, "NVIDIA Card", ""), Some(2048));
+        assert_eq!(super::nvidia_memory(cards, "Other", ""), None);
+        let registry = "GPU One|8589934592\nGPU Two|1073741824";
+        assert_eq!(
+            super::model_memory(super::windows_memory(registry), "GPU Two"),
+            Some(1024)
+        );
+        let displays =
+            "Chipset Model: GPU One\nVRAM (Total): 8 GB\nChipset Model: GPU Two\nVRAM: 1536 MB";
+        assert_eq!(
+            super::model_memory(super::mac_memory(displays), "GPU Two"),
+            Some(1536)
+        );
+    }
+
+    /// This process and a child it started have resident memory and CPU time, which grows with
+    /// work; a process that doesn't exist has neither.
+    #[test]
+    #[ignore = "daily"]
+    fn a_process_has_resident_memory_and_cpu_time() {
+        let me = std::process::id();
+        assert!(super::rss_bytes(me).is_some_and(|b| b > 1 << 20), "own RSS");
+        let before = super::cpu_seconds(me).expect("own CPU time");
+        let start = std::time::Instant::now();
+        let mut n = 0u64;
+        while start.elapsed() < std::time::Duration::from_millis(300) {
+            n = std::hint::black_box(n.wrapping_mul(31).wrapping_add(7));
+        }
+        let after = super::cpu_seconds(me).unwrap();
+        assert!(
+            after > before,
+            "{before} s, then {after} s after 0.3 s of work"
+        );
+        assert_eq!(super::rss_bytes(u32::MAX), None);
+        assert_eq!(super::cpu_seconds(u32::MAX), None);
+        // Another process: the dedicated server reads its game's, the benchmark its client's.
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("ping")
+                .args(["-n", "4", "127.0.0.1"])
+                .stdout(std::process::Stdio::null())
+                .spawn()
+        } else {
+            std::process::Command::new("sleep").arg("3").spawn()
+        }
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (rss, cpu) = (super::rss_bytes(child.id()), super::cpu_seconds(child.id()));
+        child.kill().ok();
+        child.wait().ok();
+        assert!(rss.is_some_and(|b| b > 0), "child RSS {rss:?}");
+        assert!(cpu.is_some(), "child CPU time");
+    }
+
     #[test]
     fn an_arm64_kernels_cpuinfo_names_the_core_by_implementer_and_part() {
         // An arm64 kernel prints no `model name` (a Neoverse-N1 and a Cortex-A72 Pi 4).
@@ -1057,6 +1351,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn this_machine_is_described() {
         let machine = Machine::detect();
         assert_eq!(machine.os, std::env::consts::OS);
@@ -1069,11 +1364,27 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn this_process_is_measured() {
         if cfg!(any(target_os = "macos", target_os = "linux")) {
             assert!(load_average().is_some());
-            assert!(rss_bytes(std::process::id()).unwrap() > 1 << 20);
-            assert!(cpu_seconds(std::process::id()).unwrap() >= 0.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ram_and_cores_are_fast_and_cached() {
+        let start = std::time::Instant::now();
+        let ram = ram_bytes();
+        let c = cores();
+        let elapsed = start.elapsed();
+        assert!(ram.is_some_and(|b| b > 0));
+        assert!(c.is_some_and(|n| n > 0));
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "took {elapsed:?}"
+        );
+        assert_eq!(ram_bytes(), ram);
+        assert_eq!(cores(), c);
     }
 }

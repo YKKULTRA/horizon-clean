@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fair Horizon vs vanilla 26.3 benchmark (methodology: docs/benchmark.md).
+"""Fair Horizon vs vanilla benchmark (methodology: docs/benchmark.md).
 
 Runs one game per render distance, each from a fresh world (seed 1234,
 creative), through the same steps: start to the title screen, create the
@@ -10,8 +10,7 @@ for every game. RSS is sampled from outside the process for every game too.
 
     python3 tools/perf_bench.py --game horizon --label horizon-m4
     python3 tools/perf_bench.py --game vanilla --label vanilla-m4
-    python3 tools/perf_bench.py --game vanilla-mods --label mods-m4
-    python3 tools/perf_bench.py --table horizon-m4 vanilla-m4 mods-m4
+    python3 tools/perf_bench.py --table horizon-m4 vanilla-m4
 
 A ported mod pack against the same mods on their own loader (docs/modpacks.md, "Measured"):
 
@@ -20,11 +19,11 @@ A ported mod pack against the same mods on their own loader (docs/modpacks.md, "
 
 Games:
   horizon       target/release/horizon-client, driven over its control socket
-  vanilla       your own 26.3 client.jar + Fabric Loader + a dev-only driver
+  vanilla       your own client.jar + Fabric Loader + a dev-only driver
                 mod (mods/horizon/src/bench), built here; nothing of the game
                 is redistributed
   vanilla-mods  the same + Sodium, Lithium, FerriteCore and ImmediatelyFast
-                (pinned in tools/benchmark-deps/mods.lock.json)
+                (tools/benchmark-deps/mods.lock.json must target the pinned game)
   neoforge      Minecraft 1.21.1 on NeoForge (dev-only, tools/neoforge_oracle.py
                 installs it under .local/neoforge-oracle) + a driver mod
                 (mods/horizon/src/neoforge-bench) + the jars of --mod-jars and
@@ -175,8 +174,10 @@ def frames(phase, repeat, frame_ms, cpu_ms=(), gpu_ms=()):
         "p999_ms": rnd(pct(times, 0.999)), "max_ms": rnd(times[-1]),
     }
     for key, values in (("cpu_p50_ms", cpu_ms), ("gpu_p50_ms", gpu_ms)):
-        if values:
-            entry[key] = rnd(pct(sorted(values), 0.5))
+        # horizon_bench::Frames::of filters all three series; a non-finite sample would poison the report's JSON.
+        finite = sorted(value for value in values if math.isfinite(value))
+        if finite:
+            entry[key] = rnd(pct(finite, 0.5))
     entry["histogram"] = histogram
     return entry
 
@@ -438,7 +439,7 @@ def view_chunks(distance):
     return int(0.8 * math.pi * distance ** 2)
 
 
-def wait_loaded(control, near, limit, min_chunks=0):
+def wait_loaded(control, near, limit, min_chunks=0, observe=None):
     """Waits until the player is spawned (near(position)), nothing is queued, the
     resident and generated chunk counts have not changed for a second, as the
     vanilla driver does, and the last sections are drawn; returns when the last
@@ -448,7 +449,9 @@ def wait_loaded(control, near, limit, min_chunks=0):
     only remesh in short bursts. Older builds fall back to meshing going quiet
     (fewer than QUIET_MESHES_PER_S section meshes in a second), which also
     waits through that tail. (pending_chunks alone misses work the threads have
-    already taken, and sections waiting for their neighbours' light.)"""
+    already taken, and sections waiting for their neighbours' light.) If observe
+    is supplied, it receives each `(time, status)` sample without changing the
+    readiness decision."""
     deadline = time.time() + limit
     last, changed, previous, meshing = None, time.time(), None, time.time()
     # Right after a teleport (and at spawn) Horizon reports nothing queued and steady counts for over a second
@@ -467,6 +470,8 @@ def wait_loaded(control, near, limit, min_chunks=0):
                 out.write(json.dumps({"t": now, "chunks": s.get("chunks"), "generated": s.get("generated_chunks"),
                                       "pending": s.get("pending_chunks"), "meshed": s.get("meshed_sections"),
                                       "streaming": s.get("streaming"), "fps": s.get("fps")}) + "\n")
+        if observe:
+            observe(now, s)
         if not player or not near(player["position"]) or s.get("pending_chunks") != 0 or s.get("screen") == "title":
             last, changed, previous, meshing = None, now, None, now
         else:
@@ -495,6 +500,17 @@ def wait_loaded(control, near, limit, min_chunks=0):
                 return max(changed, meshing)
         time.sleep(0.05)
     raise TimeoutError(f"not loaded after {limit} s")
+
+
+def first_resident_chunk_observer():
+    """Return state and an observer that records the first resident chunk monotonically."""
+    first_chunk_at = [None]
+
+    def observe_first_chunk(_now, status):
+        if first_chunk_at[0] is None and (status.get("chunks") or 0) > 0:
+            first_chunk_at[0] = time.monotonic()
+
+    return first_chunk_at, observe_first_chunk
 
 
 BENCH_PLAYER = "Bench"
@@ -538,7 +554,7 @@ class LocalServer:
     def __enter__(self):
         self.log_path = self.dir / "server.log"
         self.log = self.log_path.open("w")
-        env = lab.game_env(HORIZON_TELEMETRY_URL="off") if self.kind == "horizon" else None
+        env = lab.game_env() if self.kind == "horizon" else None
         self.proc = subprocess.Popen(self.command, cwd=self.dir, env=env, stdin=subprocess.PIPE, text=True,
                                      stdout=self.log, stderr=subprocess.STDOUT)
         deadline = time.time() + 600
@@ -594,6 +610,26 @@ def scene_commands(args, control, start, pitch):
         control("tp {} {} {}".format(*start))
 
 
+def warm_horizon(command, game_dir, env, sock, distance):
+    """Run the unmeasured title-screen start. Return None if shutdown failed."""
+    # A first start to the title screen builds what later starts reuse (the content-mod
+    # root, the block behaviour snapshot). It is not measured: players see it once.
+    with (WORK / f"horizon-rd{distance}-warm.log").open("w") as log:
+        proc = subprocess.Popen(command, cwd=game_dir, env=env, stdout=log, stderr=subprocess.STDOUT)
+        try:
+            poll(Control(sock), lambda s: s.get("screen") == "title", 600)
+            try:
+                Control(sock)("quit", timeout=60)
+            except (OSError, ValueError, RuntimeError):
+                pass
+        finally:
+            stop(proc)
+            sock.unlink(missing_ok=True)
+        # Reaching the title and exiting cleanly completes the extra start. A failed
+        # shutdown may still have populated caches, so it isn't a cold start either.
+        return True if proc.returncode == 0 else None
+
+
 def run_horizon(args, distance):
     game_dir = WORK / "horizon"
     shutil.rmtree(game_dir, ignore_errors=True)
@@ -610,41 +646,32 @@ def run_horizon(args, distance):
         command.append("--offscreen")
     for carry in dev_mods(args):
         command += ["--dev-mod", str(carry)]
-    # Benchmark runs stay out of the live count and send nothing (docs/telemetry.md).
-    env = lab.game_env(HORIZON_TELEMETRY_URL="off")
-    if args.warm:
-        # A first start to the title screen builds what later starts reuse (the content-mod
-        # root, the block behaviour snapshot). It is not measured: players see it once.
-        with (WORK / f"horizon-rd{distance}-warm.log").open("w") as log:
-            proc = subprocess.Popen(command, cwd=game_dir, env=env, stdout=log, stderr=subprocess.STDOUT)
-            try:
-                poll(Control(sock), lambda s: s.get("screen") == "title", 600)
-                try:
-                    Control(sock)("quit", timeout=60)
-                except (OSError, ValueError, RuntimeError):
-                    pass
-            finally:
-                stop(proc)
-                sock.unlink(missing_ok=True)
+    env = lab.game_env()
+    warm_start = warm_horizon(command, game_dir, env, sock, distance) if args.warm else False
     log = (WORK / f"horizon-rd{distance}.log").open("w")
     started = time.time()
     proc = subprocess.Popen(command, cwd=game_dir, env=env, stdout=log, stderr=subprocess.STDOUT)
     sampler = Sampler(proc.pid)
     sampler.start()
     control = Control(sock)
-    result = {"options_txt": options, "scenes": {}}
+    result = {"options_txt": options, "scenes": {}, "warm_start": warm_start}
     windows, scene_windows = [], {}
     try:
         title, at = poll(control, lambda s: s.get("screen") == "title" and s.get("renderer"), 300)
         result["renderer"] = title["renderer"]
         result["startup"] = {"title_s": at - started}
+        world_started = time.monotonic()
         if args.server:
             joined = time.time()
             control(f"connect {args.server_address} {BENCH_PLAYER}")
         else:
             control(f"open {WORLD} {SEED} creative")
-        loaded = wait_loaded(control, lambda p: True, args.timeout, view_chunks(distance))
+        first_chunk_at, observe_first_chunk = first_resident_chunk_observer()
+
+        loaded = wait_loaded(control, lambda p: True, args.timeout, view_chunks(distance), observe_first_chunk)
         result["startup"]["world_s"] = loaded - started
+        result["startup"]["first_chunk_s"] = (first_chunk_at[0] - world_started
+                                                if first_chunk_at[0] is not None else None)
         if args.server:
             result["startup"]["join_s"] = loaded - joined
         for name, start, end, pitch in scene_list(args):
@@ -775,11 +802,10 @@ def build_bench_mod(jars):
     return output
 
 
-def perf_mod_jars():
-    """Sodium, Lithium, FerriteCore and ImmediatelyFast for 26.3 (downloaded from
+def perf_mod_jars(lock):
+    """Sodium, Lithium, FerriteCore and ImmediatelyFast (downloaded from
     Modrinth, checked against tools/benchmark-deps/mods.lock.json, never committed), plus
     Fabric API when one of them needs it."""
-    lock = json.loads((ROOT / "tools/benchmark-deps/mods.lock.json").read_text())
     jars, needs_api = [], False
     for name in PERF_MODS:
         project = lock["projects"][name]
@@ -809,7 +835,7 @@ def run_vanilla(args, distance):
     shutil.copy(mod, mods)
     loaded_mods = ["horizon-bench"]
     if args.game == "vanilla-mods":
-        for jar in perf_mod_jars():
+        for jar in perf_mod_jars(args.mod_lock):
             shutil.copy(jar, mods)
             loaded_mods.append(jar.name)
     natives = WORK / "natives"
@@ -883,7 +909,7 @@ def driven(args, distance, command, game_dir, env, log, events, options, loaded_
         raise RuntimeError(f"{args.game} run failed: {lines[-1:] if lines else 'no events'}; see {log.name}")
     title, world = by("title")[0], by("world")[0]
     result = {
-        "options_txt": options, "mods": loaded_mods, "heap": args.heap,
+        "options_txt": options, "warm_start": False, "mods": loaded_mods, "heap": args.heap,
         "renderer": {k: title[k] for k in ("gpu", "vendor", "backend", "driver", "size",
                                            "render_distance", "simulation_distance")},
         "startup": {"title_s": title["epoch_ms"] / 1000 - started,
@@ -975,10 +1001,14 @@ def stop(proc):
 
 
 def print_scene(game, distance, name, scene):
-    s = frames(name, 0, scene["frame_ms"]) or {}
-    print(f"  {game:<12} rd {distance:>2} {name:<9} load {scene['load_s']:6.1f} s  {s.get('avg_fps', 0):7.1f} fps"
-          f"  1% {s.get('low_1pct_fps', 0):6.1f}  0.1% {s.get('low_01pct_fps', 0):6.1f}"
-          f"  p50 {s.get('p50_ms', 0):6.2f}  p99 {s.get('p99_ms', 0):7.2f} ms", flush=True)
+    stats = frames(name, 0, scene.get("frame_ms", ()))
+
+    def figure(key, fmt):
+        return format(stats[key], fmt) if stats else "n/a"
+
+    print(f"  {game:<12} rd {distance:>2} {name:<9} load {scene['load_s']:6.1f} s  {figure('avg_fps', '7.1f')} fps"
+          f"  1% {figure('low_1pct_fps', '6.1f')}  0.1% {figure('low_01pct_fps', '6.1f')}"
+          f"  p50 {figure('p50_ms', '6.2f')}  p99 {figure('p99_ms', '7.2f')} ms", flush=True)
 
 
 # Report --------------------------------------------------------------------
@@ -1042,15 +1072,12 @@ def report(args, distance, runs, app):
     """One v1 report for a game at a render distance, over its repeats."""
     first = runs[0]
     renderer = first.get("renderer") or {}
-    hw = hardware()
-    if renderer.get("gpu"):
-        hw["gpu"] = {"name": renderer["gpu"], "vendor": str(renderer.get("vendor") or ""),
-                     "driver": str(renderer.get("driver") or ""), "backend": str(renderer.get("backend") or "").lower(),
-                     "kind": renderer.get("device_type") or ""}
     size = renderer.get("size")
     conditions = {"scenario": "perf_bench:" + ",".join(first["scenes"]), "seed": str(SEED),
                   "render_distance": distance, "simulation_distance": 12, "vsync": False,
                   "offscreen": bool(args.offscreen), "repeats": len(runs), "warmup_s": args.settle}
+    starts = {r.get("warm_start") for r in runs}
+    conditions["warm_start"] = starts.pop() if len(starts) == 1 else None
     if getattr(args, "server", None):
         conditions["server"] = args.server
     if first["load_before"] is not None:
@@ -1065,10 +1092,12 @@ def report(args, distance, runs, app):
 
     metric("startup.title_ms", [r["startup"]["title_s"] * 1000 for r in runs])
     metric("startup.world_ms", [r["startup"]["world_s"] * 1000 for r in runs])
+    metric("startup.first_chunk_ms", [r["startup"]["first_chunk_s"] * 1000 for r in runs
+                                      if r["startup"].get("first_chunk_s") is not None])
     metric("startup.join_ms", [r["startup"]["join_s"] * 1000 for r in runs if "join_s" in r["startup"]])
     for name in first["scenes"]:
         scenes = [r["scenes"][name] for r in runs if name in r["scenes"]]
-        flights = [frames(name, i, s["frame_ms"], s.get("cpu_ms", ()), s.get("gpu_ms", ())) for i, s in enumerate(scenes)]
+        flights = [frames(name, i, s.get("frame_ms", ()), s.get("cpu_ms", ()), s.get("gpu_ms", ())) for i, s in enumerate(scenes)]
         entries += [f for f in flights if f]
         metric(f"chunks.{name}.load_ms", [s["load_s"] * 1000 for s in scenes])
         metric(f"chunks.{name}.meshed_count", [s.get("meshes_load") for s in scenes])
@@ -1082,10 +1111,20 @@ def report(args, distance, runs, app):
     metric("memory.rss_steady_mb", [r["memory"].get("rss_steady_mb") for r in runs])
     metric("memory.footprint_peak_mb", [r["memory"].get("footprint_peak_mb") for r in runs])
     metric("memory.footprint_steady_mb", [r["memory"].get("footprint_steady_mb") for r in runs])
+    return game_report(app, args.label, renderer, conditions, metrics, entries)
+
+
+def game_report(app, label, renderer, conditions, metrics, entries):
+    """Wrap a game's measurements in the shared v1 envelope."""
+    hw = hardware()
+    if renderer.get("gpu"):
+        hw["gpu"] = {"name": renderer["gpu"], "vendor": str(renderer.get("vendor") or ""),
+                     "driver": str(renderer.get("driver") or ""), "backend": str(renderer.get("backend") or "").lower(),
+                     "kind": renderer.get("device_type") or ""}
     return {"format": REPORT_FORMAT, "version": REPORT_VERSION, "kind": "game",
             "created": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "app": app, "hardware": hw, "conditions": conditions, "metrics": metrics, "frames": entries,
-            "label": args.label}
+            "label": label}
 
 
 def table(labels):
@@ -1102,10 +1141,15 @@ def table(labels):
                    if label in runs and distance in runs[label]]
         if len(present) < 2:
             continue
-        for key in ("scenario", "seed", "simulation_distance", "window", "vsync", "fps_cap", "offscreen"):
-            # Only an absent fps_cap has a defined meaning (unlimited); null is unknown.
+        for key in ("scenario", "seed", "simulation_distance", "window", "vsync", "fps_cap", "offscreen",
+                    "server", "warm_start"):
+            # Keep all-legacy tables readable without treating missing evidence as cold.
+            if key == "warm_start" and all(key not in c for _, c in present):
+                continue
+            # Only two absent conditions have a defined meaning: no fps_cap is unlimited, no server is the game's own
+            # (a run without --server). null is unknown.
             missing = [label for label, c in present
-                       if c.get(key) is None and (key != "fps_cap" or key in c)]
+                       if c.get(key) is None and (key not in ("fps_cap", "server") or key in c)]
             if missing:
                 raise ValueError(f"cannot compare RD {distance}: {key} missing in {', '.join(missing)}")
             baseline = present[0][1].get(key)
@@ -1125,19 +1169,23 @@ def table(labels):
             print(f"| {d} | {scene} | " + " | ".join(cells) + " |")
     print()
     # Per-scene costs where any run recorded them (stress scenes): frame CPU, client tick, resident memory.
-    per_scene = ("cpu.{}.p50_ms", "tick.{}.client_ms", "memory.{}.rss_mb")
+    tick_sources = {"horizon-client": "Horizon phase/tick", "minecraft": "Java tick samples"}
     rows = [(d, scene) for d in distances
             for scene in sorted({k.split(".")[1] for by in runs.values() if d in by for k in by[d]["metrics"]
                                  if k.split(".")[0] in ("cpu", "tick") or (k.startswith("memory.") and k.endswith(".rss_mb"))})]
     if rows:
-        print("| RD | scene | " + " | ".join(f"{l}: frame CPU p50 ms / client tick ms / RSS MB" for l in labels) + " |")
+        print("| RD | scene | " + " | ".join(f"{l}: frame CPU p50 ms / client tick ms (source) / RSS MB" for l in labels) + " |")
         print("| --- | --- |" + " --- |" * len(labels))
         for d, scene in rows:
             cells = []
             for l in labels:
-                m = runs.get(l, {}).get(d, {}).get("metrics", {})
-                cells.append(" / ".join(cell(m.get(k.format(scene)), 0 if k.startswith("memory") else 2)
-                                        for k in per_scene))
+                report = runs.get(l, {}).get(d, {})
+                m = report.get("metrics", {})
+                tick = m.get(f"tick.{scene}.client_ms")
+                source = tick_sources.get(report.get("app", {}).get("name"), "unknown")
+                tick_ms = f"{cell(tick, 2)} ({source})" if tick else "–"
+                cells.append(" / ".join((cell(m.get(f"cpu.{scene}.p50_ms"), 2), tick_ms,
+                                         cell(m.get(f"memory.{scene}.rss_mb")))))
             print(f"| {d} | {scene} | " + " | ".join(cells) + " |")
         print()
     print("| RD | " + " | ".join(f"{l}: title / world s, mean scene load s, RSS steady / peak MB, footprint steady / peak MB, load avg" for l in labels) + " |")
@@ -1154,7 +1202,8 @@ def table(labels):
             sec = lambda k: f"{m[k]['mean'] / 1000:.1f}" if k in m else "–"
             mb = lambda k: f"{m[k]['mean']:.0f}" if k in m else "–"
             mean_load = f"{statistics.mean(loads) / 1000:.1f}" if loads else "–"
-            cells.append(f"{sec('startup.title_ms')} / {sec('startup.world_ms')}, "
+            warm = {True: "warm", False: "no pre-start"}.get(r["conditions"].get("warm_start"), "warm start unknown")
+            cells.append(f"{sec('startup.title_ms')} / {sec('startup.world_ms')} ({warm}), "
                          f"{mean_load}, "
                          f"{mb('memory.rss_steady_mb')} / {mb('memory.rss_peak_mb')}, "
                          f"{mb('memory.footprint_steady_mb')} / {mb('memory.footprint_peak_mb')}, "
@@ -1203,6 +1252,12 @@ def main():
         except ValueError as error:
             p.error(str(error))
         return
+    if args.game in ("vanilla", "vanilla-mods"):
+        args.mod_lock = json.loads((ROOT / "tools/benchmark-deps/mods.lock.json").read_text())
+        target = args.mod_lock.get("minecraft") or "unknown"
+        if args.game == "vanilla-mods" and target != lab.VERSION:
+            p.error(f"mods.lock.json targets Minecraft {target}, but the client is {lab.VERSION}. "
+                    "Use --game vanilla or update the performance mods for this client.")
     args.label = args.label or f"{args.game}-{platform.node().split('.')[0]}"
     WORK.mkdir(parents=True, exist_ok=True)
     run = {"horizon": run_horizon, "neoforge": run_neoforge}.get(args.game, run_vanilla)
@@ -1247,7 +1302,7 @@ def app(args):
         jars = [j.name for f in filter(None, (args.mod_jars, args.deps)) for j in sorted(Path(f).glob("*.jar"))]
         return {"name": "minecraft", "version": "1.21.1",
                 "mods": [{"name": "neoforge", "version": neoforge_oracle.NEOFORGE}] + [{"name": j} for j in jars]}
-    lock = json.loads((ROOT / "tools/benchmark-deps/mods.lock.json").read_text())
+    lock = args.mod_lock
     mods = [{"name": "fabric-loader", "version": lock["fabric_loader"]}]
     if args.game == "vanilla-mods":
         mods += [{"name": n, "version": lock["projects"][n]["version"]} for n in PERF_MODS]

@@ -18,7 +18,7 @@ const LOADERS: [&str; 5] = ["fabric", "quilt", "neoforge", "forge", "liteloader"
 /// Logos offered as icons (the mockup's `LOGO_ICONS`, but Minecraft's, which is Mojang's).
 const LOGO_ICONS: [&str; 4] = ["neoforge", "fabric", "quilt", "forge"];
 /// The colours offered (`ICON_COLORS`).
-const COLOURS: [u32; 8] = [
+pub(super) const COLOURS: [u32; 8] = [
     0x6b4bff, 0x3b82f6, 0x14b8a6, 0x22c55e, 0xeab308, 0xf97316, 0xef4444, 0x8b8a99,
 ];
 
@@ -36,11 +36,14 @@ pub(super) fn choice(id: impl Into<SharedString>, on: bool, t: &Theme) -> Statef
     keyboard(
         div()
             .id(id.into())
+            .relative()
             .flex()
             .rounded(px(radius::POPOVER))
             .cursor_pointer()
             .bg(white(if on { fill::ACTIVE } else { 0.04 }))
-            .when(!on, |d| d.hover(|s| s.bg(white(0.07)))),
+            .when(!on, |d| {
+                d.child(ui::back_tint(radius::POPOVER, white(0.03)))
+            }),
         t,
     )
 }
@@ -87,6 +90,7 @@ pub(super) fn list_choice(id: impl Into<SharedString>, on: bool, t: &Theme) -> S
     keyboard(
         div()
             .id(id.into())
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -95,7 +99,9 @@ pub(super) fn list_choice(id: impl Into<SharedString>, on: bool, t: &Theme) -> S
             .rounded(px(radius::ROW))
             .cursor_pointer()
             .when(on, |d| d.bg(white(0.11)))
-            .when(!on, |d| d.hover(|s| s.bg(white(fill::HOVER)))),
+            .when(!on, |d| {
+                d.child(ui::back_tint(radius::ROW, white(fill::HOVER)))
+            }),
         t,
     )
 }
@@ -156,11 +162,13 @@ pub(super) fn tile_image(image: Arc<gpui::RenderImage>, size: f32) -> AnyElement
         .into_any_element()
 }
 
-/// An icon choice (52 px, round at 15): white at 16 % when chosen, 7 % under the pointer.
+/// An icon choice (52 px, round at 15): white at 16 % in the accent's ring when chosen, 7 % under
+/// the pointer.
 fn icon_choice(id: impl Into<SharedString>, on: bool, t: &Theme) -> Stateful<Div> {
     keyboard(
         div()
             .id(id.into())
+            .relative()
             .flex()
             .flex_none()
             .items_center()
@@ -169,7 +177,7 @@ fn icon_choice(id: impl Into<SharedString>, on: bool, t: &Theme) -> Stateful<Div
             .rounded(px(15.))
             .cursor_pointer()
             .when(on, |d| d.bg(white(0.16)))
-            .when(!on, |d| d.hover(|s| s.bg(white(0.07)))),
+            .when(!on, |d| d.child(ui::back_tint(15., white(0.07)))),
         t,
     )
 }
@@ -177,6 +185,36 @@ fn icon_choice(id: impl Into<SharedString>, on: bool, t: &Theme) -> Stateful<Div
 impl Launcher {
     pub(super) fn glass_instance_dialog(
         &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        if let Some(d) = &self.instances.dialog {
+            // Editing an instance is the sheet down the right side; a new one is this dialog.
+            if d.editing.is_some() {
+                return self.instance_sheet(cx);
+            }
+            self.instances.leaving = None;
+            let p = motion::toward("instance-dialog", true, motion::PAGE);
+            return self.new_instance_layer(p, false, cx);
+        }
+        // Closed: it eases out as it came in, drawn from what it held when it closed.
+        let p = motion::toward("instance-dialog", false, motion::PAGE);
+        if p <= 0. {
+            self.instances.leaving = None;
+            return None;
+        }
+        let ghost = self.instances.leaving.take()?;
+        self.instances.dialog = Some(ghost);
+        let layer = self.new_instance_layer(p, true, cx);
+        self.instances.leaving = self.instances.dialog.take();
+        layer
+    }
+
+    /// The new-instance dialog over the dimmed launcher, `p` of the way in (0 to 1). `leaving`:
+    /// it is easing out, and takes no presses.
+    fn new_instance_layer(
+        &mut self,
+        p: f32,
+        leaving: bool,
         cx: &mut Context<Self>,
     ) -> Option<Stateful<Div>> {
         let d = self.instances.dialog.as_ref()?;
@@ -187,17 +225,22 @@ impl Launcher {
             .and_then(|id| self.instances.list.iter().find(|i| &i.id == id))
             .cloned();
         let kind = d.java.kind;
-        let aside = self.instance_aside(editing.as_ref(), kind, cx);
+        let aside = crate::pad_nav::viewport_scope(self.instance_aside(editing.as_ref(), kind, cx));
         let main = self.instance_main(editing.as_ref(), kind, cx);
         let close = cx.listener(move |this, _: &MouseDownEvent, _, cx| {
             if !busy {
-                this.instances.dialog = None;
+                this.instances.close_dialog();
             }
             cx.notify();
         });
+        // The scrim fades in and the card rises into place as the dialog opens, and the other way
+        // as it closes.
+        let shown = p.clamp(0., 1.);
         let card = ui::dialog_plate(radius::MODAL)
             .id("instance-card")
             .occlude()
+            .top(px(motion::PAGE_RISE * 2. * (1. - p)))
+            .opacity(shown)
             .flex()
             .w_full()
             .max_w(px(1180.))
@@ -218,7 +261,15 @@ impl Launcher {
                 .p(px(24.))
                 .occlude()
                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                .child(ui::scrim_backdrop())
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .opacity(shown)
+                        .child(ui::scrim_backdrop()),
+                )
                 .child(
                     div()
                         .absolute()
@@ -226,9 +277,14 @@ impl Launcher {
                         .left_0()
                         .size_full()
                         .bg(ui::scrim())
+                        .opacity(shown)
                         .on_mouse_down(gpui::MouseButton::Left, close),
                 )
-                .child(card),
+                .child(card)
+                // Easing out, it is already closed: a cover takes the presses meant for it.
+                .when(leaving, |d| {
+                    d.child(div().absolute().top_0().left_0().size_full().occlude())
+                }),
         )
     }
 
@@ -251,16 +307,20 @@ impl Launcher {
 
     /// The Horizon version an instance plays: the one it keeps, else the one it follows.
     pub(super) fn draft_horizon(&self) -> Option<String> {
-        let pin = self.instances.dialog.as_ref()?.pin.clone();
-        pin.or_else(|| self.followed_version())
+        let d = self.instances.dialog.as_ref()?;
+        d.pin.clone().or_else(|| self.launcher_version().cloned())
     }
 
-    /// The version an instance that keeps none plays: the launcher's, or with none installed
-    /// yet, the newest Nightly, which Create installs.
-    fn followed_version(&self) -> Option<String> {
-        self.launcher_version()
-            .cloned()
-            .or_else(|| self.horizon_choices().into_iter().next())
+    /// Download a missing pin, or the first available Nightly on a fresh install.
+    pub(super) fn draft_download(&self) -> Option<Release> {
+        let draft = self.instances.dialog.as_ref()?;
+        let tag = draft.pin.clone().or_else(|| {
+            self.installed
+                .is_empty()
+                .then(|| self.horizon_choices().into_iter().next())
+                .flatten()
+        })?;
+        self.release_to_install(&tag)
     }
 
     /// The Horizon versions the dialog offers (the mockup's `data.nightlies`): see
@@ -384,7 +444,7 @@ impl Launcher {
         );
         let mut summary = match kind {
             NewKind::Horizon => match self.draft_horizon() {
-                Some(tag) => format!("Horizon · {}", version_label(&tag)),
+                Some(tag) => format!("Horizon · {}", self.version_label(&tag)),
                 None => "Horizon".into(),
             },
             NewKind::Vanilla => format!("{} · {minecraft}", tr("Vanilla")),
@@ -463,6 +523,7 @@ impl Launcher {
             keyboard(
                 div()
                     .id("instance-import")
+                    .relative()
                     .flex()
                     .items_center()
                     .gap(px(10.))
@@ -473,17 +534,59 @@ impl Launcher {
                     .font_family(horizon_theme::glass::FONT)
                     .text_size(px(14.))
                     .text_color(white(ink::BODY))
-                    .hover(|s| s.bg(white(fill::ROW_HOVER)).text_color(white(ink::FULL)))
-                    .child(ui::icon("package-01", 18., white(ink::BODY)))
-                    .child(tr("Import a modpack…")),
+                    .hover(|s| s.text_color(white(ink::FULL)))
+                    .child(ui::back_tint(radius::CONTROL, white(fill::ROW_HOVER)))
+                    .child(ui::icon("package-01", 18., white(ink::BODY)).relative())
+                    .child(div().relative().child(tr("Import a modpack…"))),
                 &t,
             )
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.instances.dialog = None;
+                this.instances.close_dialog();
                 this.show_modpack(None);
                 cx.notify();
             }))
         });
+        // The default instance was removed: the way back to its worlds, where a player who
+        // misses it looks to add one.
+        let removed = self.instances.removed.clone();
+        let restore = removed
+            .filter(|_| editing.is_none() && import.is_some())
+            .map(|name| {
+                keyboard(
+                    div()
+                        .id("instance-restore")
+                        .relative()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .p(px(8.))
+                        .rounded(px(radius::CONTROL))
+                        .cursor_pointer()
+                        .child(ui::back_tint(radius::CONTROL, white(fill::ROW_HOVER)))
+                        .child(ui::icon("refresh", 18., white(ink::BODY)).relative())
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    ui::text(14., FontWeight::NORMAL, ink::FULL)
+                                        .truncate()
+                                        .child(trf("Restore {name}", &[("name", &name)])),
+                                )
+                                .child(
+                                    ui::text(12.5, FontWeight::NORMAL, ink::NOTE)
+                                        .child(tr("You removed it. Its worlds are still here.")),
+                                ),
+                        ),
+                    &t,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.restore_default();
+                    cx.notify();
+                }))
+            });
         div()
             .id("instance-aside")
             .flex()
@@ -502,7 +605,7 @@ impl Launcher {
                     "New instance"
                 })),
             )
-            .child(
+            .child(keyboard(
                 div()
                     .id("aside-instance-icon")
                     .mt(px(24.))
@@ -512,7 +615,8 @@ impl Launcher {
                         this.choose_instance_picture(cx);
                     }))
                     .child(icon),
-            )
+                &self.theme,
+            ))
             .child(
                 div()
                     .mt(px(20.))
@@ -544,6 +648,7 @@ impl Launcher {
                     .children(cards),
             )
             .child(div().flex_1().min_h(px(32.)))
+            .children(restore)
             .children(import)
     }
 }
@@ -565,11 +670,154 @@ pub(super) fn horizon_choices(releases: &[Release], installed: &[String]) -> Vec
     out
 }
 
-/// "Nightly · c9d474d", "Imported · 2026-10-30", or the tag.
-fn version_label(tag: &str) -> String {
-    horizon_launcher::nightly::label(tag)
-        .or_else(|| build_import::label(tag))
-        .unwrap_or_else(|| tag.to_string())
+impl Launcher {
+    /// The mockup's three ways to a new instance, over the form: make one here (this dialog),
+    /// install a modpack (the Mods page's Modpacks) or import one (a file, or another
+    /// launcher's instances, which the Modpacks tab lists).
+    fn new_entry(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = self.theme;
+        let accent = ui::look().accent;
+        let card = |id: &'static str, icon: &'static str, title: &str, note: &str, on: bool| {
+            let id = SharedString::from(id);
+            keyboard(
+                track_hover(
+                    div()
+                        .id(id.clone())
+                        .relative()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(12.))
+                        .p(px(12.))
+                        .relative()
+                        .rounded(px(radius::LARGE))
+                        .cursor_pointer()
+                        .when(on, |d| d.bg(ui::color(accent).opacity(0.14)))
+                        .when(!on, |d| {
+                            d.bg(white(0.035))
+                                .child(ui::back_edge(radius::LARGE, 0.025))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .size(px(36.))
+                                .rounded(px(10.))
+                                .bg(white(0.07))
+                                .child(ui::icon(
+                                    icon,
+                                    18.,
+                                    if on {
+                                        ui::color(accent)
+                                    } else {
+                                        white(ink::BODY)
+                                    },
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .min_w_0()
+                                .child(
+                                    ui::text(14., FontWeight::SEMIBOLD, ink::FULL)
+                                        .truncate()
+                                        .child(tr(title).to_string()),
+                                )
+                                .child(
+                                    ui::text(12.5, FontWeight::NORMAL, ink::NOTE)
+                                        .truncate()
+                                        .child(tr(note).to_string()),
+                                ),
+                        ),
+                    id,
+                ),
+                &t,
+            )
+        };
+        div()
+            .flex()
+            .gap(px(10.))
+            .child(card(
+                "entry-custom",
+                "plus-sign",
+                "Create custom",
+                "Pick the game and version",
+                true,
+            ))
+            .child(
+                card(
+                    "entry-pack",
+                    "package-01",
+                    "Install a modpack",
+                    "Browse Modrinth and Horizon packs",
+                    false,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.instances.close_dialog();
+                    this.show_modpack(None);
+                    cx.notify();
+                })),
+            )
+            .child(
+                card(
+                    "entry-import",
+                    "download-04",
+                    "Import an instance",
+                    "A file, or another launcher",
+                    false,
+                )
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.instances.close_dialog();
+                    this.show_modpack(None);
+                    this.choose_pack(false, cx);
+                    cx.notify();
+                })),
+            )
+    }
+}
+
+impl Launcher {
+    /// A version as a player reads it: the Versions page's name for a build of the game ("Nov 13
+    /// update", with its time when another came out that day; its commit stays in the details),
+    /// "Imported · 2026-10-30", a developer build's name, or the tag.
+    pub(super) fn version_label(&self, tag: &str) -> String {
+        if let Some(developer) = horizon_launcher::developer_install::label(tag) {
+            return developer;
+        }
+        // A game built with mods reads as what it was built on: "Nov 13 update, with your mods".
+        if native_mods::is_native(tag) {
+            return match native_base(tag) {
+                Some(base) => trf(
+                    "{version}, with your mods",
+                    &[("version", &self.version_label(&base))],
+                ),
+                None => tr("A build with your mods").to_string(),
+            };
+        }
+        match horizon_launcher::nightly::date_of(tag) {
+            Some(_) => self.version_name(tag),
+            None => build_import::label(tag).unwrap_or_else(|| tag.to_string()),
+        }
+    }
+}
+
+/// The release a native build started from, read once per build: a new build has a new tag.
+fn native_base(tag: &str) -> Option<String> {
+    thread_local! {
+        static BASES: std::cell::RefCell<std::collections::HashMap<String, Option<String>>> =
+            Default::default();
+    }
+    BASES.with(|bases| {
+        bases
+            .borrow_mut()
+            .entry(tag.to_string())
+            .or_insert_with(|| native_mods::about(tag).map(|about| about.base))
+            .clone()
+    })
 }
 
 impl Launcher {
@@ -594,7 +842,7 @@ impl Launcher {
         };
         let sub = match editing {
             Some(_) => tr("Changes apply the next time it starts. Worlds stay where they are."),
-            None => tr("Pick what it plays, then give it a name and an icon."),
+            None => tr("Name it, pick what it plays, then an icon."),
         };
         // The mockup's `clamp(1.6rem, 2.4vw, 2.1rem)`.
         let size = (self.window_width * 0.024).clamp(25.6, 33.6);
@@ -631,6 +879,7 @@ impl Launcher {
             .child(
                 ui::icon_button(
                     "instance-close",
+                    tr("Close"),
                     "cancel-01",
                     36.,
                     18.,
@@ -640,7 +889,7 @@ impl Launcher {
                 )
                 .when(!busy, |b| {
                     b.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.instances.dialog = None;
+                        this.instances.close_dialog();
                         cx.notify();
                     }))
                 }),
@@ -657,19 +906,11 @@ impl Launcher {
             .overflow_y_scroll();
         if let Some(i) = editing {
             body = body.children(self.switch_notice(i));
-        }
-        if kind == NewKind::Horizon {
-            body = body.child(self.horizon_versions(cx));
-            if editing.is_none() {
-                body = body.child(self.start_from(copy, cx));
-            }
         } else {
-            self.load_versions(cx);
-            body = body.child(self.minecraft_versions(cx));
-            if kind == NewKind::Modded {
-                body = body.child(self.loader_choice(cx));
-            }
+            body = body.child(self.new_entry(cx));
         }
+        // The name first, where focus starts: the version lists below are bounded, so it and
+        // the foot's Create are on screen at laptop size without scrolling.
         let name = self
             .field(Field::InstanceName, tr("My instance"), 340., cx)
             .flex_1()
@@ -683,6 +924,18 @@ impl Launcher {
             None,
             div().flex().gap(px(10.)).child(name).child(group),
         ));
+        if kind == NewKind::Horizon {
+            body = body.child(self.horizon_versions(cx));
+            if editing.is_none() {
+                body = body.child(self.start_from(copy, cx));
+            }
+        } else {
+            self.load_versions(cx);
+            body = body.child(self.minecraft_versions(cx));
+            if kind == NewKind::Modded {
+                body = body.child(self.loader_choice(cx));
+            }
+        }
         body = body.child(self.icon_choice(editing, kind, cx));
         // The memory it may use, kept with the instance (not in the mockup, kept here).
         if editing.is_some() {
@@ -694,12 +947,12 @@ impl Launcher {
             .flex_1()
             .min_w_0()
             .child(head)
-            .child(body)
+            .child(crate::pad_nav::viewport_scope(body))
             .child(self.instance_foot(editing, copy, busy, error, cx))
     }
 
     /// The foot: where the instance lives, Cancel and Create.
-    fn instance_foot(
+    pub(super) fn instance_foot(
         &mut self,
         editing: Option<&Instance>,
         copy: bool,
@@ -718,6 +971,7 @@ impl Launcher {
         let cancel = keyboard(
             div()
                 .id("instance-cancel")
+                .relative()
                 .flex()
                 .items_center()
                 .h(px(48.))
@@ -728,8 +982,9 @@ impl Launcher {
                 .text_size(px(15.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(white(ink::BODY))
-                .hover(|s| s.bg(white(fill::ROW_HOVER)).text_color(white(ink::FULL)))
-                .child(tr("Cancel")),
+                .hover(|s| s.text_color(white(ink::FULL)))
+                .child(ui::back_tint(radius::ROW, white(fill::ROW_HOVER)))
+                .child(div().relative().child(tr("Cancel"))),
             &t,
         );
         let label = match (editing.is_some(), busy) {
@@ -742,6 +997,7 @@ impl Launcher {
         let save = keyboard(
             div()
                 .id("instance-save")
+                .relative()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -750,12 +1006,12 @@ impl Launcher {
                 .rounded(px(radius::LARGE))
                 .bg(accent)
                 .cursor_pointer()
-                .hover(move |s| s.bg(lit))
+                .child(ui::back_tint(radius::LARGE, lit))
                 .font_family(horizon_theme::glass::FONT)
                 .text_size(px(15.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(ui::color(self.look.on_accent))
-                .child(label),
+                .child(div().relative().child(label)),
             &t,
         );
         let buttons = if busy {
@@ -770,7 +1026,7 @@ impl Launcher {
                 .flex()
                 .gap(px(8.))
                 .child(cancel.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.instances.dialog = None;
+                    this.instances.close_dialog();
                     cx.notify();
                 })))
                 .child(save.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -800,58 +1056,6 @@ impl Launcher {
                     .child(place),
             })
             .child(buttons.flex_none())
-    }
-
-    /// Horizon's versions, the newest first: picking the one the launcher plays lets the
-    /// instance follow it; any other is kept, and installed on Create when it isn't yet.
-    fn horizon_versions(&mut self, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let soft = self.look.accent_soft;
-        let follows = self.followed_version();
-        let chosen = self.draft_horizon();
-        let rows: Vec<_> = self
-            .horizon_choices()
-            .into_iter()
-            .enumerate()
-            .map(|(i, tag)| {
-                let latest = follows.as_ref() == Some(&tag);
-                let newest = i == 0;
-                let on = chosen.as_ref() == Some(&tag);
-                let date = horizon_launcher::nightly::date_of(&tag)
-                    .map(|d| glass_versions::published(d, ""));
-                let pick = tag.clone();
-                list_choice(format!("horizon-version-{tag}"), on, &t)
-                    .py(px(12.))
-                    .child(choice_text(version_label(&tag), date.unwrap_or_default()).flex_1())
-                    .children(newest.then(|| {
-                        ui::text(13., FontWeight::NORMAL, ink::FULL)
-                            .text_color(ui::color(soft))
-                            .child(tr("Newest"))
-                    }))
-                    .child(tick(on, soft))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                        if let Some(d) = &mut this.instances.dialog {
-                            d.pin = (!latest).then(|| pick.clone());
-                        }
-                        cx.notify();
-                    }))
-            })
-            .collect();
-        let list = if rows.is_empty() {
-            let empty = match &self.releases {
-                Load::Loading => tr("Loading releases…"),
-                _ => tr("No version installed"),
-            };
-            list_box("horizon-versions", 248.).child(
-                ui::text(14., FontWeight::NORMAL, ink::QUIET)
-                    .px(px(16.))
-                    .py(px(24.))
-                    .child(empty),
-            )
-        } else {
-            list_box("horizon-versions", 248.).children(rows)
-        };
-        section(tr("Version").into(), None, list)
     }
 
     /// Empty, or a copy of the selected instance.
@@ -907,7 +1111,7 @@ impl Launcher {
 
     /// The icons: the instance's own mark, the loaders' logos and the prepared files' blocks and
     /// items, then the colours and Choose image….
-    fn icon_choice(
+    pub(super) fn icon_choice(
         &mut self,
         editing: Option<&Instance>,
         kind: NewKind,
@@ -1063,9 +1267,9 @@ impl Launcher {
             );
         if self.selected().is_none_or(|t| !backend::is_prepared(t)) {
             body = body.child(
-                ui::text(13., FontWeight::NORMAL, ink::FAINT).mt(px(12.)).child(tr(
-                    "Block and item icons come from your prepared game files once a version is prepared.",
-                )),
+                ui::text(13., FontWeight::NORMAL, ink::FAINT)
+                    .mt(px(12.))
+                    .child(tr("More icons appear after the game is installed.")),
             );
         }
         section(tr("Icon").into(), None, body)
@@ -1073,47 +1277,4 @@ impl Launcher {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn release(tag: &str, nightly: bool, asset: bool) -> Release {
-        Release {
-            tag: tag.into(),
-            name: String::new(),
-            body: String::new(),
-            date: String::new(),
-            time: String::new(),
-            asset: asset.then(|| ("horizon.tar.gz".into(), 1)),
-            prerelease: false,
-            nightly: nightly.then(|| "nightly".into()),
-        }
-    }
-
-    #[test]
-    fn the_dialog_offers_every_published_nightly_then_what_only_this_computer_has() {
-        let releases = [
-            release("nightly-2026-11-03-aaaaaaa", true, true),
-            // No build for this platform: nothing to install.
-            release("nightly-2026-11-02-bbbbbbb", true, false),
-            release("nightly-2026-11-01-ccccccc", true, true),
-            // The old Alpha channel's releases aren't Nightlies.
-            release("v0.2.1", false, true),
-        ];
-        let installed = [
-            "nightly-2026-11-01-ccccccc".to_string(),
-            "nightly-2026-10-20-ddddddd".to_string(),
-            "imported-2026-10-30".to_string(),
-        ];
-        assert_eq!(
-            horizon_choices(&releases, &installed),
-            [
-                "nightly-2026-11-03-aaaaaaa",
-                "nightly-2026-11-01-ccccccc",
-                "nightly-2026-10-20-ddddddd",
-                "imported-2026-10-30",
-            ]
-        );
-        // Offline, or before the list arrives: what is installed.
-        assert_eq!(horizon_choices(&[], &installed), installed);
-    }
-}
+mod tests;

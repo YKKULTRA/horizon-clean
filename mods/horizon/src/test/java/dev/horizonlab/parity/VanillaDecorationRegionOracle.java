@@ -10,7 +10,6 @@ import java.util.function.*;
 import net.minecraft.core.*;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.*;
-import net.minecraft.util.RandomSource;
 import net.minecraft.world.level.*;
 import net.minecraft.world.level.biome.*;
 import net.minecraft.world.level.block.*;
@@ -22,12 +21,12 @@ import net.minecraft.world.level.levelgen.structure.Structure;
 
 /** Actual chunk decoration, with structures disabled and resident block-writing features. */
 public final class VanillaDecorationRegionOracle {
-    private static final class Stop extends RuntimeException {}
     @SuppressWarnings("unchecked")
     public static void main(String[] args) throws Exception {
         if(args[0].equals("export")){VanillaHeightmapOracle.main(args);return;}
         net.minecraft.SharedConstants.tryDetectVersion();net.minecraft.server.Bootstrap.bootStrap();
         Path dir=Path.of(args[1]);
+        var failure = new DecorationFailure();
         VanillaHeightmapOracle.bindTags(JsonParser.parseString(Files.readString(dir.resolve("tags.json"))).getAsJsonObject());
         var contextMethod=VanillaPlacementOracle.class.getDeclaredMethod("context",JsonObject.class);contextMethod.setAccessible(true);
         var settingsConstructor=BiomeGenerationSettings.class.getDeclaredConstructor(HolderSet.class,List.class);settingsConstructor.setAccessible(true);
@@ -46,7 +45,7 @@ public final class VanillaDecorationRegionOracle {
                     }
                     public Optional<HolderSet.Named<Biome>> get(net.minecraft.tags.TagKey<Biome> key) {return Optional.empty();}
                 };
-                var ops=RegistryOps.create(JsonOps.INSTANCE,new RegistryOps.RegistryInfoLookup(){public <T> Optional<HolderGetter<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
+                var ops=RegistryOps.create(JsonOps.INSTANCE,new net.minecraft.core.HolderGetter.Provider(){public <T> Optional<HolderGetter<T>> lookup(ResourceKey<? extends Registry<? extends T>> key){
                     return key.equals(Registries.BIOME)?(Optional<HolderGetter<T>>)(Optional<?>)Optional.of(biomeLookup):Optional.empty();
                 }});
                 var bounds=new JsonObject();bounds.add("context",JsonParser.parseString("[-64,384,63]"));
@@ -76,7 +75,7 @@ public final class VanillaDecorationRegionOracle {
                 try {sorted=FeatureSorter.buildFeaturesPerStep(new ArrayList<>(possible),b->settingsGetter.apply(b).features(),true);}
                 catch(IllegalStateException error){out.println("plan error");continue;}
                 stepsField.set(generator,(Supplier<List<FeatureSorter.StepFeatureData>>)(()->sorted));out.println("plan ok");
-                var factory=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,Strategy.createForBiomes(ids),holders.get(biomeCount),null);
+                var factory=new PalettedContainerFactory(Strategy.createForBlockStates(Block.BLOCK_STATE_REGISTRY),Blocks.AIR.defaultBlockState(),null,holders.get(biomeCount),Strategy.createForNoiseBiomes(ids),null,Strategy.createForBiomes(ids),null);
                 var cp=new ChunkPos(f.get("cx").getAsInt(),f.get("cz").getAsInt());var chunks=new TreeMap<ChunkPos,ProtoChunk>(Comparator.<ChunkPos>comparingInt(p->p.x()).thenComparingInt(p->p.z()));
                 var palettes=f.getAsJsonArray("palettes");int ordinal=0;
                 for(int dz=-1;dz<=1;dz++)for(int dx=-1;dx<=1;dx++) {
@@ -87,20 +86,20 @@ public final class VanillaDecorationRegionOracle {
                         if((x+z)%3!=0)chunk.setBlockState(new BlockPos((pos.x()<<4)+x,-48,(pos.z()<<4)+z),Blocks.DIRT.defaultBlockState(),3);
                     }
                     final var values=palettes.get(ordinal++).getAsJsonArray();
-                    chunk.fillBiomesFromNoise((x,y,z)->holders.get(values.get(Math.floorMod((y-(min>>2))*16+(z&3)*4+(x&3),values.size())).getAsInt()));chunks.put(pos,chunk);
+                    chunk.fillNoiseBiomesFromNoise(factory,(x,y,z)->holders.get(values.get(Math.floorMod((y-(min>>2))*16+(z&3)*4+(x&3),values.size())).getAsInt()));chunk.fillBiomes((bx,by,bz)->chunk.getNoiseBiomeChunk().getNoiseBiome(bx>>2,by>>2,bz>>2));chunks.put(pos,chunk);
                 }
-                var zoom=new BiomeManager((x,y,z)->{var chunk=chunks.get(new ChunkPos(x>>2,z>>2));if(chunk==null)throw new Stop();return chunk.getNoiseBiome(x,y,z);},BiomeManager.obfuscateSeed(f.get("seed").getAsLong()));
+                var zoom=new BiomeManager((x,y,z)->{var chunk=chunks.get(new ChunkPos(x>>2,z>>2));if(chunk==null)throw failure.stop();return chunk.getNoiseBiomeChunk().getNoiseBiome(x,y,z);},BiomeManager.obfuscateSeed(f.get("seed").getAsLong()));
                 var access=new RegistryAccess.ImmutableRegistryAccess(List.of(structures,placed)).freeze();
                 var world=(WorldGenLevel)Proxy.newProxyInstance(WorldGenLevel.class.getClassLoader(),new Class<?>[]{WorldGenLevel.class},(proxy,method,values)->switch(method.getName()) {
                     case "getMinY"->min;case "getSeaLevel"->63;
-                    case "getHeight"->{if(values==null||values.length==0)yield height;var kind=(Heightmap.Types)values[0];int x=(Integer)values[1],z=(Integer)values[2];var chunk=chunks.get(new ChunkPos(x>>4,z>>4));if(chunk==null)throw new Stop();yield chunk.getHeight(kind,x&15,z&15)+1;}
+                    case "getHeight"->{if(values==null||values.length==0)yield height;var kind=(Heightmap.Types)values[0];int x=(Integer)values[1],z=(Integer)values[2];var chunk=chunks.get(new ChunkPos(x>>4,z>>4));if(chunk==null)throw failure.stop();yield chunk.getHeight(kind,x&15,z&15)+1;}
                     case "getMaxY","isInsideBuildHeight","isOutsideBuildHeight","setBlockAndUpdate"->InvocationHandler.invokeDefault(proxy,method,values);
-                    case "getBlockState"->{var p=(BlockPos)values[0];var chunk=chunks.get(new ChunkPos(p.getX()>>4,p.getZ()>>4));if(chunk==null)throw new Stop();yield chunk.getBlockState(p);}
-                    case "setBlock"->{var p=(BlockPos)values[0];var state=(net.minecraft.world.level.block.state.BlockState)values[1];int flags=(Integer)values[2];out.println("write "+p.getX()+" "+p.getY()+" "+p.getZ()+" "+Block.getId(state)+" "+flags);int call=calls[0]++;if(call==f.get("write_fail").getAsInt())throw new Stop();int reject=f.get("reject").getAsInt();boolean result=reject==0||call%reject!=0;if(result){var chunk=chunks.get(new ChunkPos(p.getX()>>4,p.getZ()>>4));if(chunk==null)throw new Stop();chunk.setBlockState(p,state,flags);}out.println("written "+result);yield result;}
+                    case "getBlockState"->{var p=(BlockPos)values[0];var chunk=chunks.get(new ChunkPos(p.getX()>>4,p.getZ()>>4));if(chunk==null)throw failure.stop();yield chunk.getBlockState(p);}
+                    case "setBlock"->{var p=(BlockPos)values[0];var state=(net.minecraft.world.level.block.state.BlockState)values[1];int flags=(Integer)values[2];out.println("write "+p.getX()+" "+p.getY()+" "+p.getZ()+" "+Block.getId(state)+" "+flags);int call=calls[0]++;if(call==f.get("write_fail").getAsInt())throw failure.stop();int reject=f.get("reject").getAsInt();boolean result=reject==0||call%reject!=0;if(result){var chunk=chunks.get(new ChunkPos(p.getX()>>4,p.getZ()>>4));if(chunk==null)throw failure.stop();chunk.setBlockState(p,state,flags);}out.println("written "+result);yield result;}
                     case "getMinSectionY"->InvocationHandler.invokeDefault(proxy,method,values);
                     case "getSeed"->f.get("seed").getAsLong();case "registryAccess"->access;
-                    case "getChunk"->{int x=(Integer)values[0],z=(Integer)values[1];out.println("chunk "+x+" "+z);if(chunksRead[0]++==f.get("chunk_fail").getAsInt())throw new Stop();var chunk=chunks.get(new ChunkPos(x,z));if(chunk==null)throw new AssertionError("missing chunk");yield chunk;}
-                    case "setCurrentlyGenerating"->{String label=values[0]==null?"none":((Supplier<?>)values[0]).get().toString();out.println("generating "+label);if(notifications[0]++==f.get("notify_fail").getAsInt())throw new Stop();yield null;}
+                    case "getChunk"->{int x=(Integer)values[0],z=(Integer)values[1];out.println("chunk "+x+" "+z);if(chunksRead[0]++==f.get("chunk_fail").getAsInt())throw failure.stop();var chunk=chunks.get(new ChunkPos(x,z));if(chunk==null)throw new AssertionError("missing chunk");yield chunk;}
+                    case "setCurrentlyGenerating"->{String label=values[0]==null?"none":((Supplier<?>)values[0]).get().toString();out.println("generating "+label);if(notifications[0]++==f.get("notify_fail").getAsInt())throw failure.stop();yield null;}
                     case "getBiome"->{var p=(BlockPos)values[0];var biome=zoom.getBiome(p);out.println("biome "+p.getX()+" "+p.getY()+" "+p.getZ()+" "+ids.getId(biome));yield biome;}
                     default->throw new AssertionError(method);
                 });
@@ -108,7 +107,7 @@ public final class VanillaDecorationRegionOracle {
                 for(int repeat=0;repeat<2;repeat++) {
                     calls[0]=queries[0]=notifications[0]=chunksRead[0]=0;
                     try {generator.applyBiomeDecoration(world,chunks.get(cp),manager);out.println("decorate ok");}
-                    catch(Stop|net.minecraft.ReportedException error){out.println("decorate error");}
+                    catch(net.minecraft.ReportedException error){out.println("decorate error");}
                     for(int[] p:new int[][]{{0,0},{15,15},{16,16},{-1,-1}})for(var kind:Heightmap.Types.values())out.println("height "+kind.name()+" "+p[0]+" "+p[1]+" "+(chunks.get(new ChunkPos(p[0]>>4,p[1]>>4)).getHeight(kind,p[0]&15,p[1]&15)+1));
                 }
                 for(var entry:chunks.entrySet()) {

@@ -59,6 +59,35 @@ fn the_cli_refuses_to_play_without_an_owner() {
 }
 
 #[test]
+fn prepare_download_explains_the_sign_in_requirement() {
+    let root = home("prepare-download");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../research-lock.json"),
+        root.join("launcher/versions/v2026.10.27.01/research-lock.json"),
+    )
+    .unwrap();
+    let out = launcher(
+        &root,
+        &["prepare", "--download", "--version", "v2026.10.27.01"],
+    )
+    .current_dir(&root)
+    .env("HOME", &root)
+    .env("HORIZON_LAUNCHER_TRASH", root.join("trash"))
+    .env("HORIZON_LAUNCHER_CLIPBOARD", root.join("clipboard"))
+    .env("HORIZON_LAUNCHER_DESKTOP", root.join("desktop"))
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(out.stdout.is_empty(), "{}", text(&out));
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr).trim(),
+        "error: Sign in with a Microsoft account that owns Minecraft: Java Edition to download 26.4.1 from Mojang."
+    );
+    assert!(!root.join("launcher/minecraft").exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn the_mcp_server_refuses_to_play_without_an_owner() {
     let root = home("mcp");
     let mut child = launcher(&root, &["mcp"])
@@ -85,5 +114,43 @@ fn the_mcp_server_refuses_to_play_without_an_owner() {
     assert_eq!(reply["result"]["isError"], true, "{reply}");
     let said = reply["result"]["content"][0]["text"].as_str().unwrap();
     assert!(said.contains(REFUSED), "{said}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn steam_play_requires_the_exact_instance_and_a_minecraft_owner() {
+    let root = home("steam");
+    let run = |args: &[&str]| {
+        launcher(&root, args)
+            .current_dir(&root)
+            .env("HOME", &root)
+            .env("HORIZON_LAUNCHER_TRASH", root.join("trash"))
+            .env("HORIZON_LAUNCHER_CLIPBOARD", root.join("clipboard"))
+            .env("HORIZON_LAUNCHER_DESKTOP", root.join("desktop"))
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .output()
+            .unwrap()
+    };
+    // "horizon" is the default id. Its display name can change.
+    let renamed = run(&["instance", "rename", "horizon", "雪 and caves"]);
+    assert!(renamed.status.success(), "{}", text(&renamed));
+    let play = run(&["play", "--steam-instance=aG9yaXpvbg"]);
+    assert!(!play.status.success());
+    assert!(text(&play).contains("雪 and caves"), "{}", text(&play));
+    assert!(text(&play).contains(REFUSED), "{}", text(&play));
+    // "missing" used to be a shortcut's id. Someone else's display name
+    // must not reach the owner gate in its place.
+    let renamed = run(&["instance", "rename", "horizon", "missing"]);
+    assert!(renamed.status.success(), "{}", text(&renamed));
+    let gone = run(&["play", "--steam-instance=bWlzc2luZw"]);
+    assert!(!gone.status.success());
+    assert!(
+        text(&gone).contains("no longer available"),
+        "{}",
+        text(&gone)
+    );
+    assert!(!root.join("game/sessions").exists());
     let _ = std::fs::remove_dir_all(&root);
 }

@@ -7,36 +7,95 @@
 //! living entity flags tell the clients (`mob_meta`), so the arm and the
 //! spear are drawn charging for them as well.
 use super::{
-    Damage, DamageKind, Mob, MobEvent, MobWorld, Species, Who,
+    Damage, DamageKind, Mob, MobEvent, MobWorld, NamedDamage, Species, Who,
     brain::Timed,
     gear,
     goals::{Cx, Goal, LOOK, MOVE, goal_clone, reduced},
+    push::root_vehicle,
 };
+use crate::first_person::SwingAnimation;
 use crate::spear::{Kinetic, REACH, hits_in_reach};
 use horizon_core::geometry::{Aabb, Vec3, trig::Mth};
 
+#[cfg(test)]
+#[path = "swing_tests.rs"]
+mod swing_tests;
+
 /// The kinetic weapon in the main hand (`getMainHandItem().get(KINETIC_WEAPON)`).
 pub fn main_hand_kinetic(m: &Mob) -> Option<Kinetic> {
-    m.extra.main_hand.as_deref().and_then(Kinetic::of)
+    m.extra.main_hand_id().and_then(Kinetic::of)
 }
 
-/// `LivingEntity.isUsingItem`. A piglin admiring what it holds in its off
-/// hand counts `using_item` down as well; vanilla keeps that in a memory.
+/// Whether `using_item` is a timer that vanilla keeps apart from a use: a
+/// piglin with something in its off hand admires it (a memory), and a witch
+/// drinks (`Witch.usingTime`, its own `DATA_USING_ITEM`).
+pub fn counts_own_timer(m: &Mob) -> bool {
+    match m.species() {
+        Species::Piglin => m.extra.off_hand_id().is_some(),
+        Species::Witch => m.extra.flag,
+        _ => false,
+    }
+}
+
+impl Mob {
+    /// `Mob.swingForAttack(hand)`: the animation is the held stack's
+    /// `attack_animation` (`ItemStack.getAttackAnimation`, the default for
+    /// everything but a spear) and the length its `getModifiedSwingDuration`.
+    pub fn swing_for_attack(&mut self, off_hand: bool) {
+        let held = if off_hand {
+            self.extra.off_hand_id()
+        } else {
+            self.extra.main_hand_id()
+        };
+        let animation = held
+            .and_then(Kinetic::of)
+            .map_or(SwingAnimation::DEFAULT, |kinetic| {
+                kinetic.attack_animation()
+            });
+        self.swing_hand_modified(off_hand, animation);
+    }
+}
+
+/// `LivingEntity.getSecondsToDisableBlocking`: the `weapon` component of the
+/// main hand's stack (a removed one disables nothing), and nothing while the
+/// mob uses its off hand (`getWeaponItem() == getActiveItem()`). `Warden`
+/// overrides it with a flat 5 seconds.
+pub fn seconds_to_disable_blocking(m: &Mob, items: &crate::items::Items) -> f32 {
+    if m.species() == Species::Warden {
+        return 5.0;
+    }
+    if is_using_item(m) && m.extra.using_off_hand {
+        return 0.0;
+    }
+    m.extra
+        .main_hand_stack()
+        .map_or(0.0, |stack| items.weapon_disable_blocking(stack))
+}
+
+/// `LivingEntity.isUsingItem`, which an admiring piglin and a drinking witch
+/// are not.
 pub fn is_using_item(m: &Mob) -> bool {
-    m.extra.using_item > 0 && !(m.species() == Species::Piglin && m.extra.off_hand.is_some())
+    m.extra.using_item > 0 && !counts_own_timer(m)
 }
 
-/// `LivingEntity.startUsingItem(MAIN_HAND)`: the use of a kinetic weapon
-/// starts with a new `recentKineticEnemies`.
-pub fn start_using_item(m: &mut Mob) {
-    if m.extra.main_hand.is_none() || is_using_item(m) {
-        return;
+/// `LivingEntity.startUsingItem` of a hand, false when it is empty or a use
+/// runs: the use of a kinetic weapon starts with a new `recentKineticEnemies`
+/// (`update_using_item` stabs with the main hand's).
+pub fn start_using_item(m: &mut Mob, off_hand: bool) -> bool {
+    let held = if off_hand {
+        m.extra.off_hand_id()
+    } else {
+        m.extra.main_hand_id()
+    };
+    if held.is_none() || is_using_item(m) {
+        return false;
     }
     m.extra.using_item = 1;
-    m.extra.using_off_hand = false;
-    if main_hand_kinetic(m).is_some() {
+    m.extra.using_off_hand = off_hand;
+    if !off_hand && main_hand_kinetic(m).is_some() {
         m.extra.stabbed = Some(Vec::new());
     }
+    true
 }
 
 /// `LivingEntity.stopUsingItem`: `recentKineticEnemies` is gone.
@@ -62,8 +121,16 @@ pub fn update_using_item(m: &mut Mob, w: &MobWorld, known_speed: Vec3, events: &
     // `ItemStack.onUseTick` gets the ticks left; the use began at 1.
     let ticks_used = m.extra.using_item - 1;
     damage_entities(m, &kinetic, ticks_used, w, known_speed, events);
+    count_use_tick(m);
+}
+
+/// One more tick of a use. Vanilla counts `useItemRemaining` down as a Java
+/// int, which a mod may set to anything; here the ticks used count up, and a
+/// counter a mod pushed to `i32::MAX` stays there rather than wrapping below
+/// 1, which would end the use that vanilla keeps running.
+pub fn count_use_tick(m: &mut Mob) {
     if is_using_item(m) {
-        m.extra.using_item += 1;
+        m.extra.using_item = m.extra.using_item.saturating_add(1);
     }
 }
 
@@ -75,21 +142,44 @@ struct Candidate {
 }
 
 /// The entities a stab may hit (`PiercingWeapon.canHitEntity`): the player
-/// the mob sees and the other living mobs near it, but not the mount it sits
-/// on or the rider it carries.
+/// the mob sees and the other living mobs near it, but not one sharing its
+/// root vehicle (`Entity.isPassengerOfSameVehicle`: the mount it sits on,
+/// every vehicle above that, and every rider on the stack), and not one
+/// `isInvulnerableToPiercingWeapon` (the `Invulnerable` flag or its window):
+/// vanilla excludes those entirely, with no knockback and no stabbed memory.
 fn candidates(m: &Mob, w: &MobWorld) -> Vec<Candidate> {
+    let root = root_vehicle(w, m.id, m.extra.mount);
     let mut out = Vec::new();
-    if let Some(p) = w.player.as_ref().filter(|p| p.alive && !p.spectator) {
-        out.push(Candidate {
-            who: Who::Player,
-            bounds: p.bounds,
-            speed: p.velocity.scale(20.0),
-        });
+    if let Some(p) = w
+        .selected_player()
+        .filter(|p| p.alive && !p.spectator && !p.entity_invulnerable)
+    {
+        // `isPassengerOfSameVehicle` binds the player target too: a player
+        // on the attacker's stack (its own root vehicle equals the
+        // attacker's) is not hittable. The player's root comes from the
+        // vehicle it rides; unmounted, it is the player itself, known by
+        // its identity. A passenger whose vehicle the snapshot does not
+        // name (a LAN guest) keeps the old inclusion.
+        let shares = match p.riding_vehicle {
+            Some(v) => root_vehicle(w, v, Some(v)) == root,
+            None => {
+                !p.passenger
+                    && w.selected_player_identity()
+                        .is_some_and(|(_, id)| id == root)
+            }
+        };
+        if !shares {
+            out.push(Candidate {
+                who: Who::Player,
+                bounds: p.bounds,
+                speed: p.velocity.scale(20.0),
+            });
+        }
     }
     let r = 6.0;
     let area = m.bounds().inflate(Vec3::new(r, r, r));
     for s in w.others_near(area) {
-        if s.id == m.id || !s.alive || m.extra.mount == Some(s.id) || m.extra.rider == Some(s.id) {
+        if s.id == m.id || !s.alive || s.invulnerable || root_vehicle(w, s.id, s.vehicle) == root {
             continue;
         }
         out.push(Candidate {
@@ -115,19 +205,58 @@ fn head_look_angle(m: &Mob) -> Vec3 {
 }
 
 /// `KineticWeapon.getMotion`: the known speed per second of the attacker, or
-/// of the mount it rides.
+/// of its root vehicle when it rides (`getRootVehicle`), not merely the
+/// mount it sits on. A root vehicle that is no mob in the snapshot (a boat)
+/// leaves the attacker's own known speed.
 fn motion(m: &Mob, w: &MobWorld, known_speed: Vec3) -> Vec3 {
-    m.extra
-        .mount
-        .and_then(|id| w.seen(id))
-        .map_or(known_speed, |s| s.known_speed)
-        .scale(20.0)
+    if m.extra.mount.is_some() {
+        let root = root_vehicle(w, m.id, m.extra.mount);
+        if let Some(s) = w.seen(root) {
+            return s.known_speed.scale(20.0);
+        }
+    }
+    known_speed.scale(20.0)
+}
+
+/// `LivingEntity.getAttackRangeWith(mainHand)`'s effective ranges for a
+/// mob: the held stack's `attack_range` patch (times its `mob_factor`)
+/// replaces the builtin spear reach, and one explicitly removed
+/// (`!minecraft:attack_range`) falls back to `AttackRange.defaultFor`
+/// (0 to the entity interaction range, no margin) — the same read the
+/// melee check makes (`goals`' `active_attack_range`), with the margin.
+fn mob_reach(m: &Mob) -> (f32, f32, f32) {
+    let builtin = (
+        REACH.min * REACH.mob_factor,
+        REACH.max * REACH.mob_factor,
+        REACH.hitbox_margin,
+    );
+    let Some(data) = m.extra.main_hand_stack().and_then(|s| s.data()) else {
+        return builtin;
+    };
+    if data.other("!minecraft:attack_range").is_some() {
+        return (0.0, 3.0, 0.0);
+    }
+    let Some(range) = data.other("minecraft:attack_range") else {
+        return builtin;
+    };
+    let float = |key: &str, default: f32| match range.get(key) {
+        Some(horizon_core::nbt::Tag::Float(bits)) => f32::from_bits(*bits),
+        Some(horizon_core::nbt::Tag::Double(bits)) => f64::from_bits(*bits) as f32,
+        Some(horizon_core::nbt::Tag::Int(v)) => *v as f32,
+        _ => default,
+    };
+    let factor = float("mob_factor", 1.0);
+    (
+        float("min_reach", 0.0) * factor,
+        float("max_reach", 3.0) * factor,
+        float("hitbox_margin", 0.3),
+    )
 }
 
 /// `KineticWeapon.damageEntities` for a mob: from `delay_ticks` of the use
 /// on, every entity along the view that the speed allows is stabbed, once in
 /// `contact_cooldown_ticks` each. A mob's conditions are scaled by 0.2 and
-/// its reach by the `mob_factor` of the spear's `AttackRange`.
+/// its reach is its stack's `AttackRange` (see `mob_reach`).
 fn damage_entities(
     m: &mut Mob,
     k: &Kinetic,
@@ -143,12 +272,9 @@ fn damage_entities(
     let look = m.look_angle();
     let look = Vec3::new(look[0], look[1], look[2]);
     let attacker_speed = look.dot(motion(m, w, known_speed));
-    // `AttackRange.effectiveMinRange` and `effectiveMaxRange` of a mob.
-    let reach = (
-        REACH.min * REACH.mob_factor,
-        REACH.max * REACH.mob_factor,
-        REACH.hitbox_margin,
-    );
+    // `AttackRange.effectiveMinRange` and `effectiveMaxRange` of a mob,
+    // from the stack in its main hand.
+    let reach = mob_reach(m);
     let targets = candidates(m, w);
     let boxes: Vec<(usize, Aabb)> = targets
         .iter()
@@ -237,45 +363,145 @@ fn stab_attack(
     // `EnchantmentHelper.modifyDamage`.
     let damage = base_damage + gear::melee_bonus(m, species);
     let from = [m.position.x, m.position.y, m.position.z];
-    // `weaponItem.getDamageSource(this)`: the spear's, for the hurt and the pushes.
+    // `weaponItem.getDamageSource(this)`: the stack's `damage_type`
+    // component when it sets one, else the spear item's own source.
+    let (kind, kind_name) = spear_damage_kind(m);
     let source = Damage {
-        kind: DamageKind::Spear,
+        kind,
         attacker: Some(Who::Mob(m.id)),
         from: Some(from),
         attacker_species: Some(m.species()),
+        direct: true,
+        direct_on_fire: false,
     };
     let mut affected = deals_knockback;
     if deals_damage {
         match target {
-            Who::Player => events.push(MobEvent::DamagePlayer {
-                amount: damage,
-                from,
-                kind: "minecraft:spear",
-            }),
-            Who::Mob(id) => events.push(MobEvent::AttackMob {
-                target: id,
-                amount: damage,
-                source,
-            }),
+            Who::Player => {
+                events.push(w.route_player_event(MobEvent::DamagePlayer {
+                    amount: damage,
+                    from,
+                    kind: kind_name,
+                    attack: true,
+                    wielder: Some(m.id),
+                }));
+                // `EnchantmentHelper.doPostAttackEffects`, only once the
+                // stab's damage landed (`LivingEntity.stabAttack`): Fire
+                // Aspect.
+                let burn = gear::fire_aspect(m);
+                if burn > 0 {
+                    events.push(w.route_player_event(MobEvent::IgniteIfHit(target, burn)));
+                }
+            }
+            Who::Mob(id) => {
+                events.push(MobEvent::AttackMob {
+                    target: id,
+                    amount: damage,
+                    source,
+                    motion: None,
+                });
+                // `EnchantmentHelper.doPostAttackEffects` of the attacker
+                // weapon (Fire Aspect, Bane of Arthropods): the game runs
+                // it only when this hit landed.
+                events.push(MobEvent::StabPostAttack {
+                    attacker: m.id,
+                    target: id,
+                    damage_type: kind_name,
+                });
+            }
         }
         affected = true;
-        // `EnchantmentHelper.doPostAttackEffects`: Fire Aspect.
-        let burn = gear::fire_aspect(m);
-        if burn > 0 {
-            events.push(MobEvent::Ignite(target, burn));
-        }
     }
     if deals_knockback {
-        cause_extra_knockback(m, target, 0.4_f32, source, events);
-        // `LivingEntity.getKnockback`: the Knockback enchantment, halved.
-        let power = gear::knockback(m) as f32 / 2.0;
-        cause_extra_knockback(m, target, power, source, events);
+        cause_extra_knockback(m, target, 0.4_f32, source, w, events);
+        // `LivingEntity.getKnockback`: the `attack_knockback` attribute plus
+        // the Knockback enchantment (`modifyKnockback`), halved.
+        let power = (m.attrs.attack_knockback as f32 + gear::knockback(m) as f32) / 2.0;
+        cause_extra_knockback(m, target, power, source, w, events);
     }
-    if dismounts && w.target_info(target).is_some_and(|t| t.passenger) {
+    // `LivingEntity.stabAttack`: `!target.is(CANNOT_BE_DISMOUNTED_BY_ITEM_USAGE)`.
+    let immune = match target {
+        Who::Mob(id) => w
+            .seen(id)
+            .is_some_and(|s| s.kind.flags.cannot_be_dismounted_by_item_usage),
+        Who::Player => w.entity_type_is(
+            "minecraft:cannot_be_dismounted_by_item_usage",
+            "minecraft:player",
+        ),
+    };
+    let dismounted = dismounts && !immune && w.target_info(target).is_some_and(|t| t.passenger);
+    if dismounted {
         affected = true;
-        events.push(MobEvent::StabDismount { target });
+        events.push(w.route_player_event(MobEvent::StabDismount { target }));
+    }
+    if affected {
+        events.push(w.set_last_hurt_mob(m.id, target, !deals_knockback && !dismounted));
+        // `LivingEntity.stabAttack` ends with `playAttackSound` once the
+        // stab affected its target. A damaging stab of a mob leaves the
+        // axolotl's sound to `mob_hits_mob`, which plays it when the hit
+        // lands hurt, so it is not played twice; a knockback-only stab
+        // and a stab of the player still play it here.
+        play_attack_sound(m, events, deals_damage && matches!(target, Who::Mob(_)));
     }
     affected
+}
+
+/// `ItemStack.getDamageSource` of the weapon in the main hand: its
+/// `damage_type` component's type when the stack sets one, else the spear
+/// type every kinetic item's own source is. A type other than the spear's
+/// rides as a named kind whose tags the game re-resolves from its catalog
+/// when the hit lands (the mob tick has none).
+fn spear_damage_kind(m: &Mob) -> (DamageKind, &'static str) {
+    use horizon_core::nbt::Tag;
+    let name = m
+        .extra
+        .main_hand_stack()
+        .and_then(|stack| stack.data())
+        .and_then(|data| data.other("minecraft:damage_type"));
+    let name = match name {
+        Some(Tag::String(id)) => {
+            let id = id.to_string_lossy();
+            if id.is_empty() {
+                return (DamageKind::Spear, "minecraft:spear");
+            } else if id.contains(':') {
+                id
+            } else {
+                format!("minecraft:{id}")
+            }
+        }
+        _ => return (DamageKind::Spear, "minecraft:spear"),
+    };
+    if name == "minecraft:spear" {
+        return (DamageKind::Spear, "minecraft:spear");
+    }
+    let named = NamedDamage::bare(&name);
+    (DamageKind::Named(named), named.name)
+}
+
+/// `LivingEntity.playAttackSound` of the stabbing mob, as the melee path in
+/// `combat::do_hurt_target` plays it: the species overrides (Creaking,
+/// Rabbit, Panda, Axolotl, Dolphin) and nothing for the rest. With
+/// `damaging_mob`, the axolotl's sound is skipped: `mob_hits_mob` plays it
+/// for the damaging hit on a mob, and this stab must not play it again.
+fn play_attack_sound(m: &mut Mob, events: &mut Vec<MobEvent>, damaging_mob: bool) {
+    if super::creaking::is_creaking(m) {
+        m.voice("entity.creaking.attack", events);
+    }
+    if m.species() == Species::Rabbit {
+        super::rabbit::attack_sound(m, events);
+    }
+    let at = [m.position.x, m.position.y, m.position.z];
+    let sound = match m.species() {
+        Species::Panda => Some("entity.panda.bite"),
+        Species::Axolotl if !damaging_mob => Some("entity.axolotl.attack"),
+        Species::Dolphin => Some("entity.dolphin.attack"),
+        _ => None,
+    };
+    if let Some(sound) = sound
+        && !m.silent
+    {
+        events.push(MobEvent::Sound(sound, at, 1.0, 1.0));
+    }
 }
 
 /// `LivingEntity.causeExtraKnockback`: a push along the attacker's facing,
@@ -285,27 +511,36 @@ fn cause_extra_knockback(
     target: Who,
     power: f32,
     source: Damage,
+    w: &MobWorld,
     events: &mut Vec<MobEvent>,
 ) {
     if power <= 0.0 {
         return;
     }
     let to_rad = std::f32::consts::PI / 180.0;
-    events.push(MobEvent::Knockback {
+    events.push(w.route_player_event(MobEvent::Knockback {
         target,
         power: f64::from(power),
         x: f64::from((m.yaw * to_rad).msin()),
         z: f64::from(-(m.yaw * to_rad).mcos()),
         source,
         apply_blocking: None,
-    });
+    }));
     m.velocity = Vec3::new(m.velocity.x * 0.6, m.velocity.y, m.velocity.z * 0.6);
 }
 
-/// `Mob.chargeSpeedModifier` of the mount: a zombie horse runs 1.4 times as
-/// fast with a charging rider, a camel husk 4 times.
+/// `Mob.chargeSpeedModifier` of the root vehicle, as the spear behaviours
+/// read it (`((Mob) mob.getRootVehicle()).chargeSpeedModifier()`, 1.0 when
+/// the root vehicle is no mob): a zombie horse runs 1.4 times as fast with a
+/// charging rider, a camel husk 4 times, on the whole stack above them.
 fn charge_speed_modifier(m: &Mob, w: &MobWorld) -> f32 {
-    match m.extra.mount.and_then(|id| w.seen(id)).map(|s| s.species) {
+    let root = root_vehicle(w, m.id, m.extra.mount);
+    let species = if root == m.id {
+        Some(m.species())
+    } else {
+        w.seen(root).map(|s| s.species)
+    };
+    match species {
         Some(Species::ZombieHorse) => 1.4,
         Some(Species::CamelHusk) => 4.0,
         _ => 1.0,
@@ -430,7 +665,7 @@ impl SpearUse {
                 return;
             }
             state.start_engagement(Self::kinetic_weapon_use_duration(m));
-            start_using_item(m);
+            start_using_item(m, false);
         }
         if state.tick_and_check_engagement() {
             stop_using_item(m);
@@ -604,7 +839,7 @@ fn attack_start(m: &mut Mob) {
     m.ai.aggressive = true;
     m.extra.piglin.spear.engage_time = Some(attack_kinetic_weapon_use_duration(m));
     m.extra.piglin.spear.charge_position = None;
-    start_using_item(m);
+    start_using_item(m, false);
 }
 
 /// `SpearAttack.canStillUse`: time left to charge and able to attack.
@@ -810,21 +1045,21 @@ impl Goal for PiglinSpear {
             && m.extra.piglin.spear.status.is_none()
             && approach_check_extra_start_conditions(m, cx.w)
         {
-            self.approach.begin(cx.lr, now);
+            self.approach.begin(cx.level.random(), now);
             approach_start(m);
         }
         if !self.attack.running
             && m.extra.piglin.spear.status.is_some()
             && attack_check_extra_start_conditions(m, cx.w)
         {
-            self.attack.begin(cx.lr, now);
+            self.attack.begin(cx.level.random(), now);
             attack_start(m);
         }
         if !self.retreat.running
             && m.extra.piglin.spear.status.is_some()
             && retreat_check_extra_start_conditions(m, cx)
         {
-            self.retreat.begin(cx.lr, now);
+            self.retreat.begin(cx.level.random(), now);
             retreat_start(m);
         }
         if self.approach.running {
@@ -860,7 +1095,7 @@ impl Goal for PiglinSpear {
 pub struct NoMeleeWithSpear<G>(pub G);
 /// A kinetic weapon or a crossbow in the main hand: the melee goal stays off.
 pub(super) fn holds_non_melee_weapon(m: &Mob) -> bool {
-    main_hand_kinetic(m).is_some() || m.extra.main_hand.as_deref() == Some("minecraft:crossbow")
+    main_hand_kinetic(m).is_some() || m.extra.main_hand_id() == Some("minecraft:crossbow")
 }
 impl<G: Goal + Clone + 'static> Goal for NoMeleeWithSpear<G> {
     goal_clone!();
@@ -892,3 +1127,6 @@ impl<G: Goal + Clone + 'static> Goal for NoMeleeWithSpear<G> {
         self.0.tick(m, cx)
     }
 }
+
+#[cfg(test)]
+mod tests;

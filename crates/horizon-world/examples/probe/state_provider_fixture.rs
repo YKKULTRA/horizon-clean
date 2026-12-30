@@ -1,31 +1,33 @@
 use crate::support::common::tag;
 use horizon_core::random::{LegacyRandom, RandomSource, WorldgenRandom, XoroshiroRandom};
-use horizon_world::{
-    DATA_VERSION,
-    block_collision::{BlockCollisionRegistry, DynamicCollisionWorld, ShulkerCollisionState},
-    block_support::{BlockSupportRegistry, SupportType},
-    block_survival::{BlockSurvivalRegistry, SurvivalDefinitions, SurvivalRule, SurvivalWorld},
-    fluid::{FluidKind, FluidStateTable},
-    heightmap::HeightmapType,
-    nbt::Tag,
-    registry::{BlockRegistry, BlockStateId},
-    worldgen::{
-        anchor::WorldGenerationContext,
-        biome::BiomeId,
-        biome_predicate::BiomePredicateBindings,
-        feature::FeatureWorld,
-        placement::{PlacementContext, PlacementQueryError},
-        state_provider::{StateProviderBindings, StateProviderCatalog},
-        tags::TagDefinitions,
-    },
-};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::{self, Write},
     path::Path,
     sync::Arc,
+};
+use {
+    horizon_core::nbt::Tag,
+    horizon_world::{
+        DATA_VERSION,
+        block_collision::{BlockCollisionRegistry, DynamicCollisionWorld, ShulkerCollisionState},
+        block_support::{BlockSupportRegistry, SupportType},
+        block_survival::{BlockSurvivalRegistry, SurvivalDefinitions, SurvivalRule, SurvivalWorld},
+        fluid::{FluidKind, FluidStateTable},
+        heightmap::HeightmapType,
+        registry::{BlockRegistry, BlockStateId, StateSet},
+        worldgen::{
+            anchor::WorldGenerationContext,
+            biome::BiomeId,
+            biome_predicate::BiomePredicateBindings,
+            feature::FeatureWorld,
+            placement::{PlacementContext, PlacementQueryError},
+            state_provider::{StateProviderBindings, StateProviderCatalog},
+            tags::TagDefinitions,
+        },
+    },
 };
 struct World<'a, W> {
     support: &'a BlockSupportRegistry<'a>,
@@ -35,7 +37,7 @@ struct World<'a, W> {
     biome: BiomeId,
     unobstructed: bool,
     brightness: i32,
-    tags: &'a BTreeMap<String, BTreeSet<BlockStateId>>,
+    tags: &'a BTreeMap<String, StateSet>,
     calls: i32,
     fail: i32,
     queries: i32,
@@ -206,14 +208,14 @@ impl<W: Write> PlacementContext for World<'_, W> {
             .wrapping_sub(1))
     }
     fn height(&mut self, _: HeightmapType, _: i32, _: i32) -> Result<i32, PlacementQueryError> {
-        Err(PlacementQueryError::Unavailable)
+        self.query("height", self.bounds[1])
     }
 }
 fn fixture(
     f: &Value,
     bindings: &StateProviderBindings<'_>,
     catalog: &StateProviderCatalog,
-    tags: &BTreeMap<String, BTreeSet<BlockStateId>>,
+    tags: &BTreeMap<String, StateSet>,
     support: (&BlockSupportRegistry<'_>, &BlockSurvivalRegistry<'_>),
     mut random: impl RandomSource,
     out: &mut impl Write,
@@ -289,6 +291,10 @@ fn fixture(
     writeln!(out, "tail {}", random.next_long())?;
     Ok(())
 }
+/// The fluid's 26.4 registry entry, which vanilla prints: a flowing kind is a level of its fluid.
+fn registry_name(kind: FluidKind) -> &'static str {
+    FluidKind::REGISTRY[kind.registry_id().expect("a vanilla fluid") as usize].name()
+}
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let arg = crate::args().nth(1).expect("private fixture directory");
     let dir = Path::new(&arg);
@@ -317,7 +323,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
     let built =
         definitions.build(|name, _| registry.default_state(name).map(|_| name.to_owned()))?;
     assert!(built.missing.is_empty());
-    let tag_states: BTreeMap<String, BTreeSet<BlockStateId>> = built
+    let tag_states: BTreeMap<String, StateSet> = built
         .tags
         .iter()
         .map(|(tag, names)| {
@@ -354,17 +360,17 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         definitions.build(|name, _| biome_names.contains_key(name).then(|| name.to_owned()))?;
     assert!(biome_tags.missing.is_empty());
     let biomes = Arc::new(BiomePredicateBindings::new(&biome_names, &biome_tags.tags)?);
-    let collision_tag = horizon_world::nbt::read_named(
+    let collision_tag = horizon_core::nbt::read_named(
         &fs::read(dir.join("cached-collision.nbt"))?,
-        horizon_world::nbt::Limits::default(),
+        horizon_core::nbt::Limits::default(),
     )?
     .0
     .tag;
     let collision =
         horizon_world::collision::CachedCollisionRegistry::from_nbt(&collision_tag, &registry)?;
-    let properties_tag = horizon_world::nbt::read_named(
+    let properties_tag = horizon_core::nbt::read_named(
         &fs::read(dir.join("block-properties.nbt"))?,
-        horizon_world::nbt::Limits::default(),
+        horizon_core::nbt::Limits::default(),
     )?
     .0
     .tag;
@@ -372,9 +378,9 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         &properties_tag,
         &collision,
     )?;
-    let support_tag = horizon_world::nbt::read_named(
+    let support_tag = horizon_core::nbt::read_named(
         &fs::read(dir.join("cached-support.nbt"))?,
-        horizon_world::nbt::Limits::default(),
+        horizon_core::nbt::Limits::default(),
     )?
     .0
     .tag;
@@ -459,6 +465,9 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         &survival_definitions,
         &built.tags,
         &fluid_tags.tags,
+        // These probes run with no worldgen hooks installed, so no state's parts answer
+        // and the ground question changes nothing here.
+        horizon_world::registry::StateSet::new(),
     )?;
     let bindings = StateProviderBindings::new(&registry, integers, &built.tags)?
         .with_block_properties(&properties)?
@@ -474,7 +483,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         writeln!(
             out,
             "fluid {i} {} {} {} {} {}",
-            fluid.kind().name(),
+            registry_name(fluid.kind()),
             fluid.amount(),
             fluid.falling(),
             fluid.is_source(),

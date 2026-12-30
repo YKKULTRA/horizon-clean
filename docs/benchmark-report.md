@@ -2,9 +2,9 @@
 
 Every benchmark Horizon writes uses this one JSON format: `horizon-client --benchmark`, the launcher's own
 measurements, and `tools/perf_bench.py` (which also writes it for vanilla and vanilla with mods). The same
-file is the local log a player can attach to an issue; nothing uploads it. The types and the statistics
-are in `crates/horizon-bench`, the hardware detection in `crates/horizon-system`; nothing else builds a
-report by hand.
+format is used for the local file a player can attach to an issue and for opt-in uploads
+([telemetry.md](telemetry.md)). The types, the statistics and the hardware
+detection are in `crates/horizon-bench`; nothing else builds a report by hand.
 
 A report holds summaries and histogram counts, never raw frame streams: a 10-minute run is a few
 kilobytes whatever the frame rate. Measured numbers are rounded to 3 decimals.
@@ -69,9 +69,18 @@ known. Any field can be missing. On mains or battery is `conditions.power`.
 `render_distance`, `simulation_distance`, `window` (`[width, height]` actually rendered), `vsync`,
 `fps_cap` (absent: unlimited), `offscreen` (rendered without presenting: not a player number), `repeats`,
 `warmup_s`, `power` (`ac`, `battery`), `load_avg_1m` (before the run; above about 1 the machine was busy),
-`backend` (when forced). Readers compare reports only with equal `scenario`, `seed`, distances, `window`, `vsync`,
-`fps_cap` and `offscreen`. `tools/perf_bench.py --table` refuses a comparison when these values differ or a required
-value is unknown; an absent `fps_cap` means unlimited. A single report can still be shown without comparison.
+`backend` (when forced), `server` (the local dedicated server that `tools/perf_bench.py --server` joined, `horizon`
+or `vanilla`; absent: the game's own). Readers compare reports only with equal `scenario`, `seed`, distances,
+`window`, `vsync`, `fps_cap`, `offscreen` and `server`. `tools/perf_bench.py --table` refuses a comparison when these
+values differ or a required value is unknown; an absent `fps_cap` or `server` has the meaning above. A single report
+can still be shown without comparison.
+
+For `perf_bench`, `warm_start` records whether every measured repeat followed an extra Horizon start to
+the title screen with a clean exit. False means no extra start, including for Java clients. This says
+nothing about existing caches, the server's first join or the scene settling time (`warmup_s`). A failed
+shutdown or mixed outcomes give null and prevent comparison. A title timeout aborts the run as before.
+Reports with different values cannot be compared. Older reports without the field can still be displayed
+together, with startup conditions marked unknown.
 
 **`metrics`.** Scalar measurements, by name; each is a summary over the run's repeats: `n`, `mean`,
 `stdev` (sample standard deviation, null when `n` is 1), `min`, `max`, `ci95` (half-width of the 95%
@@ -80,8 +89,16 @@ confidence interval of the mean, Student's t, null when `n` is 1). The unit is t
 
 | Name | What |
 | --- | --- |
+| `tnt.sprint_mspt`, `tnt.sprint_ms` | integrated server's reported mean tick time and estimated total (rounded MSPT × 400) |
+| `tnt.wall_s` | elapsed time from sprint request to observation of completion, including control latency |
+| `tnt.remaining_count`, `tnt.active_count` | TNT blocks in the original cube and active TNT entities visible after the sprint |
+| `tnt.baseline_fps`, `tnt.chain_fps`, `tnt.recovery_fps` | rendered frames divided by elapsed time in each [TNT phase](benchmark.md#single-point-tnt-chain) |
+| `tnt.min_interval_fps` | lowest counter-based rate over a sampled chain interval, including delayed replies |
+| `tnt.first_secondary_s`, `tnt.last_active_s`, `tnt.quiet_s` | seconds since ignition to first observed multiple active TNT, last active sample, and first sample of the final quiet period |
+| `tnt.peak_active_count` | highest sampled number of simultaneously primed TNT |
 | `startup.title_ms` | process start to the first frame of the title screen |
 | `startup.world_ms` | process start to in-world, every chunk around the spawn loaded and drawn |
+| `startup.first_chunk_ms` | Horizon `perf_bench.py` only: world open or server join to the first non-empty resident-chunk status; vanilla reports omit this diagnostic and it is not a comparison metric |
 | `chunks.<phase>.load_ms` | teleport to every chunk in view distance loaded and drawn |
 | `chunks.<phase>.generated_count`, `chunks.<phase>.meshed_count`, `chunks.<phase>.generated_per_s` | chunks generated and section meshes built while loading, and the rate |
 | `fps.<phase>.avg_fps`, `fps.<phase>.low_1pct_fps`, `fps.<phase>.low_01pct_fps` | per-phase figures across repeats |
@@ -91,10 +108,12 @@ confidence interval of the mean, Student's t, null when `n` is 1). The unit is t
 | `memory.<phase>.rss_mb` | resident memory, median over that phase's flight (perf_bench) |
 | `cpu.<phase>.p50_ms` | median CPU time of a frame (the frame minus its waits for the GPU, the display and the limiter; Horizon only) |
 | `gpu.<phase>.p50_ms` | median GPU time of a frame (timestamp queries; not on every device). Over a phase's blocks, as `cpu.<phase>.p50_ms`: the `travel` flight and the `hold` blocks of `--benchmark travel`, and the `ab.a` and `ab.b` blocks of `--benchmark ab:SWITCH` (with `fps.` and `cpu.` of the same phases) |
-| `tick.<phase>.client_ms` | mean time of one client tick during the phase (vanilla: `Minecraft.tick`; Horizon: the frames' tick phase over the ticks run) |
+| `tick.<phase>.client_ms` | Java driver: mean of timed `Minecraft.tick` samples. Horizon: total frame tick-phase time divided by the observed tick count. The table labels each source. Neither uses the Horizon `fly` reply's smoothed world tick times |
 | `gpu_pass.<phase>.<pass>_ms` | GPU time of one of the game's render passes (`world`, `world_after_culling`, `occlusion_test`, `hud`...), the median of the last 15 timed frames in the 2 s before the flight, at its start; the flight itself is not timed per pass. In an A/B run the phases are `ab_a` and `ab_b`: each arm's passes, timed once after the blocks. Not on Metal, where passes overlap |
+| `shader_pass.<phase>.<pass>_ms` | the same for each pass of the shader pack that runs (its sky, shadow map, post passes and tone map, by the names F3 shows: a stage's `name`, else its file's, and `Tonemap` for the tone map with or without a `[tonemap]`; lowercased, other characters as `_`, as `gpu_pass`'s) |
 | `power.package_w`, `power.battery_drain_pct` | power draw, battery used per hour (laptops; planned) |
-| `thermal.cpu_c`, `thermal.throttled_pct` | temperature, share of the run spent throttled (planned) |
+| `thermal.throttled_pct` | share of the run in which macOS held the CPU below full speed to cool it (`pmset`'s `CPU_Speed_Limit`, asked every 30 s, so a coarse figure on a short run). Horizon only; missing where the system doesn't say: Windows, Linux and Macs that report no limit. Kept in the saved report only: automatic uploads leave it out. Compare runs only when it is 0 or missing in both |
+| `thermal.cpu_c` | temperature (planned) |
 | `launcher.start_ms` | launcher process start to its first frame (a session) |
 | `launcher.cold_start_ms`, `launcher.warm_start_ms` | the same in `horizon-launcher benchmark`: its first start, then the others |
 | `launcher.rss_mb`, `launcher.cpu_idle_pct` | launcher resident memory (sampled; `max` is the peak), CPU used while idle |
@@ -102,6 +121,8 @@ confidence interval of the mean, Student's t, null when `n` is 1). The unit is t
 | `launcher.install_ms`, `launcher.update_ms` | downloading and unpacking a version: a new one, an update |
 | `launcher.prepare_ms` | preparing a version's resources |
 | `launcher.play_to_game_frame_ms` | Play pressed to the game's first frame |
+| `launcher.play.assets_ms`, `.registry_ms`, `.sign_in_ms`, `.profile_ms`, `.jars_ms`, `.pre_launch_ms` | Play's steps before the game's process: the assets checked, registry mods updated, the owner gate and session, the instance's profile applied, the Java jars, the pre-launch command and wrapper |
+| `launcher.play.handoff_ms`, `launcher.play.spawn_to_frame_ms` | the start's thread handing the game to the window; the game's process started to its first frame |
 | `launcher.binary_bytes`, `game.binary_bytes` | size of the executables |
 
 New names can be added without a new version; the table lists the ones the tools write.
@@ -133,12 +154,13 @@ The statistic, in `horizon_bench::compare`, exact and deterministic:
 4. `verdict`: `too_few_pairs`; `within_noise` when the interval holds 0; `negligible` when `|diff| < max(0.05 ms, 2% of a)`; else `slower` (interval above 0) or `faster` (below 0). Lower milliseconds are better.
 5. `noise` is the median distance between neighbouring blocks of the same arm (blocks 1-2, 3-4...), shown next to `diff`.
 
-## Local only
+## Privacy
 
-`label` (a name the person running it chose) and `local` (paths of the logs the run wrote next to the
-report) are for the person who ran it; remove them before sharing a report if they say too much. Nothing
-else in a report identifies the player, the machine's name or the world: no host name, user name or
-address. (Horizon Clean has no upload.)
+Reports do not record user names, host names, addresses or world names. Saved reports may
+include a player-chosen `label` and `local` log paths. Automatic uploads require benchmark
+upload consent and send the report as it is after scrubbing, `label` and `local` included, with
+the user folder in paths replaced. See [telemetry](telemetry.md) for what is sent and how to
+preview it.
 
 ## Where reports go
 

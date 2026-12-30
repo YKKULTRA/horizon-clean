@@ -15,9 +15,11 @@ monuments, mansions, ...), and the fixed sites of REGRESSIONS.
 
 usage: test_chunk_generation_parity.py [--seeds N] [--per-structure K]
        [--filter REGEX] [--dimension overworld|the_nether|the_end] [--keep]
+       [--start-census]
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 import os
 import random
@@ -40,6 +42,12 @@ SEEDS = [12345, -7046029254386353131, 987654321987, 4242, -1, 0x5DEECE66D, 20260
 REGRESSIONS = [
     (-1860902098141295193, 'the_nether', '-1,6,3,9', 'bastion_remnant across 20 chunks (#249)'),
 ]
+# Focused structure-start census: 26.4's createStructures runs asynchronously, so
+# reading a chunk before its future joins silently drops otherwise valid starts.
+START_CENSUS = [
+    ('trial_chamber', (118, -303, 118, -303)),
+    ('origin', (-8, -8, 8, 8)),
+]
 RESOURCES = lab.RESOURCES
 ORACLE = lab.ROOT / 'mods/horizon/src/test/java/dev/horizonlab/parity/VanillaChunkGenerationOracle.java'
 
@@ -51,10 +59,12 @@ def build_dir():
 
 
 class Oracle:
-    def __init__(self):
+    def __init__(self, build=None, options=('-Xmx8G',)):
+        self.build = build or build_dir()
+        self.options = options
         self.lock, self.jars, self.libraries = base.verify_artifacts()
         self.dependencies = os.pathsep.join(map(str, [self.jars['server'], *self.libraries]))
-        self.classes = build_dir() / 'classes'
+        self.classes = self.build / 'classes'
         self.classes.mkdir(exist_ok=True)
         result = subprocess.run(['javac', '--release', str(self.lock['minecraft']['java_major']), '-proc:none', '-cp', self.dependencies,
                                  '-d', str(self.classes), str(ORACLE)], capture_output=True, text=True)
@@ -62,8 +72,19 @@ class Oracle:
             raise SystemExit('javac failed:\n' + result.stderr[-4000:])
 
     def run(self, out, args):
-        result = subprocess.run(['java', '-Xmx8G', '-cp', str(self.classes) + os.pathsep + self.dependencies,
-                                 'dev.horizonlab.parity.VanillaChunkGenerationOracle', *map(str, [args[0], out, *args[1:]])],
+        self.invoke([args[0], out, *args[1:]])
+
+    def batch(self, requests):
+        # Keep each order file and output path a separate argument for parity_shim's dependency tracking.
+        command = ['batch']
+        for order, flat, args in requests:
+            command.extend([len(args), order or '', flat or '', *args])
+        if len(command) > 1:
+            self.invoke(command)
+
+    def invoke(self, args):
+        result = subprocess.run(['java', *self.options, '-cp', str(self.classes) + os.pathsep + self.dependencies,
+                                 'dev.horizonlab.parity.VanillaChunkGenerationOracle', *map(str, args)],
                                 capture_output=True, text=True, env=dict(os.environ))
         if result.returncode:
             output = (result.stdout + result.stderr).splitlines()
@@ -75,13 +96,17 @@ class Oracle:
 
 
 def rust_binary():
-    subprocess.run(['cargo', 'build', '--release', '-q', '-p', 'horizon-world', '--example', 'world_probe'], check=True, cwd=lab.ROOT)
+    subprocess.run(['cargo', 'build', '--profile', 'fast', '-q', '-p', 'horizon-world', '--example', 'world_probe'], check=True, cwd=lab.ROOT)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'], cwd=lab.ROOT, text=True))
-    return Path(metadata['target_directory']) / 'release/examples/world_probe'
+    return Path(metadata['target_directory']) / 'fast/examples/world_probe'
 
 
-def run_rust(binary, out, seed, dimension, rects, scan=False):
+def run_rust(binary, out, seed, dimension, rects, scan=False, *, order=None, flat=None):
     env = dict(os.environ)
+    if order:
+        env['HORIZON_ORDER'] = str(order)
+    if flat:
+        env['HORIZON_FLAT'] = flat
     if scan:
         env['HORIZON_SCAN'] = '1'
     with open(out, 'w') as handle:
@@ -89,6 +114,44 @@ def run_rust(binary, out, seed, dimension, rects, scan=False):
     if result.returncode:
         raise SystemExit('chunk_dump failed: ' + result.stderr[-2000:])
     return result.stderr
+
+
+@dataclass
+class Dump:
+    tag: str
+    seed: int
+    dimension: str
+    rects: list[str]
+    order: Path | None = None
+    flat: str | None = None
+
+
+def dumps(oracle, binary, jobs, *, reuse=False):
+    """Run one Java batch alongside sequential Rust probes, then read one pair at a time."""
+    if not jobs:
+        return
+    if len({job.tag for job in jobs}) != len(jobs):
+        # Repeated command-line selections must each compare their own outputs.
+        for job in jobs:
+            yield from dumps(oracle, binary, [job], reuse=reuse)
+        return
+    paths = [(oracle.build / f'vanilla-{j.tag}.txt', oracle.build / f'rust-{j.tag}.txt') for j in jobs]
+    requests = [(j.order, j.flat, ['dump', path, j.seed, j.dimension, *j.rects])
+                for j, (path, _) in zip(jobs, paths) if not (reuse and path.exists())]
+    with ThreadPoolExecutor(1) as pool:
+        vanilla = pool.submit(oracle.batch, requests)
+        logs = [run_rust(binary, path, j.seed, j.dimension, j.rects, order=j.order, flat=j.flat)
+                for j, (_, path) in zip(jobs, paths)]
+        vanilla.result()
+    for job, (vanilla_path, rust_path), stderr in zip(jobs, paths, logs, strict=True):
+        reference = parse(vanilla_path)
+        for rect in job.rects:
+            x0, z0, x1, z1 = map(int, rect.split(','))
+            for z in range(z0, z1 + 1):
+                for x in range(x0, x1 + 1):
+                    if (x, z) not in reference:
+                        raise AssertionError(f'{job.tag}: missing vanilla chunk {x},{z}')
+        yield reference, parse(rust_path), stderr
 
 
 def parse(path):
@@ -275,15 +338,37 @@ def compare(vanilla, rust, names, label, limit=6, quiet=False):
     return chunks, blocks, biomes, entities
 
 
-def scan(oracle, binary, seed, dimension, radius):
-    out = build_dir() / f'scan-{dimension}-{seed}.txt'
-    oracle.run(out, ['scan', seed, dimension, -radius, -radius, radius, radius])
+def scans(oracle, sites):
+    paths = [oracle.build / f'scan-{dimension}-{seed}.txt' for seed, dimension, _ in sites]
+    oracle.batch((None, None, ['scan', path, seed, dimension, -r, -r, r, r])
+                 for path, (seed, dimension, r) in zip(paths, sites))
+    return [read_starts(path) for path in paths]
+
+
+def read_starts(out):
     starts = []
     for line in out.read_text().splitlines():
         t = line.split()
         if t and t[0] == 'start':
             starts.append((t[1], int(t[2]), int(t[3]), tuple(map(int, t[4:10]))))
     return starts
+
+
+def check_start_census(oracle, binary, seed=12345, dimension='overworld'):
+    paths = [oracle.build / f'census-vanilla-{dimension}-{seed}-{label}.txt' for label, _ in START_CENSUS]
+    oracle.batch((None, None, ['scan', path, seed, dimension, *rect])
+                 for path, (_, rect) in zip(paths, START_CENSUS))
+    for vanilla_path, (label, (x0, z0, x1, z1)) in zip(paths, START_CENSUS):
+        rust_path = build_dir() / f'census-rust-{dimension}-{seed}-{label}.txt'
+        run_rust(binary, rust_path, seed, dimension, [f'{x0},{z0},{x1},{z1}'], scan=True)
+        vanilla = sorted(line for line in vanilla_path.read_text().splitlines() if line.startswith('start '))
+        rust = sorted(line for line in rust_path.read_text().splitlines() if line.startswith('start '))
+        if vanilla != rust:
+            print(f'start census {label}: vanilla {len(vanilla)} starts, horizon {len(rust)} starts')
+            print('  vanilla:', *vanilla, sep='\n    ')
+            print('  horizon:', *rust, sep='\n    ')
+            raise SystemExit(1)
+        print(f'start census {label}: {len(vanilla)} starts match')
 
 
 def pick_structures(starts, per_kind, rng):
@@ -315,13 +400,16 @@ def main():
     parser.add_argument('--phase', choices=['terrain', 'structures', 'full'], default='full', help='stop before features, or run structure pieces only')
     parser.add_argument('--terrain-only', action='store_true', help='skip the structure sites')
     parser.add_argument('--structures-only', action='store_true')
+    parser.add_argument('--start-census', action='store_true', help='only compare the focused structure-start census')
     args = parser.parse_args()
     os.environ['HORIZON_PHASE'] = args.phase
     dimensions = args.dimension or ['overworld', 'the_nether', 'the_end']
     oracle = Oracle()
     binary = rust_binary()
+    if args.start_census:
+        check_start_census(oracle, binary)
+        return
     names = state_names()
-    build = build_dir()
     totals = Counter()
     biome_seen = set()
     structure_seen = Counter()
@@ -330,9 +418,22 @@ def main():
     sampled = set(seeds)
     if not args.seed and not args.rect:
         seeds += [s for s, *_ in REGRESSIONS if s not in sampled]
+    scan_sites = [(s, d, args.scan_radius if d == 'overworld' else 80)
+                  for s in seeds if s in sampled and not args.terrain_only and not args.rect for d in dimensions]
+    starts_by_site = iter(scans(oracle, scan_sites))
+    jobs, site_labels = [], []
     for seed in seeds:
         rng = random.Random(seed)
         for dimension in dimensions:
+            if (
+                seed == 12345
+                and dimension == 'overworld'
+                and args.phase == 'full'
+                and not args.rect
+                and not args.terrain_only
+                and os.environ.get('HORIZON_NO_STRUCTURES') is None
+            ):
+                check_start_census(oracle, binary, seed, dimension)
             rects, labels = [], []
             if args.rect:
                 rects, labels = list(args.rect), [f'rect {r}' for r in args.rect]
@@ -349,7 +450,7 @@ def main():
                     rects.append(f'{cx - r},{cz - r},{cx + r},{cz + r}')
                     labels.append(f'terrain {cx},{cz}')
             if seed in sampled and not args.terrain_only and not args.rect:
-                starts = scan(oracle, binary, seed, dimension, args.scan_radius if dimension == 'overworld' else 80)
+                starts = next(starts_by_site)
                 for kind, cx, cz, box in pick_structures(starts, args.per_structure, rng):
                     if args.filter and not re.search(args.filter, kind):
                         continue
@@ -359,33 +460,27 @@ def main():
             if not rects:
                 continue
             tag = f'{dimension}-{seed}-{args.phase}' + ('-iso' if os.environ.get('HORIZON_ISOLATED') else '') + ('-rect' if args.rect else '')
-            vanilla_path, rust_path = build / f'vanilla-{tag}.txt', build / f'rust-{tag}.txt'
-            t0 = time.time()
-            # Vanilla and Horizon generate the same chunks independently: run them side by side.
-            with ThreadPoolExecutor(2) as pool:
-                rust_run = pool.submit(run_rust, binary, rust_path, seed, dimension, rects)
-                if not (os.environ.get('REUSE_VANILLA') and vanilla_path.exists()):
-                    oracle.run(vanilla_path, ['dump', seed, dimension, *rects])
-                t1 = time.time()
-                stderr = rust_run.result()
-            t2 = time.time()
-            vanilla, rust = parse(vanilla_path), parse(rust_path)
-            for line in stderr.splitlines()[:5]:
-                print('  horizon:', line)
-            counts = [0, 0, 0, 0]
-            for rect, label in zip(rects, labels):
-                x0, z0, x1, z1 = map(int, rect.split(','))
-                part = {k: v for k, v in vanilla.items() if x0 <= k[0] <= x1 and z0 <= k[1] <= z1}
-                one = compare(part, rust, names, f'{tag} {label}', limit=args.limit, quiet=args.summary)
-                if one[0]:
-                    print(f'{tag} {label}: {one[0]} chunks differ ({one[1]} blocks, {one[2]} biome cells, {one[3]} block entities)')
-                counts = [a + b for a, b in zip(counts, one)]
-            totals.update(dict(zip(['chunks', 'blocks', 'biomes', 'entities'], counts)))
-            totals['compared'] += len(vanilla)
-            for chunk in vanilla.values():
-                for row in chunk['q'].values():
-                    biome_seen.update(row)
-            print(f'{tag}: {len(rects)} sites, {len(vanilla)} chunks, differing chunks {counts[0]} (blocks {counts[1]}, biome cells {counts[2]}, block entities {counts[3]}); vanilla {t1 - t0:.0f}s, both sides {t2 - t0:.0f}s', flush=True)
+            jobs.append(Dump(tag, seed, dimension, rects))
+            site_labels.append(labels)
+    results = dumps(oracle, binary, jobs, reuse=bool(os.environ.get('REUSE_VANILLA')))
+    for job, labels, (vanilla, rust, stderr) in zip(jobs, site_labels, results, strict=True):
+        tag, rects = job.tag, job.rects
+        for line in stderr.splitlines()[:5]:
+            print('  horizon:', line)
+        counts = [0, 0, 0, 0]
+        for rect, label in zip(rects, labels):
+            x0, z0, x1, z1 = map(int, rect.split(','))
+            part = {k: v for k, v in vanilla.items() if x0 <= k[0] <= x1 and z0 <= k[1] <= z1}
+            one = compare(part, rust, names, f'{tag} {label}', limit=args.limit, quiet=args.summary)
+            if one[0]:
+                print(f'{tag} {label}: {one[0]} chunks differ ({one[1]} blocks, {one[2]} biome cells, {one[3]} block entities)')
+            counts = [a + b for a, b in zip(counts, one)]
+        totals.update(dict(zip(['chunks', 'blocks', 'biomes', 'entities'], counts)))
+        totals['compared'] += len(vanilla)
+        for chunk in vanilla.values():
+            for row in chunk['q'].values():
+                biome_seen.update(row)
+        print(f'{tag}: {len(rects)} sites, {len(vanilla)} chunks, differing chunks {counts[0]} (blocks {counts[1]}, biome cells {counts[2]}, block entities {counts[3]})', flush=True)
     print(f'Compared {totals["compared"]} chunks across {len(biome_seen)} biomes and {sum(structure_seen.values())} structure sites in {time.time() - started:.0f}s')
     print('structure sites:', dict(sorted(structure_seen.items())))
     print(f'Differences: {totals["chunks"]} chunks, {totals["blocks"]} blocks, {totals["biomes"]} biome cells, {totals["entities"]} block entities')

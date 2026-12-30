@@ -38,6 +38,74 @@ TICK_END = c2s('client_tick_end')
 
 
 class WireStreamTest(unittest.TestCase):
+    def test_varint_rejects_overlong_encodings_as_java_does(self):
+        # Java's VarInt.read allows at most five 7-bit groups; a sixth byte is malformed.
+        self.assertEqual(wire_stream.Reader(b'\x00').varint(), 0)          # canonical zero
+        self.assertEqual(wire_stream.Reader(bytes.fromhex('ffffffff07')).varint(), 2147483647)
+        for overlong in ('808080808000', 'ffffffff8f00', '8080808080808000'):
+            with self.subTest(overlong=overlong):
+                with self.assertRaisesRegex(ValueError, 'VarInt too big'):
+                    wire_stream.Reader(bytes.fromhex(overlong)).varint()
+        # One-to-five-byte encodings still decode to exactly the same values, signed and unsigned.
+        for v in (0, 1, 127, 128, 300, 1 << 28, (1 << 31) - 1, -(1 << 31), -1):
+            with self.subTest(v=v):
+                encoded = varint(v)
+                self.assertLessEqual(len(encoded), 5)
+                self.assertEqual(wire_stream.Reader(encoded).varint(), v)
+
+    def test_known_packet_payloads_must_be_consumed_in_full(self):
+        # Full captures preserve every packet byte. Extra bytes must not disappear during decoding,
+        # including after a valid variable-length field. Partial decoders keep their raw tail instead.
+        fixtures = (
+            ('move_player_pos', struct.pack('>dddB', 1, 2, 3, 1)),
+            ('move_player_pos_rot', struct.pack('>dddffB', 1, 2, 3, 4, 5, 1)),
+            ('move_player_rot', struct.pack('>ffB', 1, 2, 1)),
+            ('move_player_status_only', b'\x01'),
+            ('player_input', b'\x01'),
+            ('player_command', b'\x08\x01\x00'),
+            ('set_carried_item', b'\x00\x02'),
+            ('attack', b'\x07'),
+            ('use_item', b'\x00\x00' + struct.pack('>ff', 1, 2)),
+            ('use_item_on', b'\x00' + bytes(8) + b'\x00' + struct.pack('>fff', 1, 2, 3) + bytes(3)),
+            ('player_action', b'\x00' + bytes(8) + b'\x01\x00'),
+            ('container_close', b'\x00'),
+            ('chat_command', b'\x02hi'),
+        )
+        for name, payload in fixtures:
+            with self.subTest(name=name):
+                self.assertIsInstance(wire_stream.decode(name, payload), dict)
+                with self.assertRaisesRegex(ValueError, 'trailing packet bytes'):
+                    wire_stream.decode(name, payload + b'\xff')
+        self.assertEqual(wire_stream.decode('set_carried_item', b'\x00\x02'), {'slot': 2})
+        self.assertEqual(wire_stream.decode('chat_command', b'\x02hi'), {'command': 'hi'})
+
+    def test_malformed_packet_cannot_compare_equal_to_valid_capture(self):
+        good = c2s('set_carried_item', b'\x00\x02')
+        bad = c2s('set_carried_item', b'\x00\x02\x9a')
+        self.assertNotEqual(good['data'], bad['data'])
+        [run] = wire_stream.scenarios([LOGIN, mark(), good, TICK_END])
+        self.assertEqual(run[0]['packets'][0], ('set_carried_item', {'slot': 2}))
+        with self.assertRaisesRegex(ValueError, 'trailing packet bytes'):
+            wire_stream.scenarios([LOGIN, mark(), bad, TICK_END])
+
+    def test_string_length_cannot_be_negative(self):
+        self.assertEqual(wire_stream.decode('chat_command', b'\x00'), {'command': ''})
+        for value, tail in ((-1, b''), (-2, b'abc')):
+            with self.subTest(length=value):
+                with self.assertRaisesRegex(ValueError, 'negative packet length'):
+                    wire_stream.decode('chat_command', varint(value) + tail)
+
+    def test_partial_or_unknown_packet_payloads_still_compare_raw_bytes(self):
+        self.assertEqual(wire_stream.decode('interact', b'\x01\x00\xff'),
+                         {'entity': 1, 'hand': 0, 'raw': 'ff'})
+        self.assertEqual(wire_stream.decode('container_click', bytes(6) + b'\xff'),
+                         {'container': 0, 'state': 0, 'slot': 0, 'button': 0, 'input': 0, 'raw': 'ff'})
+        self.assertEqual(wire_stream.decode('unknown_test', b'\xff'), {'raw': 'ff'})
+        self.assertEqual(wire_stream.decode('client_tick_end', b''), {})
+        [v] = wire_stream.scenarios([LOGIN, mark(), c2s('unknown_test', b'\x01'), TICK_END])
+        [h] = wire_stream.scenarios([LOGIN, mark(), c2s('unknown_test', b'\x02'), TICK_END])
+        self.assertEqual([x[0] for x in wire_stream.compare(v, h, 0)], [0])
+
     def test_ticks_end_at_tick_end_and_start_at_the_mark(self):
         entries = [LOGIN, c2s('move_player_rot', struct.pack('>ffB', 1, 2, 1)), TICK_END, mark(),
                    c2s('player_input', b'\x41'), c2s('move_player_pos', struct.pack('>dddB', 0.5, -60, 1.5, 1)),
@@ -114,6 +182,50 @@ class WireStreamTest(unittest.TestCase):
         moved = [tick('punch'), tick('punch'), tick('abort', 'punch', 'move_player_pos'), tick('move_player_pos')]
         self.assertEqual([d[0] for d in wire_stream.compare_answered(vanilla, moved, 3, 1, 2)], [3])
 
+    def test_a_phase_compares_from_each_client_s_answer_up_to_the_script_s_next_step(self):
+        tick = lambda *names: {'packets': [(n, {}) for n in names], 'frame': [], 'misplaced': []}  # noqa
+        # The teleport reaches vanilla in tick 1 and Horizon in tick 2; the script's next step is tick 4.
+        vanilla = [tick('a'), tick('t0'), tick('t1'), tick('t2'), tick('step'), tick()]
+        horizon = [tick('a'), tick('a'), tick('t0'), tick('t1'), tick('step'), tick()]
+        self.assertEqual(wire_stream.compare_phased(vanilla, horizon, 5, 1, 2, 4), [])
+        # On the script's clock the same streams differ from the answer on.
+        self.assertTrue(wire_stream.compare_answered(vanilla, horizon, 5, 1, 2))
+        # A difference in the phase is reported at vanilla's tick; one before the earlier answer at its own.
+        moved = [tick('a'), tick('a'), tick('t0'), tick('x'), tick('step'), tick()]
+        self.assertEqual([d[0] for d in wire_stream.compare_phased(vanilla, moved, 5, 1, 2, 4)], [2])
+        early = [tick('b'), tick('a'), tick('t0'), tick('t1'), tick('step'), tick()]
+        self.assertEqual([d[0] for d in wire_stream.compare_phased(vanilla, early, 5, 1, 2, 4)], [0])
+        # With no step after the teleport the phase runs to the script's last tick, never past it on either side.
+        ends = [tick('a'), tick('a'), tick('t0'), tick('t1'), tick('t2'), tick('after')]
+        self.assertEqual(wire_stream.compare_phased(vanilla[:4] + [tick('t3')], ends, 4, 1, 2, 5), [])
+
+    def test_a_phase_answered_in_the_same_tick_compares_to_the_scenario_s_end(self):
+        tick = lambda *names: {'packets': [(n, {}) for n in names], 'frame': [], 'misplaced': []}  # noqa
+        # Both clients applied the teleport in tick 1; the script's next step (a release) is tick 3.
+        vanilla = [tick('a'), tick('t0'), tick('t1'), tick('release'), tick('stop'), tick()]
+        self.assertEqual(wire_stream.compare_phased(vanilla, list(vanilla), 5, 1, 1, 3), [])
+        # A missing release and the moves it should have stopped are caught past the step.
+        held = [tick('a'), tick('t0'), tick('t1'), tick('t2'), tick('t3'), tick()]
+        self.assertEqual([d[0] for d in wire_stream.compare_phased(vanilla, held, 5, 1, 1, 3)], [3, 4])
+        # Answered in different ticks, the phase still stops at the step.
+        late = [tick('a'), tick('a'), tick('t0'), tick('t1'), tick('t2'), tick('t3')]
+        self.assertEqual(wire_stream.compare_phased(vanilla, late, 5, 1, 2, 3), [])
+
+    def test_a_fall_needs_a_move_in_the_air_then_one_on_the_ground(self):
+        tick = lambda *grounds: {'packets': [('move_player_pos', {'on_ground': g}) for g in grounds],  # noqa
+                                 'frame': [], 'misplaced': []}
+        run = [tick(True), tick(False), tick(False), tick(True), tick(True)]
+        self.assertTrue(wire_stream.fell_and_landed(run, 1, 4))
+        # One move in the air on the last tick: no landing.
+        self.assertFalse(wire_stream.fell_and_landed(run[:2], 1, 1))
+        # On the ground before the window, landed again inside it without leaving it: no fall.
+        self.assertFalse(wire_stream.fell_and_landed(run, 3, 4))
+        # A landing after the window's end doesn't count.
+        self.assertFalse(wire_stream.fell_and_landed(run, 1, 2))
+        # Packets with no flag are skipped.
+        run[2]['packets'].insert(0, ('swing', {}))
+        self.assertTrue(wire_stream.fell_and_landed(run, 1, 3))
+
     def test_compare_reports_the_first_field_that_differs(self):
         tick = lambda y: {'packets': [('move_player_pos', {'x': 0.5, 'y': y})], 'frame': [], 'misplaced': []}  # noqa
         diffs = wire_stream.compare([tick(-60.0)], [tick(-60.0000001)], 0)
@@ -121,6 +233,21 @@ class WireStreamTest(unittest.TestCase):
         self.assertEqual(wire_stream.field_diff(diffs[0][1], diffs[0][2]),
                          ['    #0 move_player_pos.y: vanilla -60.0, Horizon -60.0000001'])
         self.assertEqual(wire_stream.compare([tick(-60.0)], [tick(-60.0)], 0), [])
+
+    def test_field_diff_explains_packets_present_on_only_one_side(self):
+        # compare() flags a longer packet list; the explanation must name the extra packet, not be empty.
+        v = [('move_player_pos', {'x': 1.0}), ('client_tick_end', {})]
+        h = v + [('chat_command', {'command': 'hi'})]
+        self.assertEqual([d[0] for d in wire_stream.compare([{'packets': v}], [{'packets': h}], 0)], [0])
+        self.assertEqual(wire_stream.field_diff(v, h),
+                         ["    #2: vanilla (no packet), Horizon chat_command {'command': 'hi'}"])
+        # The mirror case: the extra packet is on the vanilla side.
+        self.assertEqual(wire_stream.field_diff(h, v),
+                         ["    #2: vanilla chat_command {'command': 'hi'}, Horizon (no packet)"])
+        # A whole missing tick (None, as compare() can yield) still explains the surviving side's packets.
+        self.assertEqual(wire_stream.field_diff(None, v),
+                         ["    #0: vanilla (no packet), Horizon move_player_pos {'x': 1.0}",
+                          "    #1: vanilla (no packet), Horizon client_tick_end {}"])
 
 
 if __name__ == '__main__':

@@ -20,14 +20,14 @@ use super::{
     tree_blocks::{self as tb, PosSet, TreeBlocks},
     value_provider::IntProvider,
 };
-use crate::registry::BlockStateId;
+use crate::registry::{BlockStateId, StateSet};
 use decorator::TreeDecorator;
 pub(crate) use decorator::{GROUND_FEATURE_KEY, beehive_occupants};
 pub use fallen::FallenTreeFeature;
 use foliage::{FoliageAttachment, FoliagePlacer};
 use horizon_core::{geometry::Direction, random::RandomSource};
 use serde_json::value::RawValue;
-use std::{collections::BTreeSet, sync::Arc};
+use std::sync::Arc;
 use trunk::TrunkPlacer;
 
 pub(crate) type TreeResult<T, E> = Result<T, FeatureExecutionError<E>>;
@@ -48,18 +48,6 @@ pub(crate) fn read<W: FeatureWorld>(
     position: [i32; 3],
 ) -> TreeResult<BlockStateId, W::Error> {
     world.block(position).map_err(world_error)
-}
-/// `FeatureWorld::scan_column`.
-pub(crate) fn scan_column<W: FeatureWorld>(
-    world: &mut W,
-    position: [i32; 3],
-    step: i32,
-    limit: i32,
-    keep: impl FnMut(BlockStateId) -> bool,
-) -> TreeResult<i32, W::Error> {
-    world
-        .scan_column(position, step, limit, keep)
-        .map_err(world_error)
 }
 pub(crate) fn write<W: FeatureWorld>(
     world: &mut W,
@@ -118,7 +106,7 @@ impl TreeDecoder<'_, '_> {
         }
         Ok(value)
     }
-    pub fn block_set(&self, raw: &RawValue) -> Result<Arc<BTreeSet<BlockStateId>>, DecodeError> {
+    pub fn block_set(&self, raw: &RawValue) -> Result<Arc<StateSet>, DecodeError> {
         super::block_predicate::PredicateBlockResolver::predicate_block_set(
             self.bindings,
             raw.get(),
@@ -224,8 +212,8 @@ impl FeatureSize {
 
 #[derive(Clone, Debug)]
 struct MangroveRoots {
-    can_grow_through: Arc<BTreeSet<BlockStateId>>,
-    muddy_roots_in: Arc<BTreeSet<BlockStateId>>,
+    can_grow_through: Arc<StateSet>,
+    muddy_roots_in: Arc<StateSet>,
     muddy_roots_provider: BlockStateProvider,
     max_root_width: i32,
     max_root_length: i32,
@@ -379,7 +367,6 @@ impl RootPlacer {
         }
         Ok(true)
     }
-    #[allow(clippy::too_many_arguments)]
     fn simulate<W: FeatureWorld, R: RandomSource>(
         &self,
         run: &mut Run<'_, W, R>,
@@ -548,7 +535,18 @@ impl TreeFeature {
         })
     }
 
+    /// The tree, its Part lookups reading the tables published when it started.
     pub(crate) fn place<W: FeatureWorld + PlacementContext, R: RandomSource>(
+        &self,
+        world: &mut W,
+        random: &mut R,
+        origin: [i32; 3],
+        nested: &mut NestedPlacer<'_, W, R>,
+    ) -> TreeResult<bool, W::Error> {
+        crate::native_worldgen_hooks::feature(|| self.place_tree(world, random, origin, nested))
+    }
+
+    fn place_tree<W: FeatureWorld + PlacementContext, R: RandomSource>(
         &self,
         world: &mut W,
         random: &mut R,
@@ -582,7 +580,7 @@ impl TreeFeature {
             &run.sets.foliage,
             &run.sets.decorations,
         ] {
-            for p in set.to_vec() {
+            for p in set.iter() {
                 bounds = Some(match bounds {
                     None => (p, p),
                     Some((lo, hi)) => (
@@ -689,7 +687,8 @@ impl TreeFeature {
         }
         let mut state = sample_state(&self.foliage_provider, run.world, run.random, position)?;
         if self.blocks.has(state, tb::WATERLOGGABLE) {
-            let here = read(run.world, position)?;
+            // Sampling a state provider never writes `position`, so the
+            // water check reuses the state read above.
             state = self
                 .blocks
                 .waterlogged(state, self.blocks.has(here, tb::WATER_SOURCE));
@@ -702,28 +701,36 @@ impl TreeFeature {
 /// Voxel occupancy over the tree's bounding box.
 pub(crate) struct Shape {
     size: [i32; 3],
-    bits: Vec<bool>,
+    bits: Vec<u8>,
 }
 impl Shape {
     fn new(size: [i32; 3]) -> Self {
         let len = size.iter().map(|v| *v as usize).product();
         Self {
             size,
-            bits: vec![false; len],
+            bits: vec![0; len],
         }
     }
     fn index(&self, [x, y, z]: [i32; 3]) -> usize {
         ((x * self.size[1] + y) * self.size[2] + z) as usize
     }
+    /// The index next to `index`, of `p` in the box, unless that is outside.
+    #[inline]
+    fn beside(&self, [x, y, z]: [i32; 3], index: usize, direction: Direction) -> Option<usize> {
+        let row = self.size[2] as usize;
+        let slab = self.size[1] as usize * row;
+        match direction {
+            Direction::Down => (y > 0).then(|| index - row),
+            Direction::Up => (y + 1 < self.size[1]).then_some(index + row),
+            Direction::North => (z > 0).then(|| index - 1),
+            Direction::South => (z + 1 < self.size[2]).then_some(index + 1),
+            Direction::West => (x > 0).then(|| index - slab),
+            Direction::East => (x + 1 < self.size[0]).then_some(index + slab),
+        }
+    }
     fn fill(&mut self, p: [i32; 3]) {
         let i = self.index(p);
-        self.bits[i] = true;
-    }
-    fn full(&self, p: [i32; 3]) -> bool {
-        p.iter()
-            .zip(self.size)
-            .all(|(v, size)| (0..size).contains(v))
-            && self.bits[self.index(p)]
+        self.bits[i] = 1;
     }
 }
 
@@ -732,7 +739,12 @@ fn inside(low: [i32; 3], high: [i32; 3], p: [i32; 3]) -> bool {
     (0..3).all(|i| p[i] >= low[i] && p[i] <= high[i])
 }
 
-/// TreeFeature.updateLeaves: native bucketed breadth-first distance pass.
+/// TreeFeature.updateLeaves (26.4): layered breadth-first distance pass over
+/// two lists. The current layer is popped from the end (LIFO); leaves are
+/// rewritten with distance = layer + 1 as they are discovered, and pushed to
+/// the next layer while that distance is below 7. Afterwards every foliage
+/// position is filled into the shape (TreeFeature.place's lambda), including
+/// leaves the pass never reached, before the edge shape update.
 fn update_leaves<W: FeatureWorld, R>(
     run: &mut Run<'_, W, R>,
     blocks: &TreeBlocks,
@@ -745,54 +757,65 @@ fn update_leaves<W: FeatureWorld, R>(
     }
     let mut shape = Shape::new(span.map(|v| v as i32));
     let local = |p: [i32; 3]| -> [i32; 3] { std::array::from_fn(|i| p[i].wrapping_sub(low[i])) };
-    let mut fixed = run.sets.decorations.to_vec();
-    fixed.extend(run.sets.roots.to_vec());
-    for p in fixed {
+    for p in run
+        .sets
+        .trunks
+        .iter()
+        .chain(run.sets.decorations.iter())
+        .chain(run.sets.roots.iter())
+    {
         if inside(low, high, p) {
             shape.fill(local(p));
         }
     }
-    let mut to_check: [PosSet; 7] = Default::default();
-    for p in run.sets.trunks.to_vec() {
-        to_check[0].insert(p);
-    }
-    let mut smallest = 0usize;
-    loop {
-        while smallest >= 7 || !to_check[smallest].is_empty() {
-            if smallest >= 7 {
-                return Ok(shape);
-            }
-            let pos = to_check[smallest]
-                .pop_first()
-                .ok_or(FeatureExecutionError::InvalidState)?;
-            if !inside(low, high, pos) {
+    let mut current: Vec<[i32; 3]> = run.sets.trunks.to_vec();
+    let mut next: Vec<[i32; 3]> = Vec::new();
+    let mut depth = 0usize;
+    while !current.is_empty() || !next.is_empty() {
+        if current.is_empty() {
+            current.append(&mut next);
+            depth += 1;
+        }
+        let Some(pos) = current.pop() else {
+            return Err(FeatureExecutionError::InvalidState);
+        };
+        let distance = depth + 1;
+        let at = local(pos);
+        let index = shape.index(at);
+        for direction in Direction::ALL {
+            // Every position in the lists is inside the box, so one step leaves it along one axis.
+            let Some(beside) = shape.beside(at, index, direction) else {
+                continue;
+            };
+            if shape.bits[beside] != 0 {
                 continue;
             }
-            if smallest != 0 {
-                let state = read(run.world, pos)?;
-                let updated = blocks
-                    .with(state, "distance", &smallest.to_string())
-                    .ok_or(FeatureExecutionError::InvalidState)?;
-                write(run.world, pos, updated, 19)?;
-            }
-            shape.fill(local(pos));
-            for direction in Direction::ALL {
-                let neighbor = tb::relative(pos, direction, 1);
-                if !inside(low, high, neighbor) || shape.full(local(neighbor)) {
+            let neighbor = tb::relative(pos, direction, 1);
+            let state = read(run.world, neighbor)?;
+            if let Some(current_distance) = blocks.leaf_distance(state) {
+                if (current_distance as usize) < distance {
                     continue;
                 }
-                let state = read(run.world, neighbor)?;
-                if let Some(distance) = blocks.leaf_distance(state) {
-                    let next = distance.min(smallest as i32 + 1);
-                    if next < 7 {
-                        to_check[next as usize].insert(neighbor);
-                        smallest = smallest.min(next as usize);
-                    }
+                let updated = blocks
+                    .with_distance(state, distance)
+                    .ok_or(FeatureExecutionError::InvalidState)?;
+                write(run.world, neighbor, updated, 19)?;
+                shape.bits[beside] = 1;
+                if distance + 1 < 7 {
+                    next.push(neighbor);
                 }
             }
         }
-        smallest += 1;
     }
+    // TreeFeature.place fills every foliage position into the shape after the
+    // leaf pass, so leaves it never reached (distance 7+, or persistent
+    // leaves the pass skips) are not mistaken for outer faces at the edge.
+    for p in run.sets.foliage.iter() {
+        if inside(low, high, p) {
+            shape.fill(local(p));
+        }
+    }
+    Ok(shape)
 }
 
 /// StructureTemplate.updateShapeAtEdge face traversal (DiscreteVoxelShape.forAllFaces).
@@ -802,35 +825,37 @@ pub(crate) fn update_shape_at_edge<W: FeatureWorld + PlacementContext>(
     start: [i32; 3],
     flags: i32,
 ) -> TreeResult<(), W::Error> {
-    let [sx, sy, sz] = shape.size;
-    // (c-axis, a size, b size, mapping (a, b, c) -> (x, y, z))
-    type Map = fn(i32, i32, i32) -> [i32; 3];
-    let passes: [(Direction, Direction, i32, i32, i32, Map); 3] = [
-        (Direction::North, Direction::South, sx, sy, sz, |a, b, c| {
-            [a, b, c]
-        }),
-        (Direction::Down, Direction::Up, sz, sx, sy, |a, b, c| {
-            [b, c, a]
-        }),
-        (Direction::West, Direction::East, sy, sz, sx, |a, b, c| {
-            [c, a, b]
-        }),
+    // Along each line, a face lies wherever a filled cell meets an empty one or the box's end:
+    // (faces before and after a cell, outer axis, inner axis, axis of the line).
+    let passes = [
+        (Direction::North, Direction::South, 0, 1, 2),
+        (Direction::Down, Direction::Up, 2, 0, 1),
+        (Direction::West, Direction::East, 1, 2, 0),
     ];
-    for (negative, positive, a_size, b_size, c_size, map) in passes {
-        for a in 0..a_size {
-            for b in 0..b_size {
-                let mut last = false;
-                for c in 0..=c_size {
-                    let full = c != c_size && shape.full(map(a, b, c));
-                    let face = if !last && full {
-                        Some((negative, map(a, b, c)))
-                    } else if last && !full {
-                        Some((positive, map(a, b, c - 1)))
-                    } else {
-                        None
-                    };
-                    if let Some((direction, local)) = face {
-                        let p = std::array::from_fn(|i| start[i].wrapping_add(local[i]));
+    let strides = [
+        (shape.size[1] * shape.size[2]) as usize,
+        shape.size[2] as usize,
+        1,
+    ];
+    for (negative, positive, outer, inner, line) in passes {
+        for a in 0..shape.size[outer] {
+            for b in 0..shape.size[inner] {
+                let first = a as usize * strides[outer] + b as usize * strides[inner];
+                let length = shape.size[line];
+                let cells = shape.bits[first..].iter().step_by(strides[line]);
+                let cells = cells.take(length as usize).chain(std::iter::once(&0));
+                let mut last = 0;
+                for (c, &full) in (0..).zip(cells) {
+                    if full != last {
+                        let (direction, c) = if full != 0 {
+                            (negative, c)
+                        } else {
+                            (positive, c - 1)
+                        };
+                        let mut p = start;
+                        for (axis, offset) in [(outer, a), (inner, b), (line, c)] {
+                            p[axis] = p[axis].wrapping_add(offset);
+                        }
                         world
                             .update_shape_at_face(p, direction, flags)
                             .map_err(FeatureExecutionError::Query)?;

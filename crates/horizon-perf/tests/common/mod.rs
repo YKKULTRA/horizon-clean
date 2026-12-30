@@ -144,6 +144,7 @@ pub fn synthetic_fields() -> Vec<Field> {
                 values: (0..8).map(|_| rng.below(1 << 40) as f64).collect(),
             }),
             4 => Field::Slow(SlowEvent {
+                redraw_gap: None,
                 side,
                 t,
                 unit: Unit::Tick as i32,
@@ -155,6 +156,7 @@ pub fn synthetic_fields() -> Vec<Field> {
                         wall_ms: 10.0,
                         cpu_ms: 9.0,
                         depth: d,
+                        cpu_unmeasured: false,
                     })
                     .collect(),
                 ..Default::default()

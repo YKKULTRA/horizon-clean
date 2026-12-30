@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 #[derive(Default)]
 pub struct Target {
     tid: libc::c_int,
-    pthread: libc::pthread_t,
+    // Stored as `usize` because musl defines `pthread_t` as `*mut c_void`, which is not Send/Sync.
+    pthread: usize,
 }
 
 pub struct Timer(libc::timer_t);
@@ -20,7 +21,7 @@ impl Target {
         let (tid, pthread) = unsafe {
             (
                 libc::syscall(libc::SYS_gettid) as libc::c_int,
-                libc::pthread_self(),
+                libc::pthread_self() as usize,
             )
         };
         Some(Self { tid, pthread })
@@ -28,7 +29,34 @@ impl Target {
 }
 
 pub fn arm(target: &Target, hz: u32) -> io::Result<Timer> {
+    rt_time_allows_cpu_timers()?;
     arm_clock(target, hz, None)
+}
+
+/// Whether a thread CPU-clock timer can fire without the kernel killing the process.
+///
+/// Each time one fires, the kernel compares the thread's real-time runtime with RLIMIT_RTTIME
+/// (`check_thread_timers`) and is satisfied only while that runtime is below the limit. A thread
+/// that is not real-time has a runtime of 0, so a soft limit of 0 sends SIGXCPU and a hard limit of
+/// 0 sends SIGKILL at the first sample. PipeWire's `module-rt` leaves both at 0 when it cannot get
+/// real-time scheduling (no rtkit): `/profiler start` then killed the game with no crash report.
+fn rt_time_allows_cpu_timers() -> io::Result<()> {
+    let mut limit = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: limit is a live out-pointer.
+    if unsafe { libc::getrlimit(libc::RLIMIT_RTTIME, &mut limit) } != 0 {
+        return Ok(());
+    }
+    if limit.rlim_cur == 0 || limit.rlim_max == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "RLIMIT_RTTIME is 0 (left so by the audio system's real-time module), \
+             so a CPU timer would kill the game",
+        ));
+    }
+    Ok(())
 }
 
 /// A timer on the monotonic clock, signalling SIGRTMIN: it queues, so it never merges with a CPU-time SIGPROF.
@@ -46,7 +74,7 @@ fn arm_clock(target: &Target, hz: u32, wall: Option<libc::clockid_t>) -> io::Res
     unsafe {
         let mut clock = wall.unwrap_or(0);
         if wall.is_none() {
-            let rc = libc::pthread_getcpuclockid(target.pthread, &mut clock);
+            let rc = libc::pthread_getcpuclockid(target.pthread as libc::pthread_t, &mut clock);
             if rc != 0 {
                 return Err(io::Error::from_raw_os_error(rc));
             }
@@ -92,26 +120,20 @@ pub fn thread_cpu_ns() -> u64 {
     ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
-#[cfg(target_arch = "x86_64")]
-fn registers(uc: &libc::ucontext_t) -> super::Regs {
-    let g = &uc.uc_mcontext.gregs;
-    super::Regs {
-        pc: g[libc::REG_RIP as usize] as usize,
-        fp: g[libc::REG_RBP as usize] as usize,
-        sp: g[libc::REG_RSP as usize] as usize,
-        lr: 0,
+/// The kernel's scheduler ticks a second (its `CONFIG_HZ`): the coarse clock advances once a tick, and its
+/// resolution is that step.
+#[cfg(any(test, feature = "sampling-test-support"))]
+pub(super) fn tick_hz() -> io::Result<f64> {
+    let mut step = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: step is a live out-pointer.
+    if unsafe { libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut step) } != 0 {
+        return Err(io::Error::last_os_error());
     }
-}
-
-#[cfg(target_arch = "aarch64")]
-fn registers(uc: &libc::ucontext_t) -> super::Regs {
-    let m = &uc.uc_mcontext;
-    super::Regs {
-        pc: m.pc as usize,
-        fp: m.regs[29] as usize,
-        sp: m.sp as usize,
-        lr: m.regs[30] as usize,
-    }
+    let ns = step.tv_sec as f64 * 1e9 + step.tv_nsec as f64;
+    Ok(1e9 / ns)
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -119,7 +141,7 @@ extern "C" fn handler(signal: libc::c_int, _: *mut libc::siginfo_t, uc: *mut lib
     // SAFETY: errno is thread-local; saving it keeps the interrupted code's value (async-signal-safe practice).
     let errno = unsafe { *libc::__errno_location() };
     // SAFETY: the kernel passes a valid ucontext_t to an SA_SIGINFO handler.
-    let regs = registers(unsafe { &*(uc as *const libc::ucontext_t) });
+    let regs = unsafe { super::Regs::interrupted(uc) };
     super::on_sample(regs, signal != libc::SIGPROF);
     // SAFETY: restores the value saved above.
     unsafe { *libc::__errno_location() = errno };

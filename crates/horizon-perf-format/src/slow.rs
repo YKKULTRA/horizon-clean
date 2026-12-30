@@ -12,7 +12,7 @@ pub const SLOW_TOP_SPANS: usize = 8;
 pub struct SlowSpan {
     pub name: String,
     pub wall_ms: f32,
-    pub cpu_ms: f32,
+    pub cpu_ms: Option<f32>,
     pub depth: u32,
 }
 
@@ -24,7 +24,7 @@ pub struct SlowRecord {
     pub unit: Unit,
     pub counter: u64,
     pub wall_ms: f32,
-    pub cpu_ms: f32,
+    pub cpu_ms: Option<f32>,
     pub top: Vec<SlowSpan>,
 }
 
@@ -32,20 +32,23 @@ impl SlowRecord {
     /// As proto with `t` relative to `origin` and the span names interned.
     pub fn to_proto(&self, side: Side, origin: f64, strings: &mut Interner) -> SlowEvent {
         SlowEvent {
+            redraw_gap: None,
             side: side as i32,
             t: self.t - origin,
             unit: self.unit as i32,
             counter: self.counter,
             wall_ms: self.wall_ms,
-            cpu_ms: self.cpu_ms,
+            cpu_ms: self.cpu_ms.unwrap_or(0.0),
+            cpu_unmeasured: self.cpu_ms.is_none(),
             top: self
                 .top
                 .iter()
                 .map(|s| SpanCost {
                     name: strings.intern(&s.name),
                     wall_ms: s.wall_ms,
-                    cpu_ms: s.cpu_ms,
+                    cpu_ms: s.cpu_ms.unwrap_or(0.0),
                     depth: s.depth,
+                    cpu_unmeasured: s.cpu_ms.is_none(),
                 })
                 .collect(),
         }

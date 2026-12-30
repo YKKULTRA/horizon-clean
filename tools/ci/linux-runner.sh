@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# A Horizon CI runner (labels self-hosted, Linux, X64, horizon-game and the host's name) on a Linux machine of the
-# maintainer's (NixOS: ludodesktop; Ubuntu: playhorizon, a partner's server), as a systemd user service
+# A Horizon CI runner (labels self-hosted, Linux, X64, horizon-game and the host's name) on a Linux machine
+# (playhorizon, a partner's Ubuntu server; NixOS works too), as a systemd user service
 # of the account that holds his Minecraft files, like the Mac mini's runners (docs/release-flow.md). Run it on that
 # machine, as that user:
 #
@@ -16,7 +16,7 @@
 # where it is installed, else Xvfb with Mesa's Vulkan drivers (from nixpkgs on NixOS, from the system elsewhere).
 # HORIZON_SHARED_SOURCE: the imported vanilla data (default ~/horizon-local/shared-local, else
 # ~/code/horizon/.local); RUNNER_JOBS: cargo jobs and harnesses at once (default a third of the threads, at most 8:
-# ludodesktop froze under ~7 cold cargo builds on 2026-10-14, and it is the maintainer's own machine).
+# the maintainer's desktop froze under ~7 cold cargo builds on 2026-10-14).
 # RUNNER_CPUS and RUNNER_MEMORY (GB): the slice's CPU quota and memory cap (default half the threads, two thirds of
 # the memory), for a machine that does nothing else. RUNNER_TOKEN: the registration (or, for uninstall, removal)
 # token, made with gh on another machine, where gh must not be logged in (a machine someone else also runs):
@@ -36,7 +36,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 nix_out() { nix-build '<nixpkgs>' -A "$1" -o "$dir/nix/$2" | tail -1; }
 nixos() { [ -d /run/current-system/sw ]; }
 system_packages="build-essential pkg-config cmake libasound2-dev libudev-dev sccache mesa-vulkan-drivers libvulkan1 xvfb
-  libx11-6 libxcursor1 libxrandr2 libxi6 libxinerama1 libxkbcommon0 libxkbcommon-x11-0 libgl1 libegl1 rsync git curl"
+  libx11-6 libxcursor1 libxrandr2 libxi6 libxinerama1 libxkbcommon0 libxkbcommon-x11-0 libgl1 libegl1 rsync git curl jq"
 
 # The runner is a .NET program: on NixOS its native libraries (libstdc++, ICU, OpenSSL) come from nix-ld.
 if nixos; then export LD_LIBRARY_PATH=/run/current-system/sw/share/nix-ld/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}; fi
@@ -47,7 +47,7 @@ token() {
 # NixOS has no /bin/bash: the runner's scripts (again after each of its self-updates) get a portable one.
 fix_shebangs() { sed -i '1s|^#!/bin/bash|#!/usr/bin/env bash|' "$dir"/*.sh "$dir"/bin/*.sh; }
 
-# Other machines' parity runs can send harnesses here (tools/parity_hosts.json "desktop": parity.py --worker over
+# Other machines' parity runs can send harnesses here (tools/parity_hosts.json "playhorizon": parity.py --worker over
 # ssh, in horizon-ci.slice). Their vanilla data is the runner checkout's: parity-host/shared-local links to its
 # .local links, so it follows the preparation of the runner's last job.
 parity_host_links() {
@@ -80,7 +80,11 @@ install() {
   fi
   [ -n "$source" ] && [ -d "$source/minecraft" ] || { echo "no imported Minecraft (HORIZON_SHARED_SOURCE)"; exit 1; }
   mkdir -p "$dir/nix" "$units"
-  cp "$here/linux-runner.sh" "$here/runner_pause.py" "$dir/"
+  cp "$here/linux-runner.sh" "$here/runner_pause.py" "$here/git-slim.sh" "$dir/"
+  # Before every job: a fork's pull request runs its own copy of the workflows, so it can name this runner's labels.
+  # The hook refuses it here (no HORIZON_RUNNER_POOL=checks below), beside the maintainer's Minecraft files.
+  bash "$here/checks-runners.sh" job-started > "$dir/job-started.sh"
+  chmod +x "$dir/job-started.sh"
 
   if [ ! -f "$dir/.runner" ]; then
     local cache=$HOME/.cache/gha-runner/actions-runner-linux-x64-$version.tar.gz
@@ -100,10 +104,11 @@ install() {
   local major java platform_env path
   major=$(sed -n 's/.*"java_major": *\([0-9]*\).*/\1/p' "$here/../../research-lock.json" | head -1)
   if nixos; then
-    local alsa udev libs=/run/opengl-driver/lib:/run/current-system/sw/share/nix-ld/lib display_path=""
+    local alsa udev jq libs=/run/opengl-driver/lib:/run/current-system/sw/share/nix-ld/lib display_path=""
     alsa=$(nix_out alsa-lib.dev alsa-dev)
     udev=$(nix_out systemd.dev systemd-dev)
     java=$(nix_out "jdk${major}_headless" jdk)/lib/openjdk
+    jq=$(nix_out jq.bin jq)  # the before-job hook reads the event with it
     nix_out sccache sccache > /dev/null  # on the PATH below: runner-env.sh hands it to cargo
     platform_env="PKG_CONFIG_PATH=$alsa/lib/pkgconfig:$udev/lib/pkgconfig
 C_INCLUDE_PATH=$udev/include
@@ -124,7 +129,7 @@ VK_DRIVER_FILES=$mesa/share/vulkan/icd.d/intel_icd.x86_64.json:$mesa/share/vulka
     fi
     platform_env="$platform_env
 LD_LIBRARY_PATH=$libs"
-    path="$dir/cargo/bin:$display_path$dir/nix/sccache/bin:$java/bin:$HOME/.local/bin:/run/wrappers/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin"
+    path="$dir/cargo/bin:$display_path$dir/nix/sccache/bin:$jq/bin:$java/bin:$HOME/.local/bin:/run/wrappers/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin"
   else
     # apt's packages (installed here when sudo needs no password), its JDK, and Mesa's software Vulkan (lavapipe):
     # a server has no GPU.
@@ -153,9 +158,8 @@ PARITY_LOCAL_JOBS=$jobs
 JAVA_HOME=$java
 HORIZON_SHARED_SOURCE=$source
 HORIZON_NO_AUDIO=1
-HORIZON_NO_HEARTBEAT=1
-HORIZON_TELEMETRY_URL=off
 HORIZON_LAUNCHER_NO_SELF_UPDATE=1
+ACTIONS_RUNNER_HOOK_JOB_STARTED=$dir/job-started.sh
 EOF
     [ -n "$platform_env" ] && echo "$platform_env"
     command -v vscreen > /dev/null && echo "VSCREEN=ci-horizon"

@@ -14,11 +14,11 @@ use super::{
     copper_golem as cg,
 };
 use crate::{containers::BlockEntity, items::ItemStack};
+use horizon_core::java_hash_map::{JavaHashMap, JavaKey};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     random::RandomSource,
 };
-use horizon_world::java_hash_map::{JavaHashMap, JavaKey};
 
 /// `TransportItemState`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,13 +37,23 @@ enum Interaction {
     PlaceNoItem,
 }
 
-/// `TransportItemTarget`: the chest and its block state when it was chosen.
+/// `TransportItemTarget`: the chest, its name and block state when it was
+/// chosen, and the identity of its block entity.
 #[derive(Clone, Debug)]
 struct Target {
     pos: [i32; 3],
     name: String,
-    /// The halves of the container in slot order (the right half first).
-    halves: Vec<[i32; 3]>,
+    /// The block state at `pos` when the target was chosen, kept the way
+    /// vanilla keeps `TransportItemTarget.state`: the interaction range reads
+    /// its collision shape (`isWithinTargetDistance`). It is not the target's
+    /// identity: waterlogging or a copper chest's weathering step changes the
+    /// state without replacing the block entity.
+    state: horizon_world::registry::BlockStateId,
+    /// The identity of the block entity the target was chosen with
+    /// (`targetHasNotChanged` compares the block entity itself): the
+    /// `BlockEntities::generation` at `pos`, which changes only when the
+    /// block entity there is replaced, not when its block's state changes.
+    generation: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,26 +99,42 @@ fn name_at(w: &MobWorld, p: [i32; 3]) -> String {
         .name
         .to_string()
 }
-/// `ChestBlock.getOpenChestSound` / `getCloseChestSound` of a chest block:
-/// a copper chest's comes from `CopperChestBlock.getHingeSound`, by its
-/// weather state (a waxed chest's is its state's).
-pub fn chest_hinge_sound(block: &str, open: bool) -> &'static str {
-    let base = block
+/// `ChestBlock`, by the block's class chain: the mob side reads the same chain
+/// the engine's `Behaviours::is_chest_block` answers for.
+fn is_chest_facts(
+    facts: &crate::blocks::BlockFacts,
+    state: horizon_world::registry::BlockStateId,
+) -> bool {
+    facts.get(state).has_class("ChestBlock")
+}
+fn is_chest_block(w: &MobWorld, p: [i32; 3]) -> bool {
+    is_chest_facts(w.facts, w.world.block(p[0], p[1], p[2]))
+}
+/// `ChestBlock.getOpenChestSound` / `getCloseChestSound` of a chest block: a
+/// copper chest's comes from `CopperChestBlock.getHingeSound`, by its weather
+/// state (a waxed chest's is its state's). Only a `ChestBlock` has them
+/// (`is_chest` is that class, which the caller asks of the block), and a content
+/// block's chest is its template's (`factory_block`), so its weather state is
+/// the template's too.
+pub fn chest_hinge_sound(block: &str, is_chest: bool, open: bool) -> Option<&'static str> {
+    if !is_chest {
+        return None;
+    }
+    let base = horizon_client::block_entity_types::factory_block(block)
         .trim_start_matches("minecraft:")
         .trim_start_matches("waxed_");
-    match (base.ends_with("copper_chest"), base.split('_').next(), open) {
-        (false, _, true) => "minecraft:block.chest.open",
-        (false, _, false) => "minecraft:block.chest.close",
-        (true, Some("weathered"), true) => "minecraft:block.copper_chest_weathered.open",
-        (true, Some("weathered"), false) => "minecraft:block.copper_chest_weathered.close",
-        (true, Some("oxidized"), true) => "minecraft:block.copper_chest_oxidized.open",
-        (true, Some("oxidized"), false) => "minecraft:block.copper_chest_oxidized.close",
-        (true, _, true) => "minecraft:block.copper_chest.open",
-        (true, _, false) => "minecraft:block.copper_chest.close",
-    }
-}
-fn is_chest_block(name: &str) -> bool {
-    matches!(name, "minecraft:chest" | "minecraft:trapped_chest") || name.ends_with("copper_chest")
+    Some(
+        match (base.ends_with("copper_chest"), base.split('_').next(), open) {
+            (false, _, true) => "minecraft:block.chest.open",
+            (false, _, false) => "minecraft:block.chest.close",
+            (true, Some("weathered"), true) => "minecraft:block.copper_chest_weathered.open",
+            (true, Some("weathered"), false) => "minecraft:block.copper_chest_weathered.close",
+            (true, Some("oxidized"), true) => "minecraft:block.copper_chest_oxidized.open",
+            (true, Some("oxidized"), false) => "minecraft:block.copper_chest_oxidized.close",
+            (true, _, true) => "minecraft:block.copper_chest.open",
+            (true, _, false) => "minecraft:block.copper_chest.close",
+        },
+    )
 }
 /// `CopperGolemAi.TRANSPORT_ITEM_SOURCE_BLOCK` / `_DESTINATION_BLOCK`.
 fn wanted(w: &MobWorld, m: &Mob, name: &str) -> bool {
@@ -141,11 +167,25 @@ fn connected(w: &MobWorld, p: [i32; 3]) -> Option<[i32; 3]> {
     };
     Some([p[0] + dx, p[1], p[2] + dz])
 }
-/// `ChestBlock.isChestBlockedAt` (a cat sitting on it aside): a redstone
-/// conductor above.
+/// `ChestBlock.isChestBlockedAt`: a redstone conductor above, or a cat in
+/// the sitting pose whose box meets the block above it
+/// (`ChestBlock.isCatSittingOnChest`).
 fn blocked(w: &MobWorld, p: [i32; 3]) -> bool {
     let above = w.world.block(p[0], p[1] + 1, p[2]);
-    w.data.state(above).flags & super::data::REDSTONE_CONDUCTOR != 0
+    if w.data.state(above).flags & super::data::REDSTONE_CONDUCTOR != 0 {
+        return true;
+    }
+    let area = Aabb::new(
+        Vec3::new(f64::from(p[0]), f64::from(p[1] + 1), f64::from(p[2])),
+        Vec3::new(
+            f64::from(p[0] + 1),
+            f64::from(p[1] + 2),
+            f64::from(p[2] + 1),
+        ),
+    );
+    w.others_near(area).any(|o| {
+        o.species == super::Species::Cat && o.alive && o.sitting_pose && o.bounds.intersects(area)
+    })
 }
 /// `ChestBlock.getContainer(.., false)`: the chest's halves in slot order,
 /// none when either half is blocked.
@@ -180,28 +220,26 @@ fn container(w: &MobWorld, p: [i32; 3]) -> Option<Vec<[i32; 3]>> {
     }
     Some(halves)
 }
-fn slots(w: &MobWorld, halves: &[[i32; 3]]) -> Vec<Option<ItemStack>> {
+/// Live slots of `halves`, each paired with its verified `(half_pos, local_slot)`.
+fn slots(w: &MobWorld, halves: &[[i32; 3]]) -> Vec<([i32; 3], usize, Option<ItemStack>)> {
     halves
         .iter()
-        .filter_map(|h| w.world.block_entities.get(&(h[0], h[1], h[2])))
-        .flat_map(|e| e.slots().to_vec())
+        .filter_map(|&h| {
+            if !is_chest_block(w, h) {
+                return None;
+            }
+            match w.world.block_entities.get(&(h[0], h[1], h[2])) {
+                Some(BlockEntity::Chest(items)) => Some((h, items)),
+                _ => None,
+            }
+        })
+        .flat_map(|(h, items)| {
+            items
+                .iter()
+                .enumerate()
+                .map(move |(slot, stack)| (h, slot, stack.clone()))
+        })
         .collect()
-}
-/// Where slot `n` of the container is: the half and its own slot.
-fn slot_at(w: &MobWorld, halves: &[[i32; 3]], mut n: usize) -> Option<([i32; 3], usize)> {
-    for h in halves {
-        let len = w
-            .world
-            .block_entities
-            .get(&(h[0], h[1], h[2]))?
-            .slots()
-            .len();
-        if n < len {
-            return Some((*h, n));
-        }
-        n -= len;
-    }
-    None
 }
 fn max_stack(w: &MobWorld, s: &ItemStack) -> u32 {
     w.items
@@ -241,9 +279,11 @@ fn within(w: &MobWorld, m: &Mob, distance: f64, t: &Target, from: [f64; 3]) -> b
             from[2] + size.z / 2.0,
         ),
     );
-    // getCollisionShape of the state the target was chosen with: the block
-    // there now (the target is dropped once it changes).
-    let Some(shape) = w.collision_bounds(t.pos) else {
+    // `isWithinTargetDistance`: `getCollisionShape` of the state the target
+    // was chosen with (`target.state`), which may differ from the block
+    // there now: a state change that keeps the block entity (waterlogging,
+    // weathering) does not drop the target.
+    let Some(shape) = w.collision_bounds_of(t.state, t.pos) else {
         return false;
     };
     let p = Vec3::new(
@@ -348,9 +388,14 @@ fn open_or_close(cx: &mut Bx, p: [i32; 3], open: bool, mob: u32) {
             at[0] += f64::from(o[0] - p[0]) * 0.5;
             at[2] += f64::from(o[2] - p[2]) * 0.5;
         }
-        let sound = chest_hinge_sound(&name_at(w, p), open).trim_start_matches("minecraft:");
-        let pitch = cx.lr.next_float() * 0.1 + 0.9;
-        cx.events.push(MobEvent::Sound(sound, at, 0.5, pitch));
+        let is_chest = is_chest_block(w, p);
+        // `ChestBlockEntity.playSound`: only a `ChestBlock` has a hinge sound,
+        // so only it draws the pitch.
+        if let Some(sound) = chest_hinge_sound(&name_at(w, p), is_chest, open) {
+            let sound = sound.trim_start_matches("minecraft:");
+            let pitch = cx.level.random().next_float() * 0.1 + 0.9;
+            cx.events.push(MobEvent::Sound(sound, at, 0.5, pitch));
+        }
     }
     cx.events.push(MobEvent::ChestOpen {
         chest: p,
@@ -359,7 +404,27 @@ fn open_or_close(cx: &mut Bx, p: [i32; 3], open: bool, mob: u32) {
     });
 }
 
+/// `TransportItemsBetweenContainers.targetHasNotChanged`: the chest block
+/// entity the target was chosen with is still the one at its position.
+/// Vanilla compares the block entity itself; here the identity is its
+/// `BlockEntities::generation`, which a replacement bumps and a block state
+/// change (waterlogging, a copper chest's weathering step) does not.
+fn target_unchanged(w: &MobWorld, t: &Target) -> bool {
+    matches!(
+        w.world.block_entities.get(&(t.pos[0], t.pos[1], t.pos[2])),
+        Some(BlockEntity::Chest(_))
+    ) && w
+        .world
+        .block_entities
+        .generation(&(t.pos[0], t.pos[1], t.pos[2]))
+        == t.generation
+}
+
 impl Transport {
+    /// Whether the golem is actively targeting, queuing at, or interacting with a container.
+    pub(super) fn is_active(&self) -> bool {
+        self.running && (self.target.is_some() || self.state != State::Travelling)
+    }
     /// `Behavior.tryStart`: no transport cooldown, not panicking, not
     /// leashed; the duration draw, then `start`.
     pub(super) fn try_start(&mut self, m: &mut Mob, cx: &mut Bx) -> bool {
@@ -371,7 +436,7 @@ impl Transport {
             return false;
         }
         self.running = true;
-        self.end = cx.now + i64::from(cx.lr.next_int_bound(1).unwrap_or(0)) + 60;
+        self.end = cx.now + i64::from(cx.level.random().next_int_bound(1).unwrap_or(0)) + 60;
         m.ai.nav.below_surface = true;
         true
     }
@@ -412,7 +477,12 @@ impl Transport {
                 stop_in_place(m);
                 self.state = State::Queuing;
             } else if within(cx.w, m, range(m), &target, c) {
-                self.interaction = Some(reached_interaction(m, cx.w, &target.halves));
+                let Some(halves) = container(cx.w, target.pos) else {
+                    self.stop_targeting(m);
+                    self.on_start_travelling(m, cx);
+                    return;
+                };
+                self.interaction = Some(reached_interaction(m, cx.w, &halves));
                 self.state = State::Interacting;
             } else {
                 self.walk_towards(m);
@@ -443,11 +513,14 @@ impl Transport {
             return false;
         };
         let w = cx.w;
-        let unchanged = matches!(
-            w.world.block_entities.get(&(t.pos[0], t.pos[1], t.pos[2])),
-            Some(BlockEntity::Chest(_))
-        ) && is_chest_block(&name_at(w, t.pos));
-        if !(wanted(w, m, &t.name) && unchanged) || blocked(w, t.pos) {
+        // `targetHasNotChanged` asks the identity of the block entity, not
+        // the block state, while `is_chest_block` / `wanted` / `container`
+        // confirm the current block and live double-chest halves are still valid.
+        let current_name = name_at(w, t.pos);
+        let unchanged = target_unchanged(w, &t) && is_chest_block(w, t.pos);
+        if !(wanted(w, m, &t.name) && wanted(w, m, &current_name) && unchanged)
+            || container(w, t.pos).is_none()
+        {
             return false;
         }
         if self.state != State::Travelling {
@@ -521,9 +594,9 @@ impl Transport {
                     if !inside {
                         continue;
                     }
-                    let Some(halves) = container(w, p) else {
+                    if container(w, p).is_none() {
                         continue;
-                    };
+                    }
                     let name = name_at(w, p);
                     let seen =
                         std::iter::once(p)
@@ -537,7 +610,8 @@ impl Transport {
                             Target {
                                 pos: p,
                                 name,
-                                halves,
+                                state: w.world.block(p[0], p[1], p[2]),
+                                generation: w.world.block_entities.generation(&(p[0], p[1], p[2])),
                             },
                         ));
                     }
@@ -573,6 +647,11 @@ impl Transport {
             self.on_start_travelling(m, cx);
             return;
         }
+        let Some(halves) = container(cx.w, t.pos) else {
+            self.stop_targeting(m);
+            self.on_start_travelling(m, cx);
+            return;
+        };
         self.ticks += 1;
         // onTargetInteraction.
         mem(m).look_target.set(Tracker::Block(t.pos));
@@ -590,7 +669,7 @@ impl Transport {
             };
             if self.ticks == 1 {
                 // container.startOpen, before setOpenedChestPos.
-                for h in &t.halves {
+                for h in &halves {
                     open_or_close(cx, *h, true, m.id);
                 }
                 m.extra.opened_chest = Some(t.pos);
@@ -605,22 +684,22 @@ impl Transport {
                 // only a single chest lists its openers (CompoundContainer
                 // keeps Container's empty list, so a double chest is left
                 // to the openers recheck).
-                if t.halves.len() == 1 && has_open(cx.w, m, t.pos) {
+                if halves.len() == 1 && has_open(cx.w, m, t.pos) {
                     open_or_close(cx, t.pos, false, m.id);
                 }
                 m.extra.opened_chest = None;
             }
         }
         if self.ticks >= 60 {
-            let items = slots(cx.w, &t.halves);
+            let items = slots(cx.w, &halves);
             if held(m).is_none() {
-                if items.iter().any(Option::is_some) {
-                    self.pick_up(m, cx, &t.halves, &items);
+                if items.iter().any(|(_, _, s)| s.is_some()) {
+                    self.pick_up(m, cx, &items);
                 } else {
                     self.stop_targeting(m);
                 }
             } else if leaving_ok(m, &items) {
-                self.put_down(m, cx, &t.halves, items);
+                self.put_down(m, cx, items);
             } else {
                 self.stop_targeting(m);
             }
@@ -632,27 +711,25 @@ impl Transport {
         &mut self,
         m: &mut Mob,
         cx: &mut Bx,
-        halves: &[[i32; 3]],
-        items: &[Option<ItemStack>],
+        items: &[([i32; 3], usize, Option<ItemStack>)],
     ) {
-        if let Some((n, s)) = items
+        if let Some((h, slot, s)) = items
             .iter()
-            .enumerate()
-            .find_map(|(n, s)| s.as_ref().map(|s| (n, s.clone())))
+            .find_map(|(h, slot, s)| s.as_ref().map(|s| (*h, *slot, s.clone())))
         {
             let take = s.count.min(16);
             let mut left = s.clone();
             left.count -= take;
             let mut got = s;
             got.count = take;
-            if let Some((h, slot)) = slot_at(cx.w, halves, n) {
-                cx.events.push(MobEvent::ChestSlot {
-                    chest: h,
-                    slot,
-                    stack: (left.count > 0).then_some(left),
-                });
-            }
+            cx.events.push(MobEvent::ChestSlot {
+                chest: h,
+                slot,
+                stack: (left.count > 0).then_some(left),
+            });
             set_held(m, Some(got));
+            // `pickUpItems`: `body.setGuaranteedDrop(MAINHAND)`.
+            super::finalize::set_drop_chance(m, horizon_items::equipment::MAINHAND, 2.0);
         }
         self.clear_memories(m);
     }
@@ -662,21 +739,18 @@ impl Transport {
         &mut self,
         m: &mut Mob,
         cx: &mut Bx,
-        halves: &[[i32; 3]],
-        items: Vec<Option<ItemStack>>,
+        items: Vec<([i32; 3], usize, Option<ItemStack>)>,
     ) {
         let mut carried = held(m).cloned();
-        for (n, slot) in items.into_iter().enumerate() {
+        for (h, s, slot) in items {
             let Some(stack) = carried.clone() else { break };
             match slot {
                 None => {
-                    if let Some((h, s)) = slot_at(cx.w, halves, n) {
-                        cx.events.push(MobEvent::ChestSlot {
-                            chest: h,
-                            slot: s,
-                            stack: Some(stack),
-                        });
-                    }
+                    cx.events.push(MobEvent::ChestSlot {
+                        chest: h,
+                        slot: s,
+                        stack: Some(stack),
+                    });
                     carried = None;
                     break;
                 }
@@ -690,13 +764,11 @@ impl Transport {
                         let room = max - there.count;
                         let add = room.min(stack.count);
                         there.count += add;
-                        if let Some((h, s)) = slot_at(cx.w, halves, n) {
-                            cx.events.push(MobEvent::ChestSlot {
-                                chest: h,
-                                slot: s,
-                                stack: Some(there),
-                            });
-                        }
+                        cx.events.push(MobEvent::ChestSlot {
+                            chest: h,
+                            slot: s,
+                            stack: Some(there),
+                        });
                         let left = i64::from(stack.count) - i64::from(room);
                         if left <= 0 {
                             carried = None;
@@ -785,18 +857,18 @@ fn mem_list(m: &Mob, unreachable: bool) -> Vec<[i32; 3]> {
 }
 /// `matchesLeavingItemsRequirement`: an empty container, or one holding the
 /// carried item.
-fn leaving_ok(m: &Mob, items: &[Option<ItemStack>]) -> bool {
+fn leaving_ok(m: &Mob, items: &[([i32; 3], usize, Option<ItemStack>)]) -> bool {
     let carried = held(m);
-    items.iter().all(Option::is_none)
+    (!items.is_empty() && items.iter().all(|(_, _, s)| s.is_none()))
         || items
             .iter()
-            .flatten()
+            .filter_map(|(_, _, s)| s.as_ref())
             .any(|s| carried.is_some_and(|c| c.item == s.item))
 }
 fn reached_interaction(m: &Mob, w: &MobWorld, halves: &[[i32; 3]]) -> Interaction {
     let items = slots(w, halves);
     if held(m).is_none() {
-        if items.iter().any(Option::is_some) {
+        if items.iter().any(|(_, _, s)| s.is_some()) {
             Interaction::PickupItem
         } else {
             Interaction::PickupNoItem
@@ -834,3 +906,6 @@ fn sees_a_side(w: &MobWorld, p: [i32; 3], eye: [f64; 3]) -> bool {
         w.clip_block_at(from, to) == Some(p)
     })
 }
+
+#[cfg(test)]
+mod tests;

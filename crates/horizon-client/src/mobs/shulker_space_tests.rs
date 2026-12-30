@@ -1,12 +1,14 @@
 use super::*;
 use horizon_core::geometry::{Axis, VoxelShape};
-use horizon_world::{
-    block_collision::BlockCollisionRegistry,
-    collision::CachedCollisionRegistry,
-    nbt::Tag,
-    registry::{BlockRegistry, BlockStateId},
-};
 use std::sync::Arc;
+use {
+    horizon_core::nbt::Tag,
+    horizon_world::{
+        block_collision::BlockCollisionRegistry,
+        collision::CachedCollisionRegistry,
+        registry::{BlockRegistry, BlockStateId},
+    },
+};
 
 fn text(value: &str) -> Tag {
     Tag::String(value.into())
@@ -147,6 +149,7 @@ fn check(current: Vec3, cells: &[([i32; 3], u32)], target: [i32; 3], face: u8) -
         registry: &registry,
         facts: &facts,
         binding: &binding,
+        loop_context: crate::test_resources::server_loop_context(),
         powder_walkable: false,
     }
     .can_stay_at(&mob, target, face)

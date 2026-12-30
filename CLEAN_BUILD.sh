@@ -39,8 +39,15 @@ cargo clippy --locked -p horizon-system -p horizon-bench --all-targets -- -D war
 printf '\n=== game build ===\n'
 # As upstream's releases: the game is horizon-official (the platform's game with this fork's in-game
 # parts plugged in), which the launcher and players know as horizon-client.
-cargo build --locked --profile fast -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
+cargo build --locked --profile fast -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server
 cp -f target/fast/horizon-official target/fast/horizon-client
+# The standard library WebAssembly mods link, beside the game as in upstream's releases. It is built
+# with the exact Rust in tools/ci/rust-version and its rust-src (rustup adds them when it is there);
+# without it only those mods don't load.
+if ! cargo run --locked --profile fast -p cargo-horizon-mod -- wasm-std "$PWD/target/fast/horizon-wasm-std.wasm"; then
+    rm -f target/fast/horizon-wasm-std.wasm
+    printf 'The wasm runtime was not built: WebAssembly mods will not load in this build.\n' >&2
+fi
 printf '\n=== no Horizon server in the programs ===\n'
 # FORK-AGENTS.md: the finished programs name no host of Horizon's website, however the source
 # spelled or assembled it (launcher/tests/clean_privacy.rs checks the source).

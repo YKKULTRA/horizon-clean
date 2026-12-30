@@ -8,13 +8,14 @@ packs both run vanilla, which calibrates what 26.3 itself changed), force
 loads the same chunks, saves, and compares the saved chunks block by block.
 Prints how many blocks differ, the most common (26.2 -> 26.3) pairs and
 which heights they are at. The server logs are checked for data pack and
-registry errors: a pack 26.3 refuses fails the run.
+registry errors, also those of the generation: a pack 26.3 refuses fails the
+run. So does a chunk that isn't fully generated, or nothing to compare.
 
 Jars: `.local/vanilla-26.2/server.jar` and `.local/minecraft/26.3/jars/server.jar`
 (the bundler jars the player downloaded). Needs Java 25 on PATH or JAVA_HOME.
 
 usage: datapack_upgrade_fidelity.py [--old-pack P --new-pack Q] [--seed N]
-           [--site X,Z]... [--radius R] [--status full|carvers] [--keep DIR]
+           [--site X,Z]... [--radius R] [--keep DIR]
 """
 import argparse
 import collections
@@ -26,14 +27,23 @@ import sys
 import tempfile
 import time
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "tools"))
-import anvil_dump  # noqa: E402
-from test_dedicated_server_parity import Server, free_port  # noqa: E402
+try:
+    from . import anvil_dump, lab
+    from .test_dedicated_server_parity import Server, free_port
+except ImportError:  # running as a script
+    import anvil_dump
+    import lab
+    from test_dedicated_server_parity import Server, free_port
 
-JARS = {"26.2": ROOT / ".local/vanilla-26.2/server.jar", "26.3": ROOT / ".local/minecraft/26.3/jars/server.jar"}
-ERRORS = re.compile(r"Failed to (load|parse|get element)|Errors in registry|Unknown registry key|"
-                    r"No key|Missing|Couldn't load|Failed to load datapacks|Exception", re.I)
+JARS = {"26.2": lab.LOCAL / "vanilla-26.2/server.jar", lab.VERSION: lab.GAME / "jars/server.jar"}
+# A pack/registry failure is logged as a diagnostic message, either at the start of the line or
+# behind a bracketed log prefix ([Server/ERROR]:, [DataFixerUpper/WARN]:, a timestamp, ...).
+# Anchoring the two looser phrases that way keeps ordinary console chat such as
+# "<Steve> Missing key" from being counted as a fatal pack error, while the specific
+# "Failed to ..." / "Unknown ..." diagnostics stay unanchored so they match wherever they appear.
+ERRORS = re.compile(r"Failed to (?:load|parse|get element)|Errors in registry|Unknown registry key|"
+                    r"Couldn't load|Failed to load datapacks|Exception|"
+                    r"(?:^|\[[^\]]*\][:\s]*)(?:Missing|No key)\b", re.I)
 
 
 def java():
@@ -54,9 +64,7 @@ def run_server(version, folder, seed, pack, chunks):
     server = Server([java(), "-Xmx2G", "-jar", JARS[version], "nogui"], folder, f"server-{version}")
     try:
         server.wait_for(r"Done \(", timeout=1800)
-        problems = [l for l in server.lines if ERRORS.search(l)]
-        if pack and not any(pack.name in l for l in server.lines):
-            problems.append(f"{version}: the pack {pack.name} was not mentioned in the log (not loaded?)")
+        mentioned = not pack or any(pack.name in l for l in server.lines)
         # One forceload per chunk: a rectangle over several sites would pass
         # the command's 256-chunk limit and load nothing.
         for x, z in chunks:
@@ -72,18 +80,23 @@ def run_server(version, folder, seed, pack, chunks):
             server.wait_for(rf"\[Server\] poll {poll}$", timeout=1800)
             if not any(l.endswith("[Server] unloaded") for l in server.lines[start:]):
                 break
-            # Polls are cheap, but each adds lines to the kept log.
-            del server.lines[start:]
+            # Polls are cheap, but each adds lines to the kept log. An error among them stays.
+            # The lock is the one the server's output is added under.
+            with server.output:
+                server.lines[start:] = [l for l in server.lines[start:] if ERRORS.search(l)]
             time.sleep(5)
         server.console("save-all flush")
         server.wait_for(r"Saved the game", timeout=600)
     finally:
         server.stop()
+    problems = [l for l in server.lines if ERRORS.search(l)]
+    if not mentioned:
+        problems.append(f"{version}: the pack {pack.name} was not mentioned in the log (not loaded?)")
     return problems
 
 
 def blocks(world, chunks):
-    """{(cx, cz): {y: [state per x,z]}} of the saved world."""
+    """{(cx, cz): {y: [state per x,z]}} of the chunks the saved world has in full."""
     regions = {}
     out = {}
     for cx, cz in chunks:
@@ -97,10 +110,14 @@ def blocks(world, chunks):
         chunk = regions[(rx, rz)].get((cx & 31, cz & 31))
         if chunk is None:
             continue
-        status = chunk.get("Status", "")
-        column = {}
+        if chunk.get("Status") != "minecraft:full":
+            continue  # Force loaded, so it should be: counted as missing.
+        column, seen = {}, set()
         for section in chunk.get("sections", []):
             sy = section["Y"][1] if isinstance(section["Y"], tuple) else section["Y"]
+            if sy in seen:
+                raise ValueError(f"{world}: chunk {cx},{cz} has the section {sy} twice")
+            seen.add(sy)
             states = section.get("block_states")
             if not states:
                 continue
@@ -109,15 +126,19 @@ def blocks(world, chunks):
             bits = max(4, (len(palette) - 1).bit_length())
             per = 64 // bits
             mask = (1 << bits) - 1
-            for i in range(4096):
-                if data:
-                    word = data[i // per] & ((1 << 64) - 1)
-                    index = (word >> ((i % per) * bits)) & mask
-                else:
-                    index = 0
-                y = sy * 16 + (i >> 8)
-                column.setdefault(y, [None] * 256)[i & 255] = palette[index]
-        out[(cx, cz)] = (status, column)
+            # Allocate at most one default row per height, not one per block.
+            for relative_y in range(16):
+                row = column.setdefault(sy * 16 + relative_y, [None] * 256)
+                for xz in range(256):
+                    i = relative_y * 256 + xz
+                    if data:
+                        word = data[i // per] & ((1 << 64) - 1)
+                        index = (word >> ((i % per) * bits)) & mask
+                    else:
+                        index = 0
+                    row[xz] = palette[index]
+        if column:
+            out[(cx, cz)] = column
     return out
 
 
@@ -147,6 +168,8 @@ def main():
     args = parser.parse_args()
     if bool(args.old_pack) != bool(args.new_pack):
         sys.exit("pass both packs or neither")
+    if args.radius < 0:
+        parser.error("--radius can't be negative: there would be no chunk to compare")
     sites = [tuple(map(int, s.split(","))) for s in (args.site or ["0,0", "40,-25"])]
     chunks = sorted({(x + dx, z + dz) for x, z in sites
                      for dx in range(-args.radius, args.radius + 1)
@@ -154,14 +177,14 @@ def main():
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="upgrade-fidelity-"))
     try:
         worlds, problems = {}, []
-        for version, pack in (("26.2", args.old_pack), ("26.3", args.new_pack)):
+        for version, pack in (("26.2", args.old_pack), (lab.VERSION, args.new_pack)):
             folder = tmp / version
             print(f"{version}: generating {len(chunks)} chunks" + (f" with {pack.name}" if pack else ""), flush=True)
             problems += run_server(version, folder, args.seed, pack, chunks)
             worlds[version] = blocks(folder / "world", chunks)
         for p in problems:
             print("LOG:", p)
-        old, new = worlds["26.2"], worlds["26.3"]
+        old, new = worlds["26.2"], worlds[lab.VERSION]
         total = differ = 0
         pairs = collections.Counter()
         heights = collections.Counter()
@@ -170,7 +193,7 @@ def main():
             if c not in old or c not in new:
                 missing += 1
                 continue
-            (s1, a), (s2, b) = old[c], new[c]
+            a, b = old[c], new[c]
             for y in sorted(set(a) | set(b)):
                 ra, rb = a.get(y, ["minecraft:air"] * 256), b.get(y, ["minecraft:air"] * 256)
                 for i in range(256):

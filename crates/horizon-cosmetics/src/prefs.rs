@@ -6,10 +6,10 @@
 //! player last asked for, and `cosmetics-visible.txt` what the service confirmed per account.
 //! While the two differ, the game (or the launcher) sends the wish again.
 //!
-//! "Other players' cosmetics" has no line until the player picks one, and shows them until then
-//! (`effective`). Upstream shows them only to an account that owns a cosmetic, which the game had
-//! to sign in to the service to learn each run; Horizon Clean shows them to everyone and never
-//! asks. `cosmetics-owned.txt` is still written by the launcher's Wardrobe.
+//! "Other players' cosmetics" has no line until the player picks one: then it follows whether the
+//! signed-in account owns a cosmetic (`effective`), as the service last said (`cosmetics-owned.txt`
+//! per account). A player who owns none sees a vanilla game, as CONTRIBUTING.md asks of Horizon-only
+//! features that change the look (Ludovic, 2026-11-04).
 use std::{fs, io, path::Path};
 
 /// The game's extras file.
@@ -25,6 +25,9 @@ const OLD_AURAS: &str = "cosmeticsAuras";
 pub const MINE: &str = "cosmeticsMine";
 /// Horizon's mark by other Horizon players' names: `true` (the default) or `false`. The game's.
 pub const MARKS: &str = "horizonMarks";
+/// Show me as a Horizon player: `true` (the default) or `false`. The game's; the launcher reads it
+/// to draw your name tag as others see it.
+pub const LISTED: &str = "horizonListed";
 /// What the service confirmed, a `<uuid hex>:<true|false>` line per account.
 pub const CONFIRMED: &str = "cosmetics-visible.txt";
 /// Whether the account owns a cosmetic, as the service last said: a `<uuid hex>:<true|false>`
@@ -68,10 +71,11 @@ impl Others {
         }
     }
 
-    /// What the player sees: what they `chose`, else everything (Horizon Clean: whether or not
-    /// the account owns a cosmetic).
-    pub fn effective(chose: Option<Self>) -> Self {
-        chose.unwrap_or(Self::Shown)
+    /// What the player sees: what they `chose`, else everything when the account `owns` a
+    /// cosmetic and nothing when it doesn't (no cosmetics drawn, none asked for; the Horizon logos
+    /// setting is separate and still asks the service about the players the mark is drawn for).
+    pub fn effective(chose: Option<Self>, owns: bool) -> Self {
+        chose.unwrap_or(if owns { Self::Shown } else { Self::Hidden })
     }
 }
 
@@ -142,8 +146,17 @@ impl Prefs {
             Err(e) => return Err(e),
         };
         fs::create_dir_all(home)?;
-        fs::write(path, self.write_into(&text))
+        horizon_platform::settings_file::write(&path, &self.write_into(&text))
     }
+}
+
+/// Whether the game in `home` lets the service say its player plays Horizon (on unless off).
+pub fn listed(home: &Path) -> bool {
+    fs::read_to_string(home.join(FILE)).map_or(true, |t| {
+        !t.lines()
+            .filter_map(|l| l.split_once(':'))
+            .any(|(k, v)| k.trim() == LISTED && v.trim() == "false")
+    })
 }
 
 /// Whether the service last confirmed `uuid`'s cosmetics shown; None: never told this game.
@@ -241,10 +254,14 @@ mod tests {
             "zoom:true\ncosmeticsMine:true\ncosmeticsHideFx:false\n"
         );
         assert_eq!(Prefs::parse(&written), Prefs::default());
-        // Not chosen: everything, owner or not (Horizon Clean). A choice wins.
-        assert_eq!(Others::effective(None), Others::Shown);
-        for o in [Others::Shown, Others::NameTags, Others::Hidden] {
-            assert_eq!(Others::effective(Some(o)), o);
+        // Not chosen: everything for an owner, a vanilla game for anyone else.
+        assert_eq!(Others::effective(None, true), Others::Shown);
+        assert_eq!(Others::effective(None, false), Others::Hidden);
+        // A choice wins either way.
+        for owns in [false, true] {
+            for o in [Others::Shown, Others::NameTags, Others::Hidden] {
+                assert_eq!(Others::effective(Some(o), owns), o);
+            }
         }
     }
 
@@ -258,6 +275,33 @@ mod tests {
             })
             .collect();
         assert_eq!(seen, [Others::NameTags, Others::Hidden, Others::Shown]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_preferences_keeps_the_previous_file_readable() {
+        let home =
+            std::env::temp_dir().join(format!("cosmetics-prefs-save-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let path = home.join(FILE);
+        let before = "noAi:true\ncosmeticsMine:true\n";
+        fs::write(&path, before).unwrap();
+        let mut open = fs::File::open(&path).unwrap();
+
+        let prefs = Prefs {
+            mine: false,
+            ..Prefs::default()
+        };
+        prefs.save(&home).unwrap();
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut open, &mut old).unwrap();
+        assert_eq!(old, before);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "noAi:true\ncosmeticsMine:false\ncosmeticsHideFx:false\n"
+        );
+        let _ = fs::remove_dir_all(&home);
     }
 
     #[test]

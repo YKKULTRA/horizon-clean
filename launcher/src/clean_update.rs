@@ -4,17 +4,19 @@
 //! profile, installed as its own version `clean-<commit>` and selected. Nothing checks or builds
 //! by itself.
 //!
-//! The version folder holds what a release folder holds (the four programs, and the sources
-//! xtask's `package` archives beside them) and [`RECORD`], naming the commit. The resources
-//! prepared for another installed version are reused when its preparer makes the same ones
-//! (`backend::install_folder`). Native mods download this repository's source and build on
-//! these commits too (`native_mods::revision_of`).
+//! The version folder holds what a release folder holds (the four programs, the wasm runtime and
+//! the sources xtask's `package` archives beside them) and [`RECORD`], naming the commit. The
+//! resources prepared for another installed version are reused when its preparer makes the same
+//! ones (`backend::install_folder`); without precompiled exporters the preparer compiles them.
+//!
+//! Native mods compile against a prebuilt game, the kit. Upstream's launcher downloads Horizon's;
+//! this one builds its own from the same source the version was built from ([`kit`]).
 use crate::backend;
 use crate::instances;
-use crate::native_mods::{self, Plan, Profile, Step};
-use crate::rust_toolchain;
+use crate::native_mods;
+use crate::rust_toolchain::{self, Toolchain};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// This fork on GitHub: Update builds its [`BRANCH`], and native mods download its source.
@@ -27,21 +29,78 @@ pub const RECORD: &str = "horizon-clean.json";
 /// As upstream's releases build them (game-build.yml): the game is `horizon-official`, the
 /// platform's game with this fork's in-game parts plugged in, known to the launcher and players
 /// as `horizon-client`.
-const PROGRAMS: [(&str, &str, &str); 4] = [
-    ("horizon-official", "horizon-official", "horizon-client"),
-    ("horizon-client-lib", "horizon-ctl", "horizon-ctl"),
-    ("horizon-prepare", "horizon-prepare", "horizon-prepare"),
-    ("horizon-server", "horizon-server", "horizon-server"),
+const PROGRAMS: [(&str, &str); 4] = [
+    ("horizon-official", "horizon-client"),
+    ("horizon-ctl", "horizon-ctl"),
+    ("horizon-prepare", "horizon-prepare"),
+    ("horizon-server", "horizon-server"),
 ];
+/// The standard library wasm mods link, beside the game.
+const WASM_STD: &str = "horizon-wasm-std.wasm";
 /// The sources a release folder takes beside the programs (xtask's `ARCHIVED`), and the notices.
-const ARCHIVED: [&str; 6] = [
+const ARCHIVED: [&str; 7] = [
     "tools",
     "mods/horizon/src/test/java",
     "crates/horizon-prepare",
     "research-lock.json",
     "LICENSE",
+    "LICENSES",
     "THIRD_PARTY_NOTICES.md",
 ];
+
+/// Where an Update is, or the kit's build.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Checking,
+    Rust(f32),
+    Source(String),
+    /// Compiling `what`: crates done, the total once Cargo says it, and the one just started.
+    Compile {
+        what: &'static str,
+        done: usize,
+        total: Option<usize>,
+        name: String,
+    },
+    Install,
+    Done(u64),
+}
+
+impl Step {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Checking => "Checking GitHub for the newest commit".into(),
+            Self::Rust(done) => format!("Getting Rust: {:.0} %", done * 100.),
+            Self::Source(commit) => {
+                format!("Getting the source of {}", &commit[..commit.len().min(7)])
+            }
+            Self::Compile {
+                what,
+                done,
+                total: Some(total),
+                name,
+            } => format!("Compiling {what}: {done} of {total} crates, now {name}"),
+            Self::Compile {
+                what, done, name, ..
+            } => format!("Compiling {what}: {done} crates, now {name}"),
+            Self::Install => "Installing".into(),
+            Self::Done(secs) => format!("It took {}.", duration(*secs)),
+        }
+    }
+}
+
+/// `75` as "1 min 15 s".
+pub fn duration(secs: u64) -> String {
+    match secs / 60 {
+        0 => format!("{secs} s"),
+        minutes => format!("{minutes} min {} s", secs % 60),
+    }
+}
+
+/// The folder Update and the kit build in, inside the native builds' cache. Not one of the names
+/// upstream's cache cleanup deletes as an older launcher's (`cache_cleanup`).
+fn build_root() -> PathBuf {
+    native_mods::root().join("horizon-clean")
+}
 
 /// How an Update ended: the version now selected, built or already there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -146,11 +205,35 @@ pub fn latest() -> Result<String, String> {
         .ok_or_else(|| format!("GitHub didn't name the newest commit of {REPO} {BRANCH}."))
 }
 
+/// The commit's source: GitHub's snapshot of `commit`, unpacked into one folder every build
+/// shares. Only files that changed are written, so Cargo rebuilds only what the commit changed.
+fn stage(commit: &str) -> Result<PathBuf, String> {
+    let stage = build_root().join("source");
+    if commit_in(&stage).as_deref() == Some(commit) {
+        return Ok(stage);
+    }
+    let before = commit_in(&stage);
+    let source = native_mods::source(commit)?;
+    let _ = fs::remove_file(stage.join(RECORD));
+    native_mods::sync(&source, &stage)?;
+    fs::write(
+        stage.join(RECORD),
+        serde_json::json!({ "commit": commit }).to_string(),
+    )
+    .map_err(|e| e.to_string())?;
+    // The last commit's snapshot is in the stage no more; a native build that needs it gets it again.
+    if let Some(old) = before.filter(|old| old != commit) {
+        let _ = fs::remove_dir_all(native_mods::root().join("source").join(old));
+    }
+    Ok(stage)
+}
+
 /// Update: the newest commit of [`BRANCH`] built (once) and selected, with every instance that
 /// played a clean build moved to it, and the launcher rebuilt from the same commit when it was
 /// built from another. `progress` hears each step.
-pub fn update(profile: Profile, progress: impl Fn(Step)) -> Result<Updated, String> {
+pub fn update(progress: impl Fn(Step)) -> Result<Updated, String> {
     let started = std::time::Instant::now();
+    progress(Step::Checking);
     let commit = latest()?;
     let have = backend::installed()
         .into_iter()
@@ -163,33 +246,17 @@ pub fn update(profile: Profile, progress: impl Fn(Step)) -> Result<Updated, Stri
             launcher: None,
         });
     }
+    let _building = native_mods::exclusive_build()?;
     let version = version_for(&commit);
-    fs::create_dir_all(native_mods::root()).map_err(|e| e.to_string())?;
-    let _ = fs::write(native_mods::log_path(), "");
+    remove_old_layout();
     rust_toolchain::linker()?;
     let rust = rust_toolchain::install(|f| progress(Step::Rust(f)))?;
     progress(Step::Source(commit.clone()));
-    let source = native_mods::source(&commit)?;
-    // One folder for every update, written only where the source changed: Cargo then rebuilds
-    // only what the new commit changed.
-    let stage = native_mods::root().join("clean");
-    let before = commit_in(&stage);
-    native_mods::sync(&source, &stage)?;
-    let plan = match &before {
-        Some(old) => Plan::Incremental(vec![format!("{} → {}", &old[..7], &commit[..7])]),
-        None => Plan::First,
-    };
-    progress(Step::Plan(plan.clone(), profile));
-    // The stage now says which commit it holds, for the next update's plan.
-    fs::write(
-        stage.join(RECORD),
-        serde_json::json!({ "commit": commit }).to_string(),
-    )
-    .map_err(|e| e.to_string())?;
+    let stage = stage(&commit)?;
     let game = match have {
         Some(have) => Outcome::UpToDate(have),
         None => {
-            build_game(&rust, &stage, &commit, &version, profile, &progress)?;
+            build_game(&rust, &stage, &commit, &version, &progress)?;
             Outcome::Built(version)
         }
     };
@@ -200,23 +267,19 @@ pub fn update(profile: Profile, progress: impl Fn(Step)) -> Result<Updated, Stri
         Some(build_launcher(&rust, &stage, &commit, &progress)?)
     };
     prune(game.version());
-    // The last update's snapshot is in the stage now; a native build needing it downloads it again.
-    if let Some(old) = before.filter(|old| *old != commit) {
-        let _ = fs::remove_dir_all(native_mods::root().join("source").join(old));
-    }
-    progress(Step::Done {
-        secs: started.elapsed().as_secs(),
-        profile,
-        plan,
-    });
+    progress(Step::Done(started.elapsed().as_secs()));
     Ok(Updated { game, launcher })
 }
 
-/// Cargo's progress lines as Steps: `step` makes one from (crates done, total, crate started).
-fn compile_progress<'a>(
-    progress: &'a impl Fn(Step),
-    step: impl Fn(usize, Option<usize>, String) -> Step + 'a,
-) -> impl FnMut(&str) + 'a {
+/// What launchers of this fork before the second sync built in: a stage and two target folders.
+fn remove_old_layout() {
+    for old in ["clean", "launcher-target"] {
+        let _ = fs::remove_dir_all(native_mods::root().join(old));
+    }
+}
+
+/// Cargo's progress lines as Steps.
+fn compile_progress<'a>(progress: &'a dyn Fn(Step), what: &'static str) -> impl FnMut(&str) + 'a {
     let (mut crates, mut total, mut name) = (0, None, String::new());
     move |line| {
         for event in native_mods::parse_cargo(line) {
@@ -231,38 +294,89 @@ fn compile_progress<'a>(
                 }
             }
             if !name.is_empty() {
-                progress(step(crates, total, name.clone()));
+                progress(Step::Compile {
+                    what,
+                    done: crates,
+                    total,
+                    name: name.clone(),
+                });
             }
         }
     }
 }
 
+/// The launcher's cargo building in the workspace `dir`, into the target folder `target`.
+fn cargo_build(rust: &Toolchain, dir: &Path, target: &Path) -> Command {
+    let mut cmd = native_mods::cargo(rust, dir, "build");
+    cmd.env("CARGO_TARGET_DIR", target)
+        .env("CARGO_TERM_PROGRESS_WHEN", "always")
+        .env("CARGO_TERM_PROGRESS_WIDTH", "100")
+        .args(["--locked", "--release"]);
+    cmd
+}
+
+/// The release folder's programs, compiled together into `target`.
+fn compile(rust: &Toolchain, stage: &Path, commit: &str, target: &Path) -> Command {
+    let mut cmd = cargo_build(rust, stage, target);
+    // A source snapshot has no repository to ask which commit it is.
+    cmd.env("HORIZON_GAME_BUILD_ID", commit);
+    for (program, _) in PROGRAMS {
+        cmd.args(["-p", program, "--bin", program]);
+    }
+    cmd
+}
+
+/// The wasm mods' shared standard library, built from the source into `out`.
+fn compile_wasm_std(rust: &Toolchain, stage: &Path, target: &Path, out: &Path) -> Command {
+    let mut cmd = native_mods::cargo(rust, stage, "run");
+    cmd.current_dir(stage)
+        .env("CARGO_TARGET_DIR", target)
+        // The launcher's Rust, never one a rustup on this computer would fetch.
+        .env("HORIZON_MOD_NO_RUSTUP", "1")
+        .args(["--locked", "--release", "-p", "cargo-horizon-mod", "--"])
+        .arg("wasm-std")
+        .arg(out);
+    cmd
+}
+
 /// The game and its programs compiled from `stage` and installed as `version`.
 fn build_game(
-    rust: &rust_toolchain::Toolchain,
+    rust: &Toolchain,
     stage: &Path,
     commit: &str,
     version: &str,
-    profile: Profile,
     progress: &impl Fn(Step),
 ) -> Result<(), String> {
-    let target = native_mods::root().join("target");
+    let target = build_root().join("target");
     native_mods::run(
-        compile(rust, stage, &target, profile),
+        compile(rust, stage, commit, &target),
         "Compiling the game",
-        compile_progress(progress, |done, total, name| Step::Compile {
-            done,
-            total,
-            name,
-            profile,
-        }),
+        compile_progress(progress, "the game"),
     )?;
-    progress(Step::Install);
     let folder = backend::version_dir(&format!(".{version}.partial"));
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let built = target.join(profile.name());
-    for (_, program, installed) in PROGRAMS {
+    let installed = (|| {
+        rust_toolchain::ensure_rust_src(rust, &native_mods::check_cancelled)?;
+        native_mods::run(
+            compile_wasm_std(rust, stage, &target, &folder.join(WASM_STD)),
+            "Compiling the wasm runtime",
+            compile_progress(progress, "the wasm runtime"),
+        )?;
+        progress(Step::Install);
+        fill(&folder, stage, &target.join("release"), commit)?;
+        backend::install_folder(version, &folder)
+    })();
+    if installed.is_err() {
+        let _ = fs::remove_dir_all(&folder);
+    }
+    installed
+}
+
+/// The version folder `folder`: the programs from `built`, the archived sources from `stage`, and
+/// the record of `commit`.
+fn fill(folder: &Path, stage: &Path, built: &Path, commit: &str) -> Result<(), String> {
+    for (program, installed) in PROGRAMS {
         let suffix = std::env::consts::EXE_SUFFIX;
         copy_program(
             &built.join(format!("{program}{suffix}")),
@@ -285,47 +399,34 @@ fn build_game(
         "repo": REPO,
         "branch": BRANCH,
         "commit": commit,
-        "profile": profile.name(),
+        "profile": "release",
         "rust": rust_toolchain::VERSION,
     });
-    fs::write(folder.join(RECORD), record.to_string()).map_err(|e| e.to_string())?;
-    if let Err(e) = backend::install_folder(version, &folder) {
-        let _ = fs::remove_dir_all(&folder);
-        return Err(e);
-    }
-    Ok(())
+    fs::write(folder.join(RECORD), record.to_string()).map_err(|e| e.to_string())
 }
 
 /// The launcher compiled from `stage` (its own Cargo workspace, `launcher/`) in the release
 /// profile, named and keyed by `commit`, keeping this launcher's Microsoft sign-in app, then put
 /// in this launcher's place. Its version label, as the next start shows it.
 fn build_launcher(
-    rust: &rust_toolchain::Toolchain,
+    rust: &Toolchain,
     stage: &Path,
     commit: &str,
     progress: &impl Fn(Step),
 ) -> Result<String, String> {
     let label = launcher_label(stage, commit);
-    let target = native_mods::root().join("launcher-target");
-    let mut cmd = native_mods::cargo(rust, &stage.join("launcher"), "build");
-    cmd.env("CARGO_TARGET_DIR", &target)
-        .env("CARGO_TERM_PROGRESS_WHEN", "always")
-        .env("CARGO_TERM_PROGRESS_WIDTH", "100")
-        .env("HORIZON_LAUNCHER_VERSION", &label)
+    let target = build_root().join("launcher-target");
+    let mut cmd = cargo_build(rust, &stage.join("launcher"), &target);
+    cmd.env("HORIZON_LAUNCHER_VERSION", &label)
         .env("HORIZON_LAUNCHER_TAG", format!("launcher@{label}"))
         .env("HORIZON_CLEAN_COMMIT", commit);
     if let Some(id) = crate::account::client_id() {
         cmd.env("HORIZON_MSA_CLIENT_ID", id);
     }
-    cmd.args(["--locked", "--release"]);
     native_mods::run(
         cmd,
         "Compiling the launcher",
-        compile_progress(progress, |done, total, name| Step::CompileLauncher {
-            done,
-            total,
-            name,
-        }),
+        compile_progress(progress, "the launcher"),
     )?;
     progress(Step::Install);
     let file = format!("horizon-launcher{}", std::env::consts::EXE_SUFFIX);
@@ -335,27 +436,103 @@ fn build_launcher(
     Ok(label)
 }
 
-/// The release folder's programs, compiled together into `target`.
-fn compile(
-    rust: &rust_toolchain::Toolchain,
-    stage: &Path,
-    target: &Path,
-    profile: Profile,
-) -> Command {
-    let mut cmd = native_mods::cargo(rust, stage, "build");
-    cmd.env("CARGO_TARGET_DIR", target)
-        .env("CARGO_TERM_PROGRESS_WHEN", "always")
-        .env("CARGO_TERM_PROGRESS_WIDTH", "100");
-    cmd.args(["--locked", "--profile", profile.name()]);
-    let mut package = "";
-    for (crate_name, program, _) in PROGRAMS {
-        if crate_name != package {
-            cmd.args(["-p", crate_name]);
-            package = crate_name;
-        }
-        cmd.args(["--bin", program]);
+/// The prebuilt game native mods compile against (upstream's "SDK"), for this fork's `commit`:
+/// built once from the commit's own source by `tools/prebuilt_game.py`, with the launcher's Rust,
+/// and kept until another commit's replaces it. Called inside a native build, which holds the
+/// build lease and hears Stop.
+pub(crate) fn kit(
+    rust: &Toolchain,
+    commit: &str,
+    target: native_mods::Target,
+    progress: &dyn Fn(Step),
+) -> Result<PathBuf, String> {
+    let kits = build_root().join("kit");
+    let name = format!("{}-{}", &commit[..commit.len().min(12)], target.name());
+    let kit = kits.join(&name);
+    if kit.join(KIT_DONE).is_file() {
+        return Ok(kit);
     }
+    let python = python()?;
+    progress(Step::Source(commit.to_owned()));
+    let stage = stage(commit)?;
+    let _ = fs::remove_dir_all(&kit);
+    fs::create_dir_all(&kits).map_err(|e| format!("{}: {e}", kits.display()))?;
+    let partial = kits.join(format!(".{name}.partial"));
+    let _ = fs::remove_dir_all(&partial);
+    native_mods::run(
+        kit_command(rust, &python, &stage, commit, target, &partial),
+        "Building the native-mod kit",
+        compile_progress(progress, "the native-mod kit (once per version)"),
+    )
+    .inspect_err(|_| {
+        let _ = fs::remove_dir_all(&partial);
+    })?;
+    fs::write(partial.join(KIT_DONE), commit).map_err(|e| e.to_string())?;
+    fs::rename(&partial, &kit).map_err(|e| format!("{}: {e}", kit.display()))?;
+    // One kit is over a gigabyte: another commit's goes. Its mods' builds are already installed.
+    for old in fs::read_dir(&kits).into_iter().flatten().flatten() {
+        let other = old.file_name();
+        if !other
+            .to_string_lossy()
+            .contains(&commit[..commit.len().min(12)])
+        {
+            let _ = fs::remove_dir_all(old.path());
+        }
+    }
+    Ok(kit)
+}
+
+/// Marks a finished kit: it names the commit.
+const KIT_DONE: &str = ".horizon-clean-kit";
+
+fn kit_command(
+    rust: &Toolchain,
+    python: &Path,
+    stage: &Path,
+    commit: &str,
+    target: native_mods::Target,
+    out: &Path,
+) -> Command {
+    let mut cmd = rust.command(python);
+    rust_toolchain::low_priority(&mut cmd);
+    cmd.current_dir(stage)
+        .arg("tools/prebuilt_game.py")
+        .arg("build")
+        .arg(out);
+    if target == native_mods::Target::Server {
+        cmd.arg("--server");
+    }
+    cmd.env("CARGO_TARGET_DIR", build_root().join("kit-target"))
+        .env("CARGO_TERM_PROGRESS_WHEN", "always")
+        .env("CARGO_TERM_PROGRESS_WIDTH", "100")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        // The stage is GitHub's snapshot, not a repository: this is the commit it holds.
+        .env("HORIZON_SOURCE_COMMIT", commit);
     cmd
+}
+
+/// Python 3.11 or newer, which the kit's build script needs (`tomllib`).
+fn python() -> Result<PathBuf, String> {
+    ["python3", "python"]
+        .into_iter()
+        .find(|name| {
+            crate::process::command(name)
+                .args([
+                    "-c",
+                    "import sys, tomllib; sys.exit(sys.version_info < (3, 11))",
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            "Horizon Clean builds the native-mod kit itself, and that needs Python 3.11 or newer: \
+             install Python and build again."
+                .into()
+        })
 }
 
 /// Refuses a built program that names a host of Horizon's website: Horizon Clean never contacts
@@ -509,34 +686,69 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn the_build_compiles_the_release_folders_programs() {
-        let rust = rust_toolchain::Toolchain {
-            dir: std::path::PathBuf::from("/rust"),
+    fn rust() -> Toolchain {
+        Toolchain {
+            dir: PathBuf::from("/rust"),
             host: rust_toolchain::host().expect("a host the launcher builds on"),
-        };
-        let cmd = compile(
-            &rust,
-            Path::new("/stage"),
-            Path::new("/target"),
-            Profile::Release,
-        );
+        }
+    }
+
+    fn words(cmd: &Command) -> String {
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        let line = args.join(" ");
+        args.join(" ")
+    }
+
+    fn env(cmd: &Command, key: &str) -> Option<String> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| Some(v?.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn the_build_compiles_the_release_folders_programs() {
+        let commit = "160f5ae5c96e6b79fba79d6b3c6937fd4e1c2f69";
+        let cmd = compile(&rust(), Path::new("/stage"), commit, Path::new("/target"));
+        let line = words(&cmd);
         assert!(
             line.ends_with(
-                "build --manifest-path /stage/Cargo.toml --locked --profile release \
-                 -p horizon-official --bin horizon-official -p horizon-client-lib --bin horizon-ctl \
+                "build --manifest-path /stage/Cargo.toml --locked --release \
+                 -p horizon-official --bin horizon-official -p horizon-ctl --bin horizon-ctl \
                  -p horizon-prepare --bin horizon-prepare -p horizon-server --bin horizon-server"
             ),
             "{line}"
         );
-        assert!(cmd
-            .get_envs()
-            .any(|(k, v)| k == "CARGO_TARGET_DIR" && v == Some("/target".as_ref())));
+        assert_eq!(env(&cmd, "CARGO_TARGET_DIR").as_deref(), Some("/target"));
+        assert_eq!(env(&cmd, "HORIZON_GAME_BUILD_ID").as_deref(), Some(commit));
+    }
+
+    /// The kit comes from the commit's own source, by its own script: nothing is downloaded.
+    #[test]
+    fn the_kit_is_built_from_the_commits_own_source() {
+        let commit = "160f5ae5c96e6b79fba79d6b3c6937fd4e1c2f69";
+        let kit = |target| {
+            kit_command(
+                &rust(),
+                Path::new("python3"),
+                Path::new("/stage"),
+                commit,
+                target,
+                Path::new("/kit"),
+            )
+        };
+        let client = kit(native_mods::Target::Client);
+        assert_eq!(words(&client), "tools/prebuilt_game.py build /kit");
+        assert_eq!(client.get_current_dir(), Some(Path::new("/stage")));
+        assert_eq!(
+            env(&client, "HORIZON_SOURCE_COMMIT").as_deref(),
+            Some(commit)
+        );
+        assert_eq!(
+            words(&kit(native_mods::Target::Server)),
+            "tools/prebuilt_game.py build /kit --server"
+        );
     }
 
     #[test]

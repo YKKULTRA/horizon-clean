@@ -1,3 +1,4 @@
+import itertools
 import json
 from pathlib import Path
 import subprocess
@@ -49,17 +50,80 @@ class PublishTests(unittest.TestCase):
 
     def test_refuses_code(self):
         for line in ["```java\nint x = 1;\n```", "    return this.foodLevel;", "public void tick(Player player) {",
-                     "- `if (x) { y(); }`", "import net.minecraft.world.food.FoodData;"]:
+                     "- `if (x) { y(); }`", "`int remaining=42;`", "`this.field=12345;`",
+                     "import net.minecraft.world.food.FoodData;"]:
             with self.assertRaises(ValueError, msg=line):
                 publish.assert_no_code(line)
         publish.assert_no_code("- `<init>(Lnet/minecraft/core/RegistryAccess;Lnet/minecraft/world/Foo;)V`, `a()V`")
         publish.assert_no_code("- `ParityData.java:45: cannot find symbol: variable WORLD (class RegistryLayer)`")
+
+    def test_a_non_compile_failure_diagnostic_reaches_the_issue(self):
+        for error, expected in (("Traceback:\nKeyError: bar", "KeyError: bar"),
+                                ("RuntimeError: status=1", "RuntimeError: status=1")):
+            with self.subTest(error=error):
+                item = {"rank": 1, "kind": "regen-failed", "title": "Generator foo: failed on 26.4",
+                        "files": ["crates/foo.rs"], "error": error}
+                text = publish.body(item, REPORT, DIFF, "/tmp/store")
+                self.assertIn(expected, text)
+
+    def test_a_plain_java_statement_is_refused(self):
+        for line in ("    int remaining = 42;", "        doThing();", "    this.field = 12345;", "        foo(bar);"):
+            with self.assertRaises(ValueError, msg=line):
+                publish.assert_no_code("intro\n" + line + "\nend\n")
+        publish.assert_no_code("Methods added: `foo()`\n")
+
+    def test_a_single_marker_keeps_all_ambiguous_text(self):
+        generated = publish.START + "\nnew generated\n" + publish.END
+        head = ("IMPORTANT human note about workaround\n\nA second human paragraph.\n"
+                "Minecraft 26.3 → 26.4: a contributor's explanation.\n")
+        tail = "\n\nThe full diff is attached to my notes.\n\nMore human notes\n"
+        for before, marker, after in [(head + "old generated text\n", publish.END, tail),
+                                      (head, publish.START, "\nold generated text" + tail)]:
+            with self.subTest(marker=marker):
+                self.assertEqual(publish.merged(before + marker + after, generated),
+                                 before + generated + after)
 
     def test_update_keeps_what_people_wrote(self):
         existing = f"Notes from a contributor.\n{publish.START}\nold\n{publish.END}\nMore notes."
         self.assertEqual(publish.merged(existing, f"{publish.START}\nnew\n{publish.END}\n"),
                          f"Notes from a contributor.\n{publish.START}\nnew\n{publish.END}\nMore notes.")
         self.assertEqual(publish.merged("no markers", "generated"), "generated")
+
+    def test_a_marker_that_people_quote_is_not_a_boundary(self):
+        start, end = publish.START, publish.END
+        new, old = f"{start}\nnew\n{end}", f"{start}\nold\n{end}"
+        for name, existing, expected in [
+            ("end quoted above", f"keep `{end}` below\n{old}\ntail", f"keep `{end}` below\n{new}\ntail"),
+            ("start quoted above", f"see `{start}`: IMPORTANT NOTES\n{old}\ntail",
+             f"see `{start}`: IMPORTANT NOTES\n{new}\ntail"),
+            ("both quoted above", f"between {start} and {end}\n{old}\ntail",
+             f"between {start} and {end}\n{new}\ntail"),
+            ("both quoted below", f"{old}\nbetween {start} and {end}", f"{new}\nbetween {start} and {end}"),
+            ("a line of its own", f"{end}\nnotes\n{start}\nmore\n{old}\ntail",
+             f"{end}\nnotes\n{start}\nmore\n{new}\ntail"),
+            ("text on the marker's line", f"intro {start} NOTES {start}\nold\n{end} tail",
+             f"intro {start} NOTES \n{new}\n tail"),
+            ("edited on GitHub's page", f"notes\r\n{start}\r\nold\r\n{end}\r\ntail", f"notes\r\n{new}\r\ntail"),
+        ]:
+            with self.subTest(name):
+                self.assertEqual(publish.merged(existing, new + "\n"), expected)
+                self.assertEqual(publish.merged(expected, new), expected)  # publishing again changes nothing
+
+    def test_markers_in_the_wrong_order_keep_all_text(self):
+        start, end = publish.START, publish.END
+        new = f"{start}\nnew\n{end}"
+        existing = f"a\n{end}\nb\n{start}\nc"
+        self.assertEqual(publish.merged(existing, new), f"a\n{end}\nb\n{new}\nc")
+
+    def test_publishing_again_changes_nothing(self):
+        start, end = publish.START, publish.END
+        new = f"{start}\nnew\n{end}"
+        note = f"{end} inline\nHUMAN NOTE\n{end}"
+        self.assertEqual(publish.merged(note, new), f"{end} inline\nHUMAN NOTE\n{new}")
+        for count in range(7):
+            for parts in itertools.product((start, end, "\n", "note"), repeat=count):
+                once = publish.merged("".join(parts), new)
+                self.assertEqual(publish.merged(once, new), once, parts)
 
     def test_plan_creates_updates_and_tracks(self):
         name = "[26.4] Protocol: packets play/clientbound +1 -0 ~3"

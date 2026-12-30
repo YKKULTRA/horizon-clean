@@ -1,16 +1,14 @@
 //! Shared GUI widgets drawn as HUD quads: nine-slice sprites (gui.scaling
 //! metadata), buttons, sliders, tiled menu backgrounds, separators and the
 //! EditBox text field with vanilla cursor, selection and scrolling.
+pub mod frame_button;
+
 use crate::{
-    hud::{HudAtlas, HudBatch, Rect, rgba},
+    hud::{GuiQuad, HudAtlas, HudBatch, Rect, rgba},
     text::Text,
 };
-use std::{
-    collections::HashMap,
-    path::{Path, PathBuf},
-    sync::RwLock,
-    time::Instant,
-};
+use horizon_assets::resource_source::ResourceSource;
+use std::{collections::HashMap, sync::RwLock, time::Instant};
 
 /// `GuiSpriteScaling.NineSlice`: the sprite's size in GUI pixels, whatever
 /// its texture's resolution, its borders (left, top, right, bottom) in the
@@ -22,8 +20,16 @@ struct NineSlice {
     border: [u32; 4],
     stretch_inner: bool,
 }
-/// Nine-slice scaling from `.png.mcmeta` files.
-static NINE_SLICE: RwLock<Option<HashMap<String, NineSlice>>> = RwLock::new(None);
+/// A GUI sprite's `gui.scaling` metadata.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Scaling {
+    Stretch,
+    NineSlice(NineSlice),
+    Tile { width: u32, height: u32 },
+}
+
+/// GUI sprite scaling from `.png.mcmeta` files.
+static SCALING: RwLock<Option<HashMap<String, Scaling>>> = RwLock::new(None);
 
 /// A `gui.scaling` section of type `nine_slice`.
 fn parse_nine_slice(v: &serde_json::Value) -> Option<NineSlice> {
@@ -53,109 +59,123 @@ fn parse_nine_slice(v: &serde_json::Value) -> Option<NineSlice> {
         stretch_inner: s["stretch_inner"].as_bool().unwrap_or(false),
     })
 }
+/// A `gui.scaling` section of type `tile`.
+fn parse_tile(v: &serde_json::Value) -> Option<Scaling> {
+    let s = &v["gui"]["scaling"];
+    if s["type"] != "tile" {
+        return None;
+    }
+    // `GuiSpriteScaling.Tile` reads both through `ExtraCodecs.POSITIVE_INT`
+    // (1..=i32::MAX): zero or an out-of-range size leaves the sprite without
+    // scaling, so it falls back to a stretch.
+    let dimension = |k: &str| {
+        i32::try_from(s[k].as_i64()?)
+            .ok()
+            .filter(|n| *n > 0)
+            .map(|n| n as u32)
+    };
+    Some(Scaling::Tile {
+        width: dimension("width")?,
+        height: dimension("height")?,
+    })
+}
+/// Parse a `gui.scaling` section, including the explicit stretch form.
+fn parse_scaling(v: &serde_json::Value) -> Option<Scaling> {
+    let s = &v["gui"]["scaling"];
+    match s["type"].as_str()? {
+        "stretch" => Some(Scaling::Stretch),
+        "nine_slice" => parse_nine_slice(v).map(Scaling::NineSlice),
+        "tile" => parse_tile(v),
+        _ => None,
+    }
+}
 /// Read `gui.scaling` metadata for every GUI sprite under `root`.
-pub fn load_metadata(root: &Path) {
+pub fn load_metadata(root: &ResourceSource) {
     set_metadata(read_metadata(root));
 }
-/// The GUI sprites' nine-slice metadata of a resource root, read off the
+/// The GUI sprites' `gui.scaling` metadata of a resource root, read off the
 /// render thread by a pack reload ([`read_metadata`]) and put in use with
 /// [`set_metadata`].
-pub struct UiMetadata(HashMap<String, NineSlice>);
+pub struct UiMetadata(HashMap<String, Scaling>);
 /// Puts read metadata in use ([`load_metadata`] in two halves).
 pub fn set_metadata(metadata: UiMetadata) {
-    *NINE_SLICE.write().unwrap_or_else(|e| e.into_inner()) = Some(metadata.0);
+    *SCALING.write().unwrap_or_else(|e| e.into_inner()) = Some(metadata.0);
 }
-/// Reads the metadata [`load_metadata`] puts in use, without putting it in use.
-pub fn read_metadata(root: &Path) -> UiMetadata {
+/// Reads the metadata [`load_metadata`] puts in use, without putting it in use. Another
+/// namespace's sprites are named with it (`lobby:gui/sprites/...`), as the GUI atlas packs them.
+pub fn read_metadata(root: &ResourceSource) -> UiMetadata {
     let mut map = HashMap::new();
-    let base = root.join("assets/minecraft/textures");
-    let sprites = base.join("gui/sprites");
-    // A prepared root's: from its data file, without listing the disk.
-    let files: Vec<PathBuf> = match horizon_core::prepared_files::files_under(&sprites) {
-        Some(files) => files
-            .iter()
-            .filter(|file| file.ends_with(".png.mcmeta"))
-            .map(|file| sprites.join(file))
-            .collect(),
-        None => {
-            let mut files = Vec::new();
-            let mut stack = vec![sprites];
-            while let Some(dir) = stack.pop() {
-                let Ok(entries) = std::fs::read_dir(&dir) else {
-                    continue;
-                };
-                for e in entries.flatten() {
-                    let p = e.path();
-                    if p.is_dir() {
-                        stack.push(p);
-                    } else if p.to_string_lossy().ends_with(".png.mcmeta") {
-                        files.push(p);
-                    }
-                }
-            }
-            files
+    for namespace in root.namespaces("assets") {
+        let base = format!("assets/{namespace}/textures/");
+        let prefix = match namespace.as_str() {
+            "minecraft" => String::new(),
+            namespace => format!("{namespace}:"),
+        };
+        for name in root.list(&format!("{base}gui/sprites/")) {
+            let Some(stripped) = name.strip_suffix(".png.mcmeta") else {
+                continue;
+            };
+            let Ok(text) = root.read_to_string(&name) else {
+                continue;
+            };
+            let Some(scaling) = crate::packs::first_json::<serde_json::Value>(text.as_bytes())
+                .ok()
+                .as_ref()
+                .and_then(parse_scaling)
+            else {
+                continue;
+            };
+            let key = stripped.strip_prefix(base.as_str()).unwrap_or_default();
+            map.insert(format!("{prefix}{key}"), scaling);
         }
-    };
-    for p in files {
-        let name = p.to_string_lossy().into_owned();
-        let Some(stripped) = name.strip_suffix(".png.mcmeta") else {
-            continue;
-        };
-        let Ok(text) = horizon_core::prepared_files::read_to_string(&p) else {
-            continue;
-        };
-        let Some(nine_slice) = crate::packs::first_json(text.as_bytes())
-            .ok()
-            .as_ref()
-            .and_then(parse_nine_slice)
-        else {
-            continue;
-        };
-        let key = Path::new(stripped)
-            .strip_prefix(&base)
-            .map(|r| r.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_default();
-        map.insert(key, nine_slice);
     }
     UiMetadata(map)
 }
-/// The sprite's nine-slice metadata, when its `.png.mcmeta` has any.
-fn nine_slice_metadata(sprite: &str) -> Option<NineSlice> {
-    NINE_SLICE
+/// The sprite's scaling metadata, when its `.png.mcmeta` has any.
+fn scaling_metadata(sprite: &str) -> Option<Scaling> {
+    SCALING
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .and_then(|m| m.get(sprite).copied())
 }
-/// The sprite's nine-slice metadata; without any (no resources loaded), its
-/// GUI size and the widgets' usual borders.
-fn scaling(sprite: &str, r: &Rect) -> NineSlice {
-    nine_slice_metadata(sprite).unwrap_or(NineSlice {
+/// The sprite's scaling. A `nine_slice` caller keeps the existing widget
+/// border fallbacks when metadata is absent; `blit_sprite` passes `false` so
+/// an unannotated sprite stretches as vanilla does.
+fn scaling(sprite: &str, r: &Rect, widget_fallback: bool) -> Scaling {
+    if let Some(metadata) = scaling_metadata(sprite) {
+        return metadata;
+    }
+    if !widget_fallback {
+        return Scaling::Stretch;
+    }
+    let border = match sprite {
+        "horizon/jei/button_enabled_v2"
+        | "horizon/jei/button_disabled_v2"
+        | "horizon/jei/button_highlight_v2" => [6; 4],
+        "horizon/jei/search_background_v2" => [6; 4],
+        "horizon/jei/interactive_ingredient_tooltip_background" => [16; 4],
+        "horizon/jei/recipe_preview_background_v2" => [16; 4],
+        "horizon/jei/scrollbar_background_v2" => [6; 4],
+        "horizon/jei/scrollbar_marker_v2" => [2, 2, 2, 1],
+        "gui/sprites/widget/button"
+        | "gui/sprites/widget/button_highlighted"
+        | "gui/sprites/widget/button_disabled" => [3; 4],
+        "gui/sprites/widget/slider_handle" | "gui/sprites/widget/slider_handle_highlighted" => {
+            [2, 2, 2, 3]
+        }
+        _ => [1; 4],
+    };
+    Scaling::NineSlice(NineSlice {
         width: r.w,
         height: r.h,
-        border: match sprite {
-            "horizon/jei/button_enabled_v2"
-            | "horizon/jei/button_disabled_v2"
-            | "horizon/jei/button_highlight_v2" => [6; 4],
-            "horizon/jei/search_background_v2" => [6; 4],
-            "horizon/jei/interactive_ingredient_tooltip_background" => [16; 4],
-            "horizon/jei/recipe_preview_background_v2" => [16; 4],
-            "horizon/jei/scrollbar_background_v2" => [6; 4],
-            "horizon/jei/scrollbar_marker_v2" => [2, 2, 2, 1],
-            "gui/sprites/widget/button"
-            | "gui/sprites/widget/button_highlighted"
-            | "gui/sprites/widget/button_disabled" => [3; 4],
-            "gui/sprites/widget/slider_handle" | "gui/sprites/widget/slider_handle_highlighted" => {
-                [2, 2, 2, 3]
-            }
-            _ => [1; 4],
-        },
+        border,
         stretch_inner: false,
     })
 }
 /// The region `[x, y, w, h]` of a sprite `size` GUI pixels large, in its
 /// own units (`TextureAtlasSprite.getU(x / width)`).
-fn sub(r: Rect, size: [f32; 2], [x, y, w, h]: [f32; 4]) -> Rect {
+pub(crate) fn sub(r: Rect, size: [f32; 2], [x, y, w, h]: [f32; 4]) -> Rect {
     let (du, dv) = ((r.u1 - r.u0) / size[0], (r.v1 - r.v0) / size[1]);
     Rect {
         u0: r.u0 + x * du,
@@ -168,7 +188,14 @@ fn sub(r: Rect, size: [f32; 2], [x, y, w, h]: [f32; 4]) -> Rect {
 }
 /// `blitTiledSprite`: `src` (a region of a sprite `size` large, in its
 /// units) repeated over `dst` from its top left, the last row and column cut.
-fn tile(batch: &mut HudBatch, r: Rect, size: [f32; 2], src: [f32; 4], dst: [f32; 4], color: u32) {
+fn tile(
+    batch: &mut HudBatch,
+    quad: GuiQuad<'_>,
+    size: [f32; 2],
+    src: [f32; 4],
+    dst: [f32; 4],
+    color: u32,
+) {
     let [sx, sy, sw, sh] = src;
     let [dx, dy, dw, dh] = dst;
     if sw <= 0.0 || sh <= 0.0 || dw <= 0.0 || dh <= 0.0 {
@@ -180,7 +207,8 @@ fn tile(batch: &mut HudBatch, r: Rect, size: [f32; 2], src: [f32; 4], dst: [f32;
         let mut x = 0.0;
         while x < dw {
             let w = sw.min(dw - x);
-            batch.rect_uv(dx + x, dy + y, w, h, sub(r, size, [sx, sy, w, h]), color);
+            quad.crop(size, [sx, sy, w, h])
+                .draw(batch, [dx + x, dy + y, w, h], color);
             x += sw;
         }
         y += sh;
@@ -200,20 +228,11 @@ pub fn nine_slice(
     h: f32,
     color: u32,
 ) {
-    if let Some(r) = atlas.sprites.get(sprite) {
-        match crate::hud::sprite_modifiers::draws(atlas, sprite, *r, [x, y, w, h], color) {
-            Some(draws) => {
-                for d in draws {
-                    draw_nine_slice(batch, d.rect, scaling(&d.key, &d.rect), d.at, d.color);
-                }
-            }
-            None => draw_nine_slice(batch, *r, scaling(sprite, r), [x, y, w, h], color),
-        }
-    }
+    blit_scaled_sprite(batch, atlas, sprite, [x, y, w, h], color, true);
 }
 /// `GuiGraphicsExtractor.blitSprite`: a sprite over `w` × `h` as its
-/// `gui.scaling` says, nine-sliced, or stretched when it has no metadata.
-/// (`tile`, which no vanilla sprite uses, isn't read yet: it stretches.)
+/// `gui.scaling` says: tiled, nine-sliced, or stretched when it has no
+/// metadata.
 pub fn blit_sprite(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -224,14 +243,36 @@ pub fn blit_sprite(
     h: f32,
     color: u32,
 ) {
-    if let Some(r) = atlas.sprites.get(sprite) {
-        match crate::hud::sprite_modifiers::draws(atlas, sprite, *r, [x, y, w, h], color) {
+    blit_scaled_sprite(batch, atlas, sprite, [x, y, w, h], color, false);
+}
+fn blit_scaled_sprite(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    sprite: &str,
+    at: [f32; 4],
+    color: u32,
+    widget_fallback: bool,
+) {
+    if let Some(quad) = GuiQuad::packed(atlas, sprite) {
+        match crate::hud::sprite_modifiers::draws(atlas, sprite, quad.native, at, color) {
             Some(draws) => {
                 for d in draws {
-                    draw_sprite(batch, d.rect, nine_slice_metadata(&d.key), d.at, d.color);
+                    draw_scaling(
+                        batch,
+                        GuiQuad::native(d.rect),
+                        scaling(&d.key, &d.rect, widget_fallback),
+                        d.at,
+                        d.color,
+                    );
                 }
             }
-            None => draw_sprite(batch, *r, nine_slice_metadata(sprite), [x, y, w, h], color),
+            None => draw_scaling(
+                batch,
+                quad,
+                scaling(sprite, &quad.native, widget_fallback),
+                at,
+                color,
+            ),
         }
     }
 }
@@ -249,26 +290,39 @@ pub fn blit_sprite_region(
     h: f32,
     color: u32,
 ) {
-    if let Some(r) = atlas.sprites.get(sprite) {
-        let size = [r.w as f32, r.h as f32];
-        batch.rect_uv(x, y, w, h, sub(*r, size, src), color);
+    if let Some(quad) = GuiQuad::packed(atlas, sprite) {
+        let size = [quad.native.w as f32, quad.native.h as f32];
+        quad.crop(size, src).draw(batch, [x, y, w, h], color);
     }
 }
-fn draw_sprite(
+fn draw_scaling(
     batch: &mut HudBatch,
-    r: Rect,
-    nine_slice: Option<NineSlice>,
+    quad: GuiQuad<'_>,
+    scaling: Scaling,
     [x, y, w, h]: [f32; 4],
     color: u32,
 ) {
-    match nine_slice {
-        Some(n) => draw_nine_slice(batch, r, n, [x, y, w, h], color),
-        None => batch.rect_uv(x, y, w, h, r, color),
+    match scaling {
+        Scaling::Stretch => quad.draw(batch, [x, y, w, h], color),
+        Scaling::NineSlice(n) => draw_nine_slice(batch, quad, n, [x, y, w, h], color),
+        Scaling::Tile { width, height } => {
+            let size = [width as f32, height as f32];
+            if size[0] > 0.0 && size[1] > 0.0 {
+                tile(
+                    batch,
+                    quad,
+                    size,
+                    [0.0, 0.0, size[0], size[1]],
+                    [x, y, w, h],
+                    color,
+                );
+            }
+        }
     }
 }
 fn draw_nine_slice(
     batch: &mut HudBatch,
-    r: Rect,
+    quad: GuiQuad<'_>,
     n: NineSlice,
     [x, y, w, h]: [f32; 4],
     color: u32,
@@ -281,14 +335,8 @@ fn draw_nine_slice(
     // blitSprite(sprite, width, height, textureX, textureY, x, y, w, h).
     let part = |batch: &mut HudBatch, tx: f32, ty: f32, dst: [f32; 4]| {
         if dst[2] != 0.0 && dst[3] != 0.0 {
-            batch.rect_uv(
-                dst[0],
-                dst[1],
-                dst[2],
-                dst[3],
-                sub(r, size, [tx, ty, dst[2], dst[3]]),
-                color,
-            );
+            quad.crop(size, [tx, ty, dst[2], dst[3]])
+                .draw(batch, dst, color);
         }
     };
     // blitNineSliceInnerSegment.
@@ -297,9 +345,9 @@ fn draw_nine_slice(
             return;
         }
         if n.stretch_inner {
-            batch.rect_uv(dst[0], dst[1], dst[2], dst[3], sub(r, size, src), color);
+            quad.crop(size, src).draw(batch, dst, color);
         } else {
-            tile(batch, r, size, src, dst, color);
+            tile(batch, quad, size, src, dst, color);
         }
     };
     if w == sw && h == sh {
@@ -345,7 +393,6 @@ pub fn tiled(
     tiled_sized(batch, atlas, sprite, x, y, w, h, [size, size], color);
 }
 /// Repeat a texture using its width and height in GUI pixels.
-#[allow(clippy::too_many_arguments)]
 pub fn tiled_sized(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -362,7 +409,7 @@ pub fn tiled_sized(
     };
     tile(
         batch,
-        r,
+        GuiQuad::native(r),
         size,
         [0.0, 0.0, size[0], size[1]],
         [x, y, w, h],
@@ -446,7 +493,6 @@ fn scrolled_left(left: f32, overflow: f32, now_ms: i64) -> f32 {
 /// draws it, at `now_ms`: centred between `left` and `right` when it fits,
 /// else drawn from the left and slid (`defaultScrollingHelper`) inside the
 /// widget's box. `y` is the label's top line.
-#[allow(clippy::too_many_arguments)]
 pub fn scrolling_text_at(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -473,7 +519,6 @@ pub fn scrolling_text_at(
 /// (`Mth.clamp(centerX, left + lineWidth / 2, right - lineWidth / 2)`), so
 /// beside an icon it ends where the icon's room begins. A wider one is drawn
 /// from the left and slid inside the box.
-#[allow(clippy::too_many_arguments)]
 pub fn scrolling_text_around_at(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -487,13 +532,43 @@ pub fn scrolling_text_around_at(
     now_ms: i64,
     color: u32,
 ) {
+    scrolling_text_around_offset_at(
+        batch,
+        atlas,
+        text,
+        center_x,
+        left,
+        right,
+        top,
+        bottom,
+        y,
+        [0.0, 0.0],
+        now_ms,
+        color,
+    );
+}
+
+fn scrolling_text_around_offset_at(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    text: &Text,
+    center_x: f32,
+    left: f32,
+    right: f32,
+    top: f32,
+    bottom: f32,
+    y: f32,
+    [dx, dy]: [f32; 2],
+    now_ms: i64,
+    color: u32,
+) {
     let text = text.resolved();
     let width = atlas.font.width_text(&text);
     let room = right - left;
     if width <= room {
         let half = (width / 2.0).floor();
         let text_x = center_x.max(left + half).min(right - half);
-        batch.text_styled(atlas, &text, text_x - half, y, color, true);
+        batch.text_styled(atlas, &text, text_x - half + dx, y + dy, color, true);
         return;
     }
     // Scissored to the widget: what does not fit is read as the label
@@ -502,8 +577,8 @@ pub fn scrolling_text_around_at(
     batch.text_styled(
         atlas,
         &text,
-        scrolled_left(left, width - room, now_ms),
-        y,
+        scrolled_left(left, width - room, now_ms) + dx,
+        y + dy,
         color,
         true,
     );
@@ -511,7 +586,6 @@ pub fn scrolling_text_around_at(
 }
 
 /// [`scrolling_text_at`] at `Util.getMillis`.
-#[allow(clippy::too_many_arguments)]
 pub fn scrolling_text(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -568,6 +642,20 @@ pub fn menu_tab_label(
     );
 }
 
+/// Custom GUI atlas sprites and label-only offset for [`button_with_sprites`].
+#[derive(Clone, Copy, Debug)]
+pub struct CustomButtonSprites<'a> {
+    /// Sprite drawn when active and neither hovered nor focused, and fallback when a state
+    /// override is absent or unknown in the GUI atlas.
+    pub normal: &'a str,
+    /// Optional override when active and hovered or focused.
+    pub highlighted: Option<&'a str>,
+    /// Optional override when inactive.
+    pub disabled: Option<&'a str>,
+    /// Label-only offset `[dx, dy]` in GUI pixels; ignored if either coordinate is non-finite.
+    pub label_offset: [f32; 2],
+}
+
 /// Button (AbstractButton): nine-slice sprite plus the centred label.
 pub fn button(
     batch: &mut HudBatch,
@@ -584,9 +672,34 @@ pub fn button(
         crate::widgets::Narratable::button(label.plain(), rect, active)
     });
 }
+
+/// Button with optional custom GUI atlas sprites and label-only offset.
+pub fn button_with_sprites(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    rect: [f32; 4],
+    label: &Text,
+    active: bool,
+    hover: bool,
+    sprites: Option<CustomButtonSprites<'_>>,
+) {
+    button_with_room_and_sprites(
+        batch,
+        atlas,
+        rect,
+        label,
+        active,
+        hover,
+        false,
+        0.0,
+        None,
+        sprites,
+        crate::hud_overlays::now_ms(),
+        |rect| crate::widgets::Narratable::button(label.plain(), rect, active),
+    );
+}
 /// A [`button`] with a job on its screen: its controller button and glyph come from `action`, so
 /// a new screen gets them by drawing this for its Done, Back, Cancel or Apply.
-#[allow(clippy::too_many_arguments)]
 pub fn action_button(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -599,13 +712,7 @@ pub fn action_button(
     active: bool,
     hover: bool,
 ) {
-    crate::widgets::declare_action(action, [x, y, w, h], active);
-    let room = if active {
-        crate::widgets::action_glyph_room()
-    } else {
-        0.0
-    };
-    button_with_room(
+    focused_button(
         batch,
         atlas,
         [x, y, w, h],
@@ -613,14 +720,13 @@ pub fn action_button(
         active,
         hover,
         false,
-        room,
-        |rect| crate::widgets::Narratable::button(label.plain(), rect, active),
+        Some(action),
+        None,
     );
 }
 /// A [`button`] that vanilla narrates as another widget (a `CycleButton`, a
 /// `LockIconButton`): `narration` builds what it records from its rectangle,
 /// and only while the narrator records.
-#[allow(clippy::too_many_arguments)]
 pub fn button_as(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -642,13 +748,13 @@ pub fn button_as(
         hover,
         false,
         0.0,
+        None,
         narration,
     );
 }
-/// An options button whose focus highlights it without changing the mouse cursor.
+/// A button with optional keyboard focus, controller action and agent-facing id.
 /// `AbstractWidget.handleCursor` tests hover, not `isHoveredOrFocused`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn focused_button(
+pub fn focused_button(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     rect: [f32; 4],
@@ -657,6 +763,7 @@ pub(crate) fn focused_button(
     hover: bool,
     focused: bool,
     action: Option<crate::widgets::Action>,
+    id: Option<&'static str>,
 ) {
     let room = if let Some(action) = action {
         crate::widgets::declare_action(action, rect, active);
@@ -677,12 +784,40 @@ pub(crate) fn focused_button(
         hover,
         focused,
         room,
+        id,
         |rect| crate::widgets::Narratable::button(label.plain(), rect, active),
     );
 }
 /// A button whose label keeps `room` free at its left.
-#[allow(clippy::too_many_arguments)]
 fn button_with_room(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    rect: [f32; 4],
+    label: &Text,
+    active: bool,
+    hover: bool,
+    focused: bool,
+    room: f32,
+    id: Option<&'static str>,
+    narration: impl FnOnce([f32; 4]) -> crate::widgets::Narratable,
+) {
+    button_with_room_and_sprites(
+        batch,
+        atlas,
+        rect,
+        label,
+        active,
+        hover,
+        focused,
+        room,
+        id,
+        None,
+        crate::hud_overlays::now_ms(),
+        narration,
+    );
+}
+
+fn button_with_room_and_sprites(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
     [x, y, w, h]: [f32; 4],
@@ -691,31 +826,61 @@ fn button_with_room(
     hover: bool,
     focused: bool,
     room: f32,
+    id: Option<&'static str>,
+    sprites: Option<CustomButtonSprites<'_>>,
+    now_ms: i64,
     narration: impl FnOnce([f32; 4]) -> crate::widgets::Narratable,
 ) {
     let plain = label.plain();
-    crate::widgets::record(&plain, [x, y, w, h], active);
+    crate::widgets::record_with_id(
+        id,
+        &plain,
+        [x, y, w, h],
+        active,
+        crate::widgets::Kind::Button,
+    );
     // An icon button has no label to record, and A presses it all the same.
     if active && plain.trim().is_empty() {
         crate::widgets::target([x, y, w, h]);
     }
     crate::widgets::narratable(|| narration([x, y, w, h]).hovered(hover || focused));
     crate::widgets::widget_cursor(hover, active);
-    let sprite = if !active {
-        "gui/sprites/widget/button_disabled"
-    } else if hover || focused {
-        "gui/sprites/widget/button_highlighted"
+    let custom_rect = sprites.and_then(|custom| {
+        let state_override = if !active {
+            custom.disabled
+        } else if hover || focused {
+            custom.highlighted
+        } else {
+            None
+        };
+        state_override
+            .and_then(|name| atlas.sprites.get(name))
+            .or_else(|| atlas.sprites.get(custom.normal))
+            .copied()
+    });
+    if let Some(rect) = custom_rect {
+        batch.rect_uv(x, y, w, h, rect, u32::MAX);
     } else {
-        "gui/sprites/widget/button"
-    };
-    nine_slice(batch, atlas, sprite, x, y, w, h, u32::MAX);
+        let sprite = if !active {
+            "gui/sprites/widget/button_disabled"
+        } else if hover || focused {
+            "gui/sprites/widget/button_highlighted"
+        } else {
+            "gui/sprites/widget/button"
+        };
+        nine_slice(batch, atlas, sprite, x, y, w, h, u32::MAX);
+    }
     let color = if active {
         rgba(255, 255, 255, 255)
     } else {
         rgba(160, 160, 160, 255)
     };
+    let label_offset = sprites
+        .map(|custom| custom.label_offset)
+        .filter(|[dx, dy]| dx.is_finite() && dy.is_finite())
+        .unwrap_or([0.0, 0.0]);
     // Centred on the button, as the title's are, and only moved out from under a glyph.
-    scrolling_text_around_at(
+    scrolling_text_around_offset_at(
         batch,
         atlas,
         label,
@@ -725,7 +890,8 @@ fn button_with_room(
         y,
         y + h,
         y + ((h - 8.0) / 2.0).floor(),
-        crate::hud_overlays::now_ms(),
+        label_offset,
+        now_ms,
         color,
     );
 }
@@ -743,7 +909,7 @@ pub fn slider(
     dragging: bool,
 ) {
     slider_ext(
-        batch, atlas, x, y, w, label, value, hover, false, false, active, dragging,
+        batch, atlas, x, y, w, label, value, hover, false, false, active, dragging, None,
     );
 }
 
@@ -762,13 +928,14 @@ pub fn slider_ext(
     can_change_value: bool,
     active: bool,
     dragging: bool,
+    id: Option<&'static str>,
 ) {
     let kind = crate::widgets::Kind::Slider {
         value,
         track: [x + 4.0, w - 8.0],
     };
     // The control socket's widget tree (`ui`): its label and value.
-    crate::widgets::record_as(&label.plain(), [x, y, w, 20.0], active, kind);
+    crate::widgets::record_with_id(id, &label.plain(), [x, y, w, 20.0], active, kind);
     crate::widgets::narratable(|| {
         crate::widgets::Narratable::slider(label.plain(), [x, y, w, 20.0], active).hovered(hover)
     });
@@ -844,6 +1011,7 @@ pub fn slider_value(x: f32, w: f32, cx: f32) -> f32 {
 }
 /// Screen.renderMenuBackground: in a world the translucent dark texture,
 /// otherwise the dirt-like menu texture, tiled at 32 pixels.
+#[horizon_mod_api_macros::replaceable]
 pub fn menu_background(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -859,7 +1027,16 @@ pub fn menu_background(
         "gui/menu_background"
     };
     if atlas.sprites.contains_key(sprite) {
-        tiled(batch, atlas, sprite, x, y, w, h, 32.0, u32::MAX);
+        // Screen.extractMenuBackgroundTexture: u and v 0.
+        batch.pack_blit(
+            atlas,
+            sprite,
+            [x, y, w, h],
+            [0.0, 0.0, w, h],
+            [32.0, 32.0],
+            u32::MAX,
+            |batch| tiled(batch, atlas, sprite, x, y, w, h, 32.0, u32::MAX),
+        );
     } else {
         batch.fill(atlas, x, y, w, h, rgba(0, 0, 0, 160));
     }
@@ -881,28 +1058,18 @@ pub fn separators(
         ("gui/header_separator", "gui/footer_separator")
     };
     let w = batch.width;
-    tiled_sized(
-        batch,
-        atlas,
-        header,
-        0.0,
-        header_bottom - 2.0,
-        w,
-        2.0,
-        [32.0, 2.0],
-        u32::MAX,
-    );
-    tiled_sized(
-        batch,
-        atlas,
-        footer,
-        0.0,
-        footer_top,
-        w,
-        2.0,
-        [32.0, 2.0],
-        u32::MAX,
-    );
+    // AbstractSelectionList.extractListSeparators: u and v 0, a 32 x 2 texture.
+    for (sprite, y) in [(header, header_bottom - 2.0), (footer, footer_top)] {
+        batch.pack_blit(
+            atlas,
+            sprite,
+            [0.0, y, w, 2.0],
+            [0.0, 0.0, w, 2.0],
+            [32.0, 2.0],
+            u32::MAX,
+            |batch| tiled_sized(batch, atlas, sprite, 0.0, y, w, 2.0, [32.0, 2.0], u32::MAX),
+        );
+    }
 }
 /// List background between the separators.
 pub fn list_background(
@@ -917,17 +1084,27 @@ pub fn list_background(
     } else {
         "gui/menu_list_background"
     };
-    tiled(
-        batch,
+    let (w, h) = (batch.width, bottom - top);
+    // AbstractSelectionList.extractListBackground: u the list's right edge, v its bottom plus the
+    // scroll amount, which these lists don't pass (their native tiles start at 0 too).
+    batch.pack_blit(
         atlas,
         sprite,
-        0.0,
-        top,
-        batch.width,
-        bottom - top,
-        32.0,
+        [0.0, top, w, h],
+        [w, bottom, w, h],
+        [32.0, 32.0],
         u32::MAX,
+        |batch| tiled(batch, atlas, sprite, 0.0, top, w, h, 32.0, u32::MAX),
     );
+}
+/// `AbstractScrollArea.scrollerHeight`: `Mth.clamp((height * height) / content, 32, height - 8)`.
+/// Java applies the minimum then the maximum, so a list shorter than 40 pixels
+/// keeps a thumb of its last 8 pixels instead of panicking as `f32::clamp` does.
+fn scroller_height(height: f32, content: f32) -> f32 {
+    (height * height / content)
+        .trunc()
+        .max(32.0)
+        .min(height - 8.0)
 }
 /// The visible scrollbar thumb, shared by painting and pointer input.
 pub(crate) fn scrollbar_thumb(
@@ -940,9 +1117,7 @@ pub(crate) fn scrollbar_thumb(
     if content <= height {
         return None;
     }
-    let bar = (height * height / content)
-        .clamp(32.0, height - 8.0)
-        .floor();
+    let bar = scroller_height(height, content).floor();
     let y = top + ((scroll / (content - height)) * (height - bar)).floor();
     Some((y, bar))
 }
@@ -996,7 +1171,7 @@ impl Scroll {
             self.amount = max;
         } else {
             let height = bottom - top;
-            let bar = ((height * height / content).trunc()).clamp(32.0, height - 8.0);
+            let bar = scroller_height(height, content);
             self.amount += (y - last) * (max.max(1.0) / (height - bar)).max(1.0);
         }
         self.clamp(top, bottom, content);
@@ -1208,6 +1383,60 @@ fn tooltip_size(atlas: &HudAtlas, lines: &[Text]) -> (f32, f32) {
     };
     (w, h)
 }
+/// `TooltipRenderUtil.getBackgroundSprite` and `getFrameSprite` of a tooltip style
+/// (`<namespace>:<path>`): `tooltip/<path>_background` and `tooltip/<path>_frame` in the style's
+/// namespace, named as the GUI atlas packs them.
+pub fn tooltip_style_sprites(namespace: &str, path: &str) -> [String; 2] {
+    let prefix = match namespace {
+        "minecraft" => String::new(),
+        namespace => format!("{namespace}:"),
+    };
+    ["background", "frame"].map(|part| format!("{prefix}gui/sprites/tooltip/{path}_{part}"))
+}
+/// `TooltipRenderUtil.renderTooltipBackground`: the background sprite, then the frame sprite,
+/// each drawn by `blitSprite` (nine-sliced as its `gui.scaling` says, stretched without it)
+/// 12 pixels out from the tooltip's contents `[x, y, w, h]` (`PADDING` 3 and `MARGIN` 9 on
+/// every side). Whether the atlas has both sprites; one that lacks either draws nothing.
+pub fn tooltip_sprites(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    [background, frame]: [&str; 2],
+    [x, y, w, h]: [f32; 4],
+) -> bool {
+    if ![background, frame]
+        .iter()
+        .all(|sprite| atlas.sprites.contains_key(*sprite))
+    {
+        return false;
+    }
+    for sprite in [background, frame] {
+        blit_sprite(
+            batch,
+            atlas,
+            sprite,
+            x - 12.0,
+            y - 12.0,
+            w + 24.0,
+            h + 24.0,
+            u32::MAX,
+        );
+    }
+    true
+}
+/// Vanilla's tooltip panel round content at `rect` (`TooltipRenderUtil`): its background and
+/// frame sprites, from the resource packs, reaching 12 GUI pixels out. For anything drawn as a
+/// tooltip that isn't lines of text beside the cursor.
+pub fn tooltip_panel(batch: &mut HudBatch, atlas: &HudAtlas, rect: [f32; 4]) {
+    tooltip_sprites(
+        batch,
+        atlas,
+        [
+            "gui/sprites/tooltip/background",
+            "gui/sprites/tooltip/frame",
+        ],
+        rect,
+    );
+}
 fn tooltip_box(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -1218,26 +1447,7 @@ fn tooltip_box(
     h: f32,
 ) {
     crate::widgets::frame_tooltip(lines);
-    nine_slice(
-        batch,
-        atlas,
-        "gui/sprites/tooltip/background",
-        x - 12.0,
-        y - 12.0,
-        w + 24.0,
-        h + 24.0,
-        u32::MAX,
-    );
-    nine_slice(
-        batch,
-        atlas,
-        "gui/sprites/tooltip/frame",
-        x - 12.0,
-        y - 12.0,
-        w + 24.0,
-        h + 24.0,
-        u32::MAX,
-    );
+    tooltip_panel(batch, atlas, [x, y, w, h]);
     let mut ly = y;
     for (i, line) in lines.iter().enumerate() {
         batch.text_styled(atlas, line, x, ly, u32::MAX, true);
@@ -1248,15 +1458,12 @@ fn tooltip_box(
 /// The EditBox text field.
 #[derive(Clone, Debug)]
 pub struct EditBox {
-    pub value: String,
-    /// Cursor and selection anchor, in characters.
-    pub cursor: usize,
-    pub highlight: usize,
+    /// The text, cursor, selection anchor, maximum length and whether line breaks are kept (a
+    /// book page's `MultiLineEditBox`): the editing core mods' text fields share. Its fields
+    /// read and write through the box (`edit_box.value`).
+    pub edit: mod_api::client::widgets::TextEdit,
     display: usize,
-    pub max_length: usize,
     pub bordered: bool,
-    /// `MultiLineEditBox`: a book page keeps line breaks. A single-line box strips them.
-    pub multiline: bool,
     pub x: f32,
     pub y: f32,
     pub width: f32,
@@ -1374,7 +1581,6 @@ impl Caret {
     }
     /// Draw field `id` at `rect`: the focused one with its caret, the others
     /// showing the end of their text.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         batch: &mut HudBatch,
@@ -1394,9 +1600,31 @@ impl Caret {
             rgba(224, 224, 224, 255),
         );
     }
+    /// [`Self::draw`] with the pointer's hover over the field
+    /// (`EditBox.handleCursor`, as [`EditBox::draw_hovered`]).
+    pub fn draw_hovered(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        (id, value, max): (crate::clipboard::FieldId, &str, usize),
+        rect: [f32; 4],
+        focused: bool,
+        focused_at: Instant,
+        hovered: bool,
+    ) {
+        self.draw_color_hovered(
+            batch,
+            atlas,
+            (id, value, max),
+            rect,
+            focused,
+            focused_at,
+            rgba(224, 224, 224, 255),
+            hovered,
+        );
+    }
     /// [`Self::draw`] with the text in `color` (`EditBox.setTextColor`): the
     /// settings tab turns an invalid Realm name red.
-    #[allow(clippy::too_many_arguments)]
     pub fn draw_color(
         &mut self,
         batch: &mut HudBatch,
@@ -1406,6 +1634,29 @@ impl Caret {
         focused: bool,
         focused_at: Instant,
         color: u32,
+    ) {
+        self.draw_color_hovered(
+            batch,
+            atlas,
+            (id, value, max),
+            rect,
+            focused,
+            focused_at,
+            color,
+            false,
+        );
+    }
+    /// [`Self::draw_color`] with the pointer's hover over the field.
+    pub fn draw_color_hovered(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        (id, value, max): (crate::clipboard::FieldId, &str, usize),
+        rect: [f32; 4],
+        focused: bool,
+        focused_at: Instant,
+        color: u32,
+        hovered: bool,
     ) {
         let mut idle;
         let edit = if focused {
@@ -1422,7 +1673,7 @@ impl Caret {
         if edit.focused_at < focused_at {
             edit.focused_at = focused_at;
         }
-        edit.draw(batch, atlas, None);
+        edit.draw_hovered(batch, atlas, None, hovered);
     }
 }
 
@@ -1432,7 +1683,6 @@ impl Caret {
 /// `setInvertHighlightedTextColor`), and the cursor, blinking from when the
 /// field took the focus (`TextCursorUtils.isCursorVisible`): an underscore,
 /// or a bar once the value is `max_chars` long. `shadow` is `setTextShadow`.
-#[allow(clippy::too_many_arguments)]
 pub fn append_field(
     batch: &mut HudBatch,
     atlas: &HudAtlas,
@@ -1466,90 +1716,11 @@ pub fn append_field(
         }
     }
 }
-fn byte_index(s: &str, chars: usize) -> usize {
-    s.char_indices().nth(chars).map_or(s.len(), |(i, _)| i)
-}
-pub fn char_len(s: &str) -> usize {
-    s.chars().count()
-}
-/// Java's `String.length()`: UTF-16 code units, the unit `EditBox.maxLength`
-/// counts. A character outside the BMP — an emoji, say — is two of them, so
-/// a box with room for one more character takes an `a` and rejects a `😀`.
-pub fn utf16_len(s: &str) -> usize {
-    s.encode_utf16().count()
-}
-/// The longest prefix of `s` that fits `max` UTF-16 code units without
-/// splitting a character. `EditBox.insertText` drops the half surrogate it
-/// would otherwise keep, so this is what vanilla inserts; Rust strings cannot
-/// hold the lone surrogate that `setValue`'s unguarded `substring` may leave,
-/// so a value too long by half a character keeps the whole characters before
-/// the cut.
-pub fn utf16_prefix(s: &str, max: usize) -> String {
-    let mut units = 0;
-    for (i, c) in s.char_indices() {
-        let n = c.len_utf16();
-        if units + n > max {
-            return s[..i].to_owned();
-        }
-        units += n;
-    }
-    s.to_owned()
-}
-/// `EditBox.getWordPosition(dir, from)`: the character index `dir` words away
-/// from `from`. Forward, past the rest of the word and its spaces; backward,
-/// over any spaces to the start of the word.
-pub fn word_position(value: &str, dir: isize, from: usize) -> usize {
-    let chars: Vec<char> = value.chars().collect();
-    let mut pos = from.min(chars.len());
-    if dir < 0 {
-        while pos > 0 && chars[pos - 1] == ' ' {
-            pos -= 1;
-        }
-        while pos > 0 && chars[pos - 1] != ' ' {
-            pos -= 1;
-        }
-    } else {
-        while pos < chars.len() && chars[pos] != ' ' {
-            pos += 1;
-        }
-        while pos < chars.len() && chars[pos] == ' ' {
-            pos += 1;
-        }
-    }
-    pos
-}
-/// `MultilineTextField.getPreviousWord` / `getNextWord`'s `beginIndex` (a book page): any
-/// whitespace, line breaks included, separates words, and the search starts from the cursor
-/// clamped to the last character, as vanilla's does.
-pub fn multiline_word_position(value: &str, dir: isize, from: usize) -> usize {
-    let chars: Vec<char> = value.chars().collect();
-    if chars.is_empty() {
-        return 0;
-    }
-    let mut pos = from.min(chars.len() - 1);
-    if dir < 0 {
-        while pos > 0 && java_whitespace(chars[pos - 1]) {
-            pos -= 1;
-        }
-        while pos > 0 && !java_whitespace(chars[pos - 1]) {
-            pos -= 1;
-        }
-    } else {
-        while pos < chars.len() && !java_whitespace(chars[pos]) {
-            pos += 1;
-        }
-        while pos < chars.len() && java_whitespace(chars[pos]) {
-            pos += 1;
-        }
-    }
-    pos
-}
-/// `Character.isWhitespace`: Unicode spaces and line breaks but not the no-break spaces, plus
-/// the ASCII separators U+001C to U+001F.
-pub(crate) fn java_whitespace(c: char) -> bool {
-    (c.is_whitespace() && !matches!(c, '\u{85}' | '\u{a0}' | '\u{2007}' | '\u{202f}'))
-        || ('\u{1c}'..='\u{1f}').contains(&c)
-}
+// The editing core's helpers, shared with mods' text fields (`mod_api::client::widgets`).
+use mod_api::client::widgets::byte_index;
+pub use mod_api::client::widgets::{
+    char_len, java_whitespace, multiline_word_position, utf16_len, utf16_prefix, word_position,
+};
 /// `EditBox.deleteWords(dir)` for an append-only field, whose caret is at the
 /// end: removes the word in that direction. True when the value changed.
 pub fn delete_words(value: &mut String, dir: isize) -> bool {
@@ -1567,7 +1738,7 @@ impl crate::clipboard::Editable for EditBox {
         self.highlight = 0;
     }
     fn selected_text(&self) -> String {
-        EditBox::selected_text(self)
+        self.edit.selected_text()
     }
     fn insert(&mut self, text: &str) -> bool {
         let before = self.value.clone();
@@ -1575,16 +1746,23 @@ impl crate::clipboard::Editable for EditBox {
         self.value != before
     }
 }
+impl std::ops::Deref for EditBox {
+    type Target = mod_api::client::widgets::TextEdit;
+    fn deref(&self) -> &Self::Target {
+        &self.edit
+    }
+}
+impl std::ops::DerefMut for EditBox {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.edit
+    }
+}
 impl EditBox {
     pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
         Self {
-            value: String::new(),
-            cursor: 0,
-            highlight: 0,
+            edit: mod_api::client::widgets::TextEdit::default(),
             display: 0,
-            max_length: 32,
             bordered: true,
-            multiline: false,
             x,
             y,
             width,
@@ -1635,47 +1813,25 @@ impl EditBox {
     pub fn cursor_visible(&self) -> bool {
         self.focused && (self.focused_at.elapsed().as_millis() / 300).is_multiple_of(2)
     }
+    /// After the core moved the cursor once: scroll to it and restart the blink, as
+    /// `EditBox.moveCursorTo` does.
+    fn moved(&mut self) {
+        self.scroll_to(self.edit.cursor);
+        self.reset_blink();
+    }
     pub fn set_value(&mut self, value: &str) {
-        self.value = utf16_prefix(value, self.max_length);
-        self.move_cursor_to_end(false);
-    }
-    fn selected(&self) -> (usize, usize) {
-        (
-            self.cursor.min(self.highlight),
-            self.cursor.max(self.highlight),
-        )
-    }
-    pub fn selected_text(&self) -> String {
-        let (a, b) = self.selected();
-        self.value.chars().skip(a).take(b - a).collect()
+        self.edit.set_value(value);
+        self.moved();
     }
     /// EditBox.insertText: replace the selection, respecting the maximum
     /// length. The limit is in UTF-16 code units, as Java's `String.length()`
     /// counts them.
     pub fn insert_text(&mut self, text: &str) {
-        // `EditBox.charTyped` only inserts through `canConsumeInput`, which a
-        // read-only box fails; the screens here hand typed text to this method
-        // directly.
         if !self.editable {
             return;
         }
-        let (a, b) = self.selected();
-        let filtered = crate::clipboard::filter_text(text, self.multiline);
-        let selected_units: usize = self
-            .value
-            .chars()
-            .skip(a)
-            .take(b - a)
-            .map(char::len_utf16)
-            .sum();
-        let room = self
-            .max_length
-            .saturating_sub(utf16_len(&self.value) - selected_units);
-        let insert = utf16_prefix(&filtered, room);
-        let (ba, bb) = (byte_index(&self.value, a), byte_index(&self.value, b));
-        self.value.replace_range(ba..bb, &insert);
-        let pos = a + char_len(&insert);
-        self.set_cursor(pos, false);
+        self.edit.insert_text(text);
+        self.moved();
     }
     /// Delete `n` characters (negative: backwards) or the selection. A
     /// read-only box consumes the key without changing its value.
@@ -1683,60 +1839,32 @@ impl EditBox {
         if !self.editable {
             return;
         }
-        if self.cursor != self.highlight {
-            self.insert_text("");
-            return;
-        }
-        let target = (self.cursor as isize + n).clamp(0, char_len(&self.value) as isize) as usize;
-        let (a, b) = (self.cursor.min(target), self.cursor.max(target));
-        let (ba, bb) = (byte_index(&self.value, a), byte_index(&self.value, b));
-        self.value.replace_range(ba..bb, "");
-        self.set_cursor(a, false);
-    }
-    /// EditBox.getWordPosition from the cursor.
-    pub fn word_position(&self, dir: isize) -> usize {
-        self.word_position_from(dir, self.cursor)
-    }
-    /// EditBox.getWordPosition(dir, from), or MultilineTextField's word for a book page.
-    fn word_position_from(&self, dir: isize, from: usize) -> usize {
-        if self.multiline {
-            multiline_word_position(&self.value, dir, from)
-        } else {
-            word_position(&self.value, dir, from)
-        }
+        self.edit.delete_chars(n);
+        self.moved();
     }
     pub fn set_cursor(&mut self, pos: usize, select: bool) {
-        self.cursor = pos.min(char_len(&self.value));
-        if !select {
-            self.highlight = self.cursor;
-        }
-        self.scroll_to(self.cursor);
-        self.reset_blink();
+        self.edit.set_cursor(pos, select);
+        self.moved();
     }
     pub fn move_cursor_to_end(&mut self, select: bool) {
-        self.set_cursor(char_len(&self.value), select);
+        self.edit.move_cursor_to_end(select);
+        self.moved();
     }
     /// EditBox.findClickedPositionInText: the character boundary under GUI `x`.
     pub fn position_at(&mut self, atlas: &HudAtlas, x: f32) -> usize {
         self.layout(atlas);
-        let rest: String = self.value.chars().skip(self.display).collect();
-        let shown: String = rest
-            .chars()
-            .take(atlas.font.fit(&rest, self.inner_width()))
-            .collect();
-        let start = self.text_start_x(atlas.font.width_text(&Text::literal(shown.as_str())));
+        let rest = &self.value[byte_index(&self.value, self.display)..];
+        let shown = &rest[..byte_index(rest, atlas.font.fit(rest, self.inner_width()))];
+        let start = self.text_start_x(atlas.font.width_text(&Text::literal(shown)));
         let room = (x.floor() - start).min(self.inner_width());
-        self.display + atlas.font.fit(&rest, room)
+        self.display + atlas.font.fit(rest, room)
     }
     /// EditBox.onClick: the cursor to the pointer, extending the selection
     /// with Shift; a double click selects the word under it (`selectWord`).
     pub fn click(&mut self, atlas: &HudAtlas, x: f32, shift: bool, double: bool) {
         let pos = self.position_at(atlas, x);
         if double {
-            let (start, end) = (
-                self.word_position_from(-1, pos),
-                self.word_position_from(1, pos),
-            );
+            let (start, end) = self.edit.word_at(pos);
             self.set_cursor(start, false);
             self.set_cursor(end, true);
         } else {
@@ -1766,18 +1894,21 @@ impl EditBox {
     fn scroll_to(&mut self, pos: usize) {
         // EditBox.scrollTo without font access is completed in `layout`.
         self.display = self.display.min(char_len(&self.value));
-        if pos < self.display {
+        if pos == self.display && pos > 0 {
+            // A cursor on the first shown character steps back about a field's width
+            // (`displayPos -= plainSubstrByWidth(value, width, true).length()`): `layout` scrolls
+            // forward from the start until the cursor is at the right edge.
+            self.display = 0;
+        } else if pos < self.display {
             self.display = pos;
         }
     }
     fn layout(&mut self, atlas: &HudAtlas) {
         let len = char_len(&self.value);
         self.display = self.display.min(len);
-        let (value, inner) = (self.value.clone(), self.inner_width());
-        let visible = |d: usize| -> usize {
-            let rest: String = value.chars().skip(d).collect();
-            atlas.font.fit(&rest, inner)
-        };
+        let value = &self.edit.value;
+        let inner = self.inner_width();
+        let visible = |d| atlas.font.fit(&value[byte_index(value, d)..], inner);
         while self.cursor > self.display + visible(self.display) && self.display < len {
             self.display += 1;
         }
@@ -1786,54 +1917,28 @@ impl EditBox {
         }
     }
     /// Keyboard editing shared by every text field. Returns true if handled.
+    /// Ctrl+A is a [`Self::shortcut`]: the layout says which key is A, and the
+    /// key in its US place is Q on French AZERTY.
     pub fn key(&mut self, key: winit::keyboard::KeyCode, ctrl: bool, shift: bool) -> bool {
+        use mod_api::client::widgets::EditKey;
         use winit::keyboard::KeyCode as K;
-        match key {
-            K::Backspace => {
-                if self.editable {
-                    let n = if ctrl {
-                        self.word_position(-1) as isize - self.cursor as isize
-                    } else {
-                        -1
-                    };
-                    self.delete_chars(n);
-                }
-            }
-            K::Delete => {
-                if self.editable {
-                    let n = if ctrl {
-                        self.word_position(1) as isize - self.cursor as isize
-                    } else {
-                        1
-                    };
-                    self.delete_chars(n);
-                }
-            }
-            K::ArrowLeft => {
-                let p = if ctrl {
-                    self.word_position(-1)
-                } else {
-                    self.cursor.saturating_sub(1)
-                };
-                self.set_cursor(p, shift);
-            }
-            K::ArrowRight => {
-                let p = if ctrl {
-                    self.word_position(1)
-                } else {
-                    self.cursor + 1
-                };
-                self.set_cursor(p, shift);
-            }
-            K::Home => self.set_cursor(0, shift),
-            K::End => self.move_cursor_to_end(shift),
-            K::KeyA if ctrl => {
-                self.move_cursor_to_end(false);
-                self.highlight = 0;
-            }
+        let key = match key {
+            K::Backspace => EditKey::Backspace,
+            K::Delete => EditKey::Delete,
+            K::ArrowLeft => EditKey::Left,
+            K::ArrowRight => EditKey::Right,
+            K::Home => EditKey::Home,
+            K::End => EditKey::End,
             _ => return false,
+        };
+        if !self.editable && matches!(key, EditKey::Backspace | EditKey::Delete) {
+            return true;
         }
-        true
+        let handled = self.edit.key(key, ctrl, shift);
+        if handled {
+            self.moved();
+        }
+        handled
     }
     /// Ctrl+A/C/V/X (`EditBox.keyPressed`). True when the value changed.
     pub fn shortcut(
@@ -1867,9 +1972,68 @@ impl EditBox {
     }
     /// Draw the field; `format` styles the visible text (command colouring).
     pub fn draw(&mut self, batch: &mut HudBatch, atlas: &HudAtlas, format: Option<&Text>) {
-        self.draw_with_skin(batch, atlas, format, None);
+        self.draw_hovered(batch, atlas, format, false);
     }
-
+    /// Whether GUI `cursor` is over the field: its frame where it has one
+    /// (a borderless box drawn in a frame of its own), else its bounds
+    /// (`AbstractWidget.isMouseOver`).
+    pub fn hovered_at(&self, cursor: (f32, f32)) -> bool {
+        let rect = self
+            .frame
+            .unwrap_or([self.x, self.y, self.width, self.height]);
+        hovered(cursor, rect[0], rect[1], rect[2], rect[3])
+    }
+    /// [`Self::draw`] with the pointer's hover over the field: a hovered box
+    /// asks for the I-beam, or the forbidden sign when it takes no input
+    /// (`EditBox.handleCursor`); not hovered asks for nothing.
+    pub fn draw_hovered(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        format: Option<&Text>,
+        hovered: bool,
+    ) {
+        let caret = self.cursor_visible();
+        self.draw_with_caret_hovered(batch, atlas, format, caret, hovered);
+    }
+    /// The first character shown (`EditBox.displayPos`): a field kept outside the box (a
+    /// mod's) hands back the scroll its last draw answered.
+    pub fn set_scroll(&mut self, first: usize) {
+        self.display = first.min(char_len(&self.value));
+    }
+    /// After a draw: the first character shown and the GUI x of each shown character
+    /// boundary, from the start of the shown text to its end.
+    pub fn shown_edges(&self, atlas: &HudAtlas) -> (usize, Vec<f32>) {
+        let rest = &self.value[byte_index(&self.value, self.display)..];
+        let shown = atlas.font.fit(rest, self.inner_width());
+        let edges = (0..=shown)
+            .map(|n| self.text_x() + atlas.font.width(&rest[..byte_index(rest, n)]))
+            .collect();
+        (self.display, edges)
+    }
+    /// [`Self::draw`] with the caret's blink decided by the caller: `caret` shows it (when it
+    /// is in view) for a field whose blink a mod keeps.
+    pub fn draw_with_caret(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        format: Option<&Text>,
+        caret: bool,
+    ) {
+        self.draw_with_caret_hovered(batch, atlas, format, caret, false);
+    }
+    /// [`Self::draw_with_caret`] with the pointer's hover over the field.
+    pub fn draw_with_caret_hovered(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        format: Option<&Text>,
+        caret: bool,
+        hovered: bool,
+    ) {
+        self.draw_skinned_caret(batch, atlas, format, caret, None, hovered);
+    }
+    /// Draw with a custom nine-slice background and the field's own caret blink.
     pub fn draw_with_skin(
         &mut self,
         batch: &mut HudBatch,
@@ -1877,18 +2041,40 @@ impl EditBox {
         format: Option<&Text>,
         skin: Option<&str>,
     ) {
+        self.draw_with_skin_hovered(batch, atlas, format, skin, false);
+    }
+    /// [`Self::draw_with_skin`] with the pointer's hover over the field.
+    pub fn draw_with_skin_hovered(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        format: Option<&Text>,
+        skin: Option<&str>,
+        hovered: bool,
+    ) {
+        let caret = self.cursor_visible();
+        self.draw_skinned_caret(batch, atlas, format, caret, skin, hovered);
+    }
+    fn draw_skinned_caret(
+        &mut self,
+        batch: &mut HudBatch,
+        atlas: &HudAtlas,
+        format: Option<&Text>,
+        caret: bool,
+        skin: Option<&str>,
+        hovered: bool,
+    ) {
+        crate::widgets::text_cursor(hovered, self.editable);
         self.layout(atlas);
-        crate::widgets::target_as(
-            [self.x, self.y, self.width, self.height],
-            crate::widgets::Kind::Field,
-        );
+        // The focus outline and a press go round the box's frame where it has one.
+        let rect = self
+            .frame
+            .unwrap_or([self.x, self.y, self.width, self.height]);
+        crate::widgets::target_as(rect, crate::widgets::Kind::Field);
         crate::widgets::narratable(|| {
-            crate::widgets::Narratable::edit_box(
-                self.message.clone(),
-                self.value.clone(),
-                [self.x, self.y, self.width, self.height],
-            )
-            .focused(self.focused)
+            let value = format.map_or_else(|| self.value.clone(), Text::plain);
+            crate::widgets::Narratable::edit_box(self.message.clone(), value, rect)
+                .focused(self.focused)
         });
         if self.bordered {
             let sprite = skin.unwrap_or(if self.focused {
@@ -1912,28 +2098,22 @@ impl EditBox {
         } else {
             self.text_color_uneditable
         };
-        let rest: String = self.value.chars().skip(self.display).collect();
-        let shown_len = atlas.font.fit(&rest, self.inner_width());
-        let displayed: String = rest.chars().take(shown_len).collect();
+        let rest = &self.value[byte_index(&self.value, self.display)..];
+        let shown_len = atlas.font.fit(rest, self.inner_width());
+        let displayed = &rest[..byte_index(rest, shown_len)];
         let rel_cursor = self.cursor as isize - self.display as isize;
         let on_screen = rel_cursor >= 0 && rel_cursor as usize <= shown_len;
-        let show_cursor = self.focused
-            && (self.focused_at.elapsed().as_millis() / 300).is_multiple_of(2)
-            && on_screen;
+        let show_cursor = caret && on_screen;
         let styled = |from: usize, to: usize| -> Text {
             match format {
                 Some(t) => t.slice(self.display + from, self.display + to),
                 None => Text::literal(
-                    displayed
-                        .chars()
-                        .skip(from)
-                        .take(to - from)
-                        .collect::<String>(),
+                    &displayed[byte_index(displayed, from)..byte_index(displayed, to)],
                 ),
             }
         };
         let start = if self.centered {
-            self.text_start_x(atlas.font.width_text(&Text::literal(displayed.as_str())))
+            self.text_start_x(atlas.font.width_text(&Text::literal(displayed)))
         } else {
             self.text_x()
         };
@@ -1979,7 +2159,7 @@ impl EditBox {
             let hx = tx
                 + atlas
                     .font
-                    .width(&displayed.chars().take(rel_highlight).collect::<String>());
+                    .width(&displayed[..byte_index(displayed, rel_highlight)]);
             // textHighlight between the cursor and the anchor, clipped at the right edge.
             let right = self.x + self.width;
             let (x0, x1) = (cursor_x.min(right), (hx - 1.0).min(right));
@@ -2003,848 +2183,19 @@ impl EditBox {
     }
     /// Character index under GUI x (mouse click).
     pub fn index_at(&self, atlas: &HudAtlas, x: f32) -> usize {
-        let rest: String = self.value.chars().skip(self.display).collect();
-        self.display + atlas.font.fit(&rest, (x - self.text_x()).max(0.0))
+        let rest = &self.value[byte_index(&self.value, self.display)..];
+        self.display + atlas.font.fit(rest, (x - self.text_x()).max(0.0))
     }
     /// GUI x of a character index (EditBox.getScreenX).
     pub fn screen_x(&self, atlas: &HudAtlas, index: usize) -> f32 {
         if index > char_len(&self.value) {
             return self.x;
         }
-        let shown: String = self
-            .value
-            .chars()
-            .skip(self.display)
-            .take(index.saturating_sub(self.display))
-            .collect();
-        self.text_x() + atlas.font.width(&shown)
+        let start = byte_index(&self.value, self.display);
+        let end = byte_index(&self.value, index.max(self.display));
+        self.text_x() + atlas.font.width(&self.value[start..end])
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn notes_after_a_sprites_metadata_keep_its_nine_slice() {
-        // Gson stops reading after the first value, so vanilla keeps this nine slice
-        // (CozyUI+'s highlighted button, #3046).
-        let root = std::env::temp_dir().join(format!("horizon-ui-meta-{}", std::process::id()));
-        let widget = root.join("assets/minecraft/textures/gui/sprites/widget");
-        std::fs::create_dir_all(&widget).unwrap();
-        std::fs::write(
-            widget.join("button_highlighted.png.mcmeta"),
-            "{\"gui\": {\"scaling\": {\"type\": \"nine_slice\", \"width\": 80, \"height\": 20,\n\
-             \"border\": {\"left\": 34, \"top\": 8, \"right\": 34, \"bottom\": 8}}}}\n\n// 0  10\n// 1  8\n",
-        )
-        .unwrap();
-        let metadata = read_metadata(&root);
-        std::fs::remove_dir_all(&root).unwrap();
-        let slice = metadata.0["gui/sprites/widget/button_highlighted"];
-        assert_eq!(
-            (slice.width, slice.height, slice.border),
-            (80, 20, [34, 8, 34, 8])
-        );
-    }
-
-    /// The quads' destination rectangles and their UVs.
-    fn quads(batch: &HudBatch) -> Vec<([f32; 4], [f32; 4])> {
-        batch
-            .vertices
-            .chunks(6)
-            .map(|q| {
-                let (a, c) = (q[0], q[2]);
-                (
-                    [a.pos[0], a.pos[1], c.pos[0], c.pos[1]],
-                    [a.uv[0], a.uv[1], c.uv[0], c.uv[1]],
-                )
-            })
-            .collect()
-    }
-    /// Destination and UV rectangles equal to within f32 rounding.
-    fn assert_quad(actual: ([f32; 4], [f32; 4]), expected: ([f32; 4], [f32; 4])) {
-        let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-5);
-        assert!(
-            close(actual.0, expected.0) && close(actual.1, expected.1),
-            "{actual:?} != {expected:?}"
-        );
-    }
-    /// A sprite filling the atlas, `w x h` texels as a 32x pack draws it.
-    fn sprite(w: u32, h: u32) -> Rect {
-        Rect {
-            u0: 0.0,
-            v0: 0.0,
-            u1: 1.0,
-            v1: 1.0,
-            w,
-            h,
-        }
-    }
-    fn faithful(json: &str) -> NineSlice {
-        parse_nine_slice(&serde_json::from_str(json).unwrap()).unwrap()
-    }
-    #[test]
-    fn centered_label_matches_vanilla_integer_center() {
-        // Even box, odd text: (w - width) / 2 floors one pixel left of w/2 - width/2.
-        assert_eq!(centered_left(0.0, 200.0, 9.0), 96.0);
-        assert_eq!(centered_left(0.0, 200.0, 8.0), 96.0);
-        assert_eq!(centered_left(10.0, 196.0, 9.0), 104.0);
-        assert_eq!(centered_left(2.0, 196.0, 7.0), 97.0);
-    }
-    /// `defaultScrollingHelper`: one period every `max(overflow * 0.5, 3)`
-    /// seconds, a full sine: the label starts with its end showing, shows its
-    /// start half a period later, and never slides past either end.
-    #[test]
-    fn an_overflowing_label_slides_from_its_end_to_its_start_and_back() {
-        let overflow = 40.0;
-        // max(40 * 0.5, 3) = 20 s.
-        assert!((scroll_offset(overflow, 0) - 40.0).abs() < 1.0e-9);
-        assert!(scroll_offset(overflow, 10_000).abs() < 1.0e-9);
-        assert!((scroll_offset(overflow, 20_000) - 40.0).abs() < 1.0e-9);
-        // A label one pixel too wide waits the floor of three seconds.
-        assert!(scroll_offset(1.0, 1_500).abs() < 1.0e-9);
-        assert!((scroll_offset(1.0, 0) - 1.0).abs() < 1.0e-9);
-        for ms in 0..40_000 {
-            let offset = scroll_offset(overflow, ms);
-            assert!((0.0..=40.0).contains(&offset), "{ms} ms: {offset}");
-        }
-    }
-
-    fn atlas() -> HudAtlas {
-        HudAtlas::build(std::path::Path::new("/nonexistent/horizon-test-assets")).unwrap()
-    }
-
-    /// `defaultScrollingHelper` draws an overflowing label from `left` less the
-    /// integer part of the slide, so it shows its end first and its start half
-    /// a period later, and it moves a whole pixel at a time.
-    #[test]
-    fn an_overflowing_label_is_drawn_left_less_the_integer_slide() {
-        // max(40 * 0.5, 3) = 20 s: at 0 s the whole overflow is slid, at 10 s none.
-        assert_eq!(scrolled_left(10.0, 40.0, 0), -30.0);
-        assert_eq!(scrolled_left(10.0, 40.0, 10_000), 10.0);
-        // A fractional slide is cut, not rounded.
-        let offset = scroll_offset(40.0, 1_000) as i32 as f32;
-        assert!(offset > 0.0);
-        assert_eq!(scrolled_left(10.0, 40.0, 1_000), 10.0 - offset);
-    }
-
-    /// A controller reaches an icon button only through its target, and can't press a disabled one.
-    #[test]
-    fn an_active_icon_button_is_a_focus_target_and_a_disabled_one_is_not() {
-        let atlas = atlas();
-        let mut batch = HudBatch::new([640, 480]);
-        // Whatever this thread drew before is the last frame's, then gone.
-        crate::widgets::end_frame(u64::MAX - 1);
-        button(
-            &mut batch,
-            &atlas,
-            10.0,
-            20.0,
-            20.0,
-            20.0,
-            &Text::empty(),
-            true,
-            false,
-        );
-        button(
-            &mut batch,
-            &atlas,
-            40.0,
-            20.0,
-            20.0,
-            20.0,
-            &Text::empty(),
-            false,
-            false,
-        );
-        crate::widgets::end_frame(u64::MAX);
-        let targets: Vec<[f32; 4]> = crate::widgets::last_targets()
-            .iter()
-            .map(|t| t.rect)
-            .collect();
-        assert_eq!(targets, [[10.0, 20.0, 20.0, 20.0]]);
-    }
-
-    #[test]
-    fn a_glyph_leaves_a_label_that_fits_centred() {
-        let atlas = atlas();
-        crate::widgets::set_action_glyphs(true);
-        let label = Text::literal("Done");
-        let mut plain = HudBatch::new([640, 480]);
-        button(
-            &mut plain, &atlas, 10.0, 20.0, 150.0, 20.0, &label, true, false,
-        );
-        let mut declared = HudBatch::new([640, 480]);
-        action_button(
-            &mut declared,
-            &atlas,
-            crate::widgets::Action::Done,
-            10.0,
-            20.0,
-            150.0,
-            20.0,
-            &label,
-            true,
-            false,
-        );
-        assert_eq!(quads(&plain), quads(&declared));
-    }
-
-    #[test]
-    fn a_label_wider_than_its_widget_stays_inside_it() {
-        let atlas = atlas();
-        let label = Text::literal("Graphics API: Prefer Vulkan (Experimental)");
-        assert!(atlas.font.width_text(&label.resolved()) > 96.0);
-        let mut batch = HudBatch::new([640, 480]);
-        scrolling_text_at(
-            &mut batch,
-            &atlas,
-            &label,
-            10.0,
-            106.0,
-            20.0,
-            40.0,
-            26.0,
-            0,
-            u32::MAX,
-        );
-        assert!(!batch.vertices.is_empty());
-        for v in &batch.vertices {
-            assert!(
-                (10.0..=106.0).contains(&v.pos[0]) && (20.0..=40.0).contains(&v.pos[1]),
-                "{:?} outside the widget",
-                v.pos
-            );
-        }
-        // A label that fits is centred and not cut: every glyph is drawn.
-        let mut batch = HudBatch::new([640, 480]);
-        let short = Text::literal("Done");
-        scrolling_text_at(
-            &mut batch,
-            &atlas,
-            &short,
-            10.0,
-            106.0,
-            20.0,
-            40.0,
-            26.0,
-            0,
-            u32::MAX,
-        );
-        let width = atlas.font.width_text(&short.resolved());
-        let left = centered_left(10.0, 96.0, width);
-        let lo = batch
-            .vertices
-            .iter()
-            .map(|v| v.pos[0])
-            .fold(f32::INFINITY, f32::min);
-        let hi = batch
-            .vertices
-            .iter()
-            .map(|v| v.pos[0])
-            .fold(f32::NEG_INFINITY, f32::max);
-        assert!(
-            (lo - left).abs() < 0.001,
-            "centred at {left}, drawn from {lo}"
-        );
-        assert!(
-            hi - lo >= width - 0.001,
-            "the whole label is drawn: {lo}..{hi}, {width} wide"
-        );
-    }
-
-    /// `MenuTabButton.renderLabel` on a 24 px tab: centred on the tab, its
-    /// text top at `(0 + 24 - 9) / 2 + 1 = 8` when selected and at
-    /// `(3 + 24 - 9) / 2 + 1 = 10` when not; white on an active tab, selected
-    /// or not, `0xA0A0A0` on an inactive one (`WithInactiveMessage`). The
-    /// Statistics tabs drew every label at 8 and an active unselected one gray.
-    #[test]
-    fn a_tab_label_sits_lower_on_an_unselected_tab_and_is_gray_only_when_inactive() {
-        let atlas = atlas();
-        let label = Text::literal("Items");
-        let half = (atlas.font.width_text(&label.resolved()) / 2.0).floor();
-        // A 124 px tab at x = 100: `(left + right) / 2 = (101 + 223) / 2 = 162`.
-        let left = 162.0 - half;
-        for (selected, active, y, color) in [
-            (true, true, 8.0, u32::MAX),
-            (false, true, 10.0, u32::MAX),
-            (false, false, 10.0, 0xFFA0_A0A0),
-        ] {
-            let mut tab = HudBatch::new([640, 480]);
-            menu_tab_label(
-                &mut tab,
-                &atlas,
-                &label,
-                (100.0, 0.0, 124.0, 24.0),
-                selected,
-                active,
-                0,
-            );
-            let mut want = HudBatch::new([640, 480]);
-            want.text_styled(&atlas, &label.resolved(), left, y, color, true);
-            let glyphs = |b: &HudBatch| -> Vec<([u32; 2], u32)> {
-                b.vertices
-                    .iter()
-                    .filter(|v| v.text == 1)
-                    .map(|v| ([v.pos[0].to_bits(), v.pos[1].to_bits()], v.color))
-                    .collect()
-            };
-            assert!(!glyphs(&want).is_empty());
-            assert_eq!(
-                glyphs(&tab),
-                glyphs(&want),
-                "selected {selected}, active {active}"
-            );
-        }
-    }
-
-    /// `AbstractSliderButton.getSprite`/`getHandleSprite`: a focused slider
-    /// whose value can't change lights its track, a hovered one or one whose
-    /// value can change (Tab or Enter, or the mouse's drag) lights its handle.
-    #[test]
-    fn slider_sprites_follow_focus_and_the_drag() {
-        // Hovered, at rest: plain track, lit handle.
-        let (track, handle) = slider_sprites(true, true, false);
-        assert_eq!(track, "gui/sprites/widget/slider");
-        assert_eq!(handle, "gui/sprites/widget/slider_handle_highlighted");
-        // Dragged: still a plain track, lit handle.
-        let (track, handle) = slider_sprites(true, true, true);
-        assert_eq!(track, "gui/sprites/widget/slider");
-        assert_eq!(handle, "gui/sprites/widget/slider_handle_highlighted");
-        // Focused with the arrow keys: the value can't change, the track lights.
-        let (track, handle) = slider_sprites_ext(false, true, true, false, false);
-        assert_eq!(track, "gui/sprites/widget/slider_highlighted");
-        assert_eq!(handle, "gui/sprites/widget/slider_handle");
-        // Focused with Tab, or Enter pressed on it: the value can change, the handle lights.
-        let (track, handle) = slider_sprites_ext(false, true, true, true, false);
-        assert_eq!(track, "gui/sprites/widget/slider");
-        assert_eq!(handle, "gui/sprites/widget/slider_handle_highlighted");
-        // Focused while the mouse drags: the track stays plain.
-        let (track, _) = slider_sprites_ext(true, true, true, false, true);
-        assert_eq!(track, "gui/sprites/widget/slider");
-        // Not hovered, not dragged: nothing is lit.
-        let (track, handle) = slider_sprites(false, true, false);
-        assert_eq!(track, "gui/sprites/widget/slider");
-        assert_eq!(handle, "gui/sprites/widget/slider_handle");
-        // An inactive slider highlights neither, even when focused.
-        let (track, handle) = slider_sprites_ext(true, false, true, true, true);
-        assert_eq!(track, "gui/sprites/widget/slider");
-        assert_eq!(handle, "gui/sprites/widget/slider_handle");
-    }
-    #[test]
-    fn separator_tiles_sample_both_rows_and_clip_the_last_column() {
-        let mut batch = HudBatch::new([640, 480]);
-        tile(
-            &mut batch,
-            sprite(32, 2),
-            [32.0, 2.0],
-            [0.0, 0.0, 32.0, 2.0],
-            [0.0, 5.0, 40.0, 2.0],
-            u32::MAX,
-        );
-        let q = quads(&batch);
-        assert_eq!(q.len(), 2);
-        assert_quad(q[0], ([0.0, 5.0, 32.0, 7.0], [0.0, 0.0, 1.0, 1.0]));
-        assert_quad(q[1], ([32.0, 5.0, 40.0, 7.0], [0.0, 0.0, 0.25, 1.0]));
-    }
-    #[test]
-    fn a_border_that_leaves_no_centre_slice_is_no_metadata() {
-        // NineSlice.validate rejects 12 + 12 >= 20, so the sprite has none.
-        let json = serde_json::json!({"gui": {"scaling": {
-            "type": "nine_slice", "width": 20, "height": 20, "border": 12}}});
-        assert!(parse_nine_slice(&json).is_none());
-        // 9 + 9 < 20 still leaves a centre slice.
-        let json = serde_json::json!({"gui": {"scaling": {
-            "type": "nine_slice", "width": 20, "height": 20, "border": 9}}});
-        assert_eq!(parse_nine_slice(&json).unwrap().border, [9; 4]);
-    }
-    #[test]
-    fn a_high_resolution_button_slices_in_its_gui_units() {
-        // Faithful 32x's widget/button: 400x40 texels, gui.scaling 200x20.
-        let n = faithful(
-            r#"{"gui":{"scaling":{"type":"nine_slice","width":200,"height":20,
-                "border":{"left":20,"top":4,"right":20,"bottom":4}}}}"#,
-        );
-        let mut batch = HudBatch::new([640, 480]);
-        draw_nine_slice(
-            &mut batch,
-            sprite(400, 40),
-            n,
-            [10.0, 5.0, 150.0, 20.0],
-            u32::MAX,
-        );
-        let q = quads(&batch);
-        // Full height: left border, the centre tiled, right border
-        // (blitNineSlicedSprite's height == nineSlice.height case).
-        assert_quad(q[0], ([10.0, 5.0, 30.0, 25.0], [0.0, 0.0, 0.1, 1.0]));
-        assert_quad(q[1], ([30.0, 5.0, 140.0, 25.0], [0.1, 0.0, 0.65, 1.0]));
-        assert_quad(q[2], ([140.0, 5.0, 160.0, 25.0], [0.9, 0.0, 1.0, 1.0]));
-        assert_eq!(q.len(), 3);
-    }
-    #[test]
-    fn nine_slice_corners_and_a_stretched_centre() {
-        // Faithful 32x's tooltip/frame: 200x200 texels, 100x100, border 12, stretched.
-        let n = faithful(
-            r#"{"gui":{"scaling":{"type":"nine_slice","width":100,"height":100,"border":12,"stretch_inner":true}}}"#,
-        );
-        let mut batch = HudBatch::new([640, 480]);
-        draw_nine_slice(
-            &mut batch,
-            sprite(200, 200),
-            n,
-            [0.0, 0.0, 300.0, 40.0],
-            u32::MAX,
-        );
-        let q = quads(&batch);
-        assert_eq!(q.len(), 9);
-        // Top left corner: 12 GUI pixels, 12/100 of the sprite.
-        assert_quad(q[0], ([0.0, 0.0, 12.0, 12.0], [0.0, 0.0, 0.12, 0.12]));
-        // The centre is one stretched quad (blitNineSliceInnerSegment, stretch_inner).
-        assert_quad(q[7], ([12.0, 12.0, 288.0, 28.0], [0.12, 0.12, 0.88, 0.88]));
-        // Bottom right corner.
-        assert_quad(q[5], ([288.0, 28.0, 300.0, 40.0], [0.88, 0.88, 1.0, 1.0]));
-    }
-    #[test]
-    fn a_sprite_drawn_at_its_own_size_is_one_quad() {
-        let n = NineSlice {
-            width: 50,
-            height: 50,
-            border: [10; 4],
-            stretch_inner: false,
-        };
-        let mut batch = HudBatch::new([640, 480]);
-        draw_nine_slice(
-            &mut batch,
-            sprite(100, 100),
-            n,
-            [4.0, 4.0, 50.0, 50.0],
-            u32::MAX,
-        );
-        let q = quads(&batch);
-        assert_eq!(q.len(), 1);
-        assert_quad(q[0], ([4.0, 4.0, 54.0, 54.0], [0.0, 0.0, 1.0, 1.0]));
-    }
-    #[test]
-    fn blit_sprite_nine_slices_a_sprite_whose_metadata_says_so() {
-        // Vanilla's tooltip/frame: 100x100, border 10, stretched centre.
-        let n = faithful(
-            r#"{"gui":{"scaling":{"type":"nine_slice","width":100,"height":100,"border":10,"stretch_inner":true}}}"#,
-        );
-        let mut batch = HudBatch::new([640, 480]);
-        draw_sprite(
-            &mut batch,
-            sprite(100, 100),
-            Some(n),
-            [10.0, 10.0, 160.0, 26.0],
-            u32::MAX,
-        );
-        let q = quads(&batch);
-        assert_eq!(q.len(), 9);
-        // The corners keep their 10 pixels instead of stretching with the box.
-        assert_quad(q[0], ([10.0, 10.0, 20.0, 20.0], [0.0, 0.0, 0.1, 0.1]));
-        assert_quad(q[5], ([160.0, 26.0, 170.0, 36.0], [0.9, 0.9, 1.0, 1.0]));
-    }
-    #[test]
-    fn blit_sprite_stretches_a_sprite_without_metadata() {
-        let mut batch = HudBatch::new([640, 480]);
-        draw_sprite(
-            &mut batch,
-            sprite(9, 9),
-            None,
-            [0.0, 0.0, 27.0, 18.0],
-            u32::MAX,
-        );
-        let q = quads(&batch);
-        assert_eq!(q.len(), 1);
-        assert_quad(q[0], ([0.0, 0.0, 27.0, 18.0], [0.0, 0.0, 1.0, 1.0]));
-    }
-    #[test]
-    fn borders_shrink_to_half_the_drawn_size() {
-        let n = NineSlice {
-            width: 20,
-            height: 20,
-            border: [8; 4],
-            stretch_inner: true,
-        };
-        let mut batch = HudBatch::new([640, 480]);
-        // 9 wide: borders of floor(9 / 2) = 4, as vanilla's integer division.
-        draw_nine_slice(
-            &mut batch,
-            sprite(20, 20),
-            n,
-            [0.0, 0.0, 9.0, 30.0],
-            u32::MAX,
-        );
-        let q = quads(&batch);
-        assert_quad(q[0], ([0.0, 0.0, 4.0, 8.0], [0.0, 0.0, 0.2, 0.4]));
-        assert_quad(q[2], ([5.0, 0.0, 9.0, 8.0], [0.8, 0.0, 1.0, 0.4]));
-    }
-    #[test]
-    fn append_fields_highlight_the_whole_value_and_blink_their_cursor() {
-        use crate::hud::Blend;
-        let atlas = HudAtlas::build(Path::new("/nonexistent/horizon-test-assets")).unwrap();
-        let end = 10.0 + HudBatch::text_width(&atlas, "abc") + 1.0;
-        let span = |b: &HudBatch, r: &std::ops::Range<u32>| {
-            let v = &b.vertices[r.start as usize..r.end as usize];
-            let xs = v.iter().map(|v| v.pos[0]);
-            let ys = v.iter().map(|v| v.pos[1]);
-            (
-                xs.clone().fold(f32::MAX, f32::min),
-                xs.fold(f32::MIN, f32::max),
-                ys.clone().fold(f32::MAX, f32::min),
-                ys.fold(f32::MIN, f32::max),
-            )
-        };
-        // Select All in the creative search: inverted white, then blue added,
-        // from one pixel before the text to the cursor, 11 high.
-        let mut b = HudBatch::new([854, 480]);
-        append_field(
-            &mut b,
-            &atlas,
-            "abc",
-            (10.0, 20.0, 80.0),
-            (u32::MAX, true),
-            50,
-            true,
-            true,
-            0,
-        );
-        let blends: Vec<_> = b.blends.iter().map(|(_, blend)| *blend).collect();
-        assert_eq!(blends, vec![Blend::Invert, Blend::Additive]);
-        for (r, _) in &b.blends {
-            assert_eq!(span(&b, r), (9.0, end, 19.0, 30.0));
-        }
-        // The anvil keeps its text colour; 300 ms later the cursor is hidden.
-        let mut b = HudBatch::new([854, 480]);
-        append_field(
-            &mut b,
-            &atlas,
-            "abc",
-            (10.0, 20.0, 103.0),
-            (u32::MAX, true),
-            50,
-            true,
-            false,
-            300,
-        );
-        let blends: Vec<_> = b.blends.iter().map(|(_, blend)| *blend).collect();
-        assert_eq!(blends, vec![Blend::Additive]);
-        let quads = |ms| {
-            let mut b = HudBatch::new([854, 480]);
-            append_field(
-                &mut b,
-                &atlas,
-                "abc",
-                (10.0, 20.0, 103.0),
-                (0, true),
-                50,
-                false,
-                false,
-                ms,
-            );
-            b.vertices.len()
-        };
-        assert!(quads(300) < quads(600));
-        // A full field shows a bar on its last pixel instead of an underscore.
-        let mut b = HudBatch::new([854, 480]);
-        append_field(
-            &mut b,
-            &atlas,
-            "abc",
-            (10.0, 20.0, 80.0),
-            (u32::MAX, true),
-            3,
-            false,
-            true,
-            0,
-        );
-        let bar = b.vertices.len() as u32 - 6..b.vertices.len() as u32;
-        assert_eq!(span(&b, &bar), (end - 1.0, end, 19.0, 30.0));
-    }
-    #[test]
-    fn held_scrollbars_follow_the_pointer_and_stop_at_the_ends() {
-        // A 100-pixel list holding 400: the thumb is 25 -> 32 high, so a
-        // pixel of drag scrolls 300 / 68 pixels (AbstractScrollArea.mouseDragged).
-        let (top, bottom, content) = (0.0, 100.0, 400.0);
-        let mut s = Scroll::default();
-        assert!(!s.press((50.0, 10.0), 100.0, top, bottom, content));
-        assert!(s.press((103.0, 10.0), 100.0, top, bottom, content));
-        s.drag(20.0, top, bottom, content);
-        assert!((s.amount - 10.0 * 300.0 / 68.0).abs() < 1e-3);
-        s.drag(150.0, top, bottom, content);
-        assert_eq!(s.amount, 300.0);
-        s.drag(-5.0, top, bottom, content);
-        assert_eq!(s.amount, 0.0);
-        s.release();
-        s.drag(50.0, top, bottom, content);
-        assert_eq!(s.amount, 0.0);
-        // Nothing to scroll: the column doesn't take the press.
-        assert!(!s.press((103.0, 10.0), 100.0, top, bottom, 90.0));
-        s.wheel(-2.0, 18.0, top, bottom, content);
-        assert_eq!(s.amount, 36.0);
-    }
-    #[test]
-    fn edit_box_clicks_place_the_cursor_and_select() {
-        let atlas = HudAtlas::build(Path::new("/nonexistent/horizon-test-assets")).unwrap();
-        let mut e = EditBox::new(10.0, 0.0, 200.0, 20.0);
-        e.set_value("hello world");
-        let at = |e: &EditBox, s: &str| e.text_x() + atlas.font.width(s);
-        // findClickedPositionInText: the characters left of the pointer.
-        e.click(&atlas, at(&e, "hello "), false, false);
-        assert_eq!((e.cursor, e.highlight), (6, 6));
-        // Shift extends the selection from the anchor.
-        e.click(&atlas, at(&e, "hello wor"), true, false);
-        assert_eq!(e.selected_text(), "wor");
-        // selectWord: the word and the spaces after it.
-        e.click(&atlas, at(&e, "he"), false, true);
-        assert_eq!(e.selected_text(), "hello ");
-        // onDrag from a click: left of the text is its start.
-        e.click(&atlas, at(&e, "hello "), false, false);
-        e.drag_to(&atlas, e.text_x() - 5.0);
-        assert_eq!((e.cursor, e.highlight), (0, 6));
-    }
-    #[test]
-    fn edit_box_editing() {
-        let mut e = EditBox::new(0.0, 0.0, 100.0, 20.0);
-        e.max_length = 10;
-        e.insert_text("hello world");
-        assert_eq!(e.value, "hello worl");
-        e.set_cursor(5, false);
-        assert_eq!(e.word_position(-1), 0);
-        assert_eq!(e.word_position(1), 6);
-        e.delete_chars(-2);
-        assert_eq!(e.value, "hel worl");
-        e.set_cursor(0, false);
-        e.set_cursor(3, true);
-        assert_eq!(e.selected_text(), "hel");
-        e.insert_text("é§x");
-        assert_eq!(e.value, "éx worl");
-        assert_eq!(e.cursor, 2);
-    }
-    #[test]
-    fn word_position_steps_over_a_word_and_its_spaces() {
-        assert_eq!(word_position("hello world", -1, 11), 6);
-        assert_eq!(word_position("hello world", -1, 6), 0);
-        assert_eq!(word_position("hello   world", -1, 13), 8);
-        assert_eq!(word_position("hello   world", 1, 5), 8);
-        // From inside a word: back to its start, forward past it and its spaces.
-        assert_eq!(word_position("hello world", -1, 8), 6);
-        assert_eq!(word_position("hello world", 1, 2), 6);
-        // The ends, and a position past the end.
-        assert_eq!(word_position("hello", -1, 0), 0);
-        assert_eq!(word_position("hello", 1, 5), 5);
-        assert_eq!(word_position("hi", -1, 99), 0);
-        assert_eq!(word_position("hi", 1, 99), 2);
-    }
-    #[test]
-    fn multiline_words_split_at_any_whitespace() {
-        // Ctrl+Backspace at the end of `one\ntwo` deletes `two` only.
-        assert_eq!(multiline_word_position("one\ntwo", -1, 7), 4);
-        // From the end the search starts at the last character, as vanilla's does.
-        assert_eq!(multiline_word_position("one\n", -1, 4), 0);
-        assert_eq!(multiline_word_position("a b", -1, 3), 0);
-        assert_eq!(multiline_word_position("one\n\ntwo", 1, 0), 5);
-        assert_eq!(multiline_word_position("one\u{a0}two", 1, 0), 7);
-        assert_eq!(multiline_word_position("", -1, 0), 0);
-    }
-    #[test]
-    fn delete_words_removes_the_word_before_the_end() {
-        let mut v = "stone bricks".to_string();
-        assert!(delete_words(&mut v, -1));
-        assert_eq!(v, "stone ");
-        assert!(delete_words(&mut v, -1));
-        assert_eq!(v, "");
-        assert!(!delete_words(&mut v, -1));
-        // Characters, not bytes.
-        let mut v = "a é§x".to_string();
-        assert!(delete_words(&mut v, -1));
-        assert_eq!(v, "a ");
-        // Nothing after the end to delete.
-        let mut v = "stone".to_string();
-        assert!(!delete_words(&mut v, 1));
-        assert_eq!(v, "stone");
-    }
-    #[test]
-    fn a_keyboard_focused_tooltip_uses_vanillas_widget_edges() {
-        let screen = (320, 240);
-        assert_eq!(
-            focused_tooltip_position(screen, [7, 160, 98, 20], (170, 40)),
-            (10, 184)
-        );
-        // Exact fit below; one pixel taller goes above.
-        assert_eq!(
-            focused_tooltip_position(screen, [7, 160, 98, 20], (170, 53)),
-            (10, 184)
-        );
-        assert_eq!(
-            focused_tooltip_position(screen, [7, 160, 98, 20], (170, 54)),
-            (10, 102)
-        );
-        // Right overflow aligns against the widget's right edge, not the screen's.
-        assert_eq!(
-            focused_tooltip_position(screen, [250, 100, 60, 20], (170, 40)),
-            (137, 124)
-        );
-        assert_eq!(
-            focused_tooltip_position((120, 240), [7, 160, 98, 20], (170, 40)),
-            (4, 184)
-        );
-    }
-
-    #[test]
-    fn a_pad_focused_tooltip_hangs_from_its_widgets_bottom_left() {
-        let screen = (427.0, 240.0);
-        let widget = [100.0, 100.0, 150.0, 20.0];
-        // Frame at 100, 121: lines 4 further in.
-        assert_eq!(
-            tooltip_under_position(screen, widget, (80.0, 10.0)),
-            (104.0, 125.0)
-        );
-        // The screen's right edge moves it left, its bottom puts it over the widget.
-        assert_eq!(
-            tooltip_under_position(screen, [400.0, 100.0, 20.0, 20.0], (80.0, 10.0)),
-            (343.0, 125.0)
-        );
-        assert_eq!(
-            tooltip_under_position(screen, [100.0, 215.0, 150.0, 20.0], (80.0, 10.0)),
-            (104.0, 200.0)
-        );
-    }
-    /// `MenuTooltipPositioner.positionTooltip`: the pointer's 12 px offset,
-    /// the 5 px screen margin, and the 3 to 5 px the tooltip keeps from the
-    /// widget's top or bottom edge.
-    #[test]
-    fn a_menu_tooltip_stays_by_its_widget() {
-        let screen = (427, 240);
-        let widget = [100, 100, 150, 20];
-        let size = (80, 10);
-        // Pointer at the widget's top edge: the tooltip drops 3 px to 103,
-        // then `getOffset` adds round(lerp(3 / 20, 17, 5)) = round(15.2) = 15.
-        assert_eq!(
-            menu_tooltip_position(screen, (100, 100), widget, size),
-            (112, 118)
-        );
-        // Near the right edge its left side mirrors to the pointer's left.
-        assert_eq!(
-            menu_tooltip_position(screen, (400, 100), widget, size),
-            (308, 118)
-        );
-        // Halfway down the offset follows the pointer: 113 + round(9.2).
-        assert_eq!(
-            menu_tooltip_position(screen, (100, 110), widget, size),
-            (112, 122)
-        );
-        // A whole widget height from the edge, the offset is 5.
-        assert_eq!(
-            menu_tooltip_position(screen, (100, 117), widget, size),
-            (112, 125)
-        );
-        // A widget too close to the bottom: the tooltip goes above it,
-        // 203 - (10 + 6) - round(lerp(17 / 20, 17, 5)) = 203 - 16 - 7.
-        assert_eq!(
-            menu_tooltip_position(screen, (100, 200), [100, 200, 150, 20], size),
-            (112, 180)
-        );
-    }
-
-    /// `EditBox.maxLength` counts Java `String.length()`: UTF-16 code units.
-    /// A pasted emoji takes two of them and is never split (vanilla's
-    /// `Character.isHighSurrogate` guard drops the half it would keep).
-    #[test]
-    fn an_edit_box_maximum_counts_utf16_units() {
-        assert_eq!(utf16_len("ab😀"), 4);
-        assert_eq!(utf16_prefix("ab😀", 3), "ab");
-        assert_eq!(utf16_prefix("ab😀", 4), "ab😀");
-        let mut edit = EditBox::new(0.0, 0.0, 200.0, 20.0);
-        edit.max_length = 3;
-        edit.insert_text("ab😀");
-        assert_eq!(edit.value, "ab", "three units: a, b and one of the emoji's");
-        edit.set_value("");
-        edit.max_length = 4;
-        edit.insert_text("ab😀");
-        assert_eq!(edit.value, "ab😀", "four units, both of the emoji's");
-        // The selection's own units give their room back: with "ab"
-        // selected there are two units left, enough for the emoji, not
-        // for the emoji and the x.
-        edit.set_cursor(0, false);
-        edit.set_cursor(2, true);
-        edit.insert_text("😀x");
-        assert_eq!(edit.value, "😀😀");
-    }
-
-    /// `EditBox.setInvertHighlightedTextColor`: a selection inverts its text
-    /// unless the box asks it not to (the anvil's rename box).
-    #[test]
-    fn a_selection_inverts_its_text_unless_the_box_says_not_to() {
-        let mut edit = EditBox::new(0.0, 0.0, 100.0, 20.0);
-        assert!(edit.invert_highlighted_text_color);
-        edit.invert_highlighted_text_color = false;
-        edit.set_value("name");
-        edit.set_cursor(0, false);
-        edit.set_cursor(4, true);
-        assert_eq!(edit.selected_text(), "name");
-        assert!(!edit.invert_highlighted_text_color);
-    }
-
-    /// `EditBox.setEditable(false)`: the box keeps the focus, the caret keys
-    /// and copy, but `charTyped`/paste/Backspace/Delete do nothing, and Cut
-    /// copies without taking the text out. A value and the caret still show,
-    /// in `textColorUneditable`.
-    #[test]
-    fn a_read_only_edit_box_keeps_the_caret_and_copy_but_refuses_editing() {
-        use crate::clipboard::{EditShortcut, MemoryClipboard};
-        let mut edit = EditBox::new(0.0, 0.0, 100.0, 20.0);
-        edit.set_value("name");
-        edit.editable = false;
-        let mut clipboard = MemoryClipboard("pasted".into());
-        // The caret keys still work.
-        assert!(edit.key(winit::keyboard::KeyCode::ArrowLeft, false, false));
-        assert_eq!(edit.cursor, 3);
-        assert!(edit.key(winit::keyboard::KeyCode::Home, false, false));
-        assert_eq!(edit.cursor, 0);
-        // Backspace and Delete are consumed but change nothing.
-        assert!(edit.key(winit::keyboard::KeyCode::Backspace, false, false));
-        assert!(edit.key(winit::keyboard::KeyCode::Delete, false, false));
-        assert_eq!(edit.value, "name");
-        // Typed text (and an IME commit) goes through insert_text: refused.
-        edit.insert_text("typed");
-        assert_eq!(edit.value, "name");
-        edit.delete_chars(-1);
-        assert_eq!(edit.value, "name");
-        // Paste changes nothing; Cut copies and keeps the text; Copy copies.
-        edit.set_cursor(0, false);
-        edit.set_cursor(4, true);
-        assert!(!edit.shortcut(EditShortcut::Paste, &mut clipboard));
-        assert_eq!(edit.value, "name");
-        assert!(!edit.shortcut(EditShortcut::Cut, &mut clipboard));
-        assert_eq!(edit.value, "name");
-        assert_eq!(clipboard.0, "name");
-        edit.set_cursor(0, false);
-        edit.set_cursor(4, true);
-        assert!(!edit.shortcut(EditShortcut::Copy, &mut clipboard));
-        assert_eq!(clipboard.0, "name");
-        // An editable box does all of it again. (Set the caret past the
-        // selection first: insertion replaces a selection.)
-        edit.editable = true;
-        edit.set_cursor(4, false);
-        edit.insert_text("x");
-        assert_eq!(edit.value, "namex");
-        assert!(edit.key(winit::keyboard::KeyCode::Backspace, false, false));
-        assert_eq!(edit.value, "name");
-    }
-
-    /// `EditBox.setCentered` (`BookSignScreen`'s title box): with the flag the
-    /// text starts `(width - text width) / 2` in, which is also where a click
-    /// maps; without it the text starts at the box's left edge.
-    #[test]
-    fn a_centred_box_starts_its_text_in_the_middle() {
-        let mut edit = EditBox::new(10.0, 0.0, 114.0, 9.0);
-        edit.bordered = false;
-        assert_eq!(edit.text_start_x(0.0), 10.0);
-        edit.centered = true;
-        assert_eq!(edit.text_start_x(0.0), 67.0);
-        assert_eq!(edit.text_start_x(18.0), 58.0);
-        // (114 - 5) / 2 = 54.5, rounded down.
-        assert_eq!(edit.text_start_x(5.0), 64.0);
-    }
-}
+mod tests;

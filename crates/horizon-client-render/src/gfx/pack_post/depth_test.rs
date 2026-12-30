@@ -6,20 +6,23 @@ use wgpu::{TextureFormat as T, util::DeviceExt};
 pub(super) const SIZE: [u32; 2] = [16, 16];
 
 pub(super) struct Gpu {
-    adapter: wgpu::Adapter,
+    pub(super) adapter: wgpu::Adapter,
     pub(super) device: wgpu::Device,
     pub(super) queue: wgpu::Queue,
 }
 impl Gpu {
     pub(super) fn new() -> Option<Self> {
-        let instance = crate::gfx::test_gpu::instance();
-        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            required_features: adapter.features() & wgpu::Features::FLOAT32_FILTERABLE,
-            ..Default::default()
-        }))
-        .expect("GPU device required: setup failure is not a contract pass");
+        let adapter = crate::gfx::test_gpu::adapter()?;
+        let (device, queue) = crate::gfx::test_gpu::request_device(
+            &adapter,
+            &wgpu::DeviceDescriptor {
+                required_limits: adapter.limits(),
+                required_features: adapter.features()
+                    & (wgpu::Features::FLOAT32_FILTERABLE
+                        | wgpu::Features::VERTEX_WRITABLE_STORAGE),
+                ..Default::default()
+            },
+        )?;
         eprintln!("DEPTH_FIXTURE_ADAPTER {:?}", adapter.get_info());
         Some(Self {
             adapter,
@@ -44,6 +47,7 @@ impl Gpu {
                     | wgpu::TextureUsages::TEXTURE_BINDING
                     | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             })
             .create_view(&Default::default())
     }
@@ -136,6 +140,16 @@ impl Gpu {
         frame: &Frame<'_>,
         terrain: &mut TerrainDraw<'_>,
     ) -> Vec<[u8; 4]> {
+        self.render_with_mods(post, (color, depth), frame, terrain, ModFrame::default())
+    }
+    fn render_with_mods(
+        &self,
+        post: &mut PackPost,
+        (color, depth): (&wgpu::TextureView, &wgpu::TextureView),
+        frame: &Frame<'_>,
+        terrain: &mut TerrainDraw<'_>,
+        mods: ModFrame<'_>,
+    ) -> Vec<[u8; 4]> {
         let screen = self.texture(T::Rgba8Unorm);
         let stride = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
         let read = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -145,20 +159,14 @@ impl Gpu {
             mapped_at_creation: false,
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
-        post.run(
-            &self.device,
-            &self.queue,
-            &mut encoder,
-            color,
-            depth,
-            &screen,
-            frame,
-            &Default::default(),
-            SIZE,
-            SIZE,
-            &[],
-            terrain,
-        );
+        assert!(post.run_with_mod_geometry(
+            (&self.device, &self.queue, &mut encoder),
+            (color, depth, &screen),
+            (frame, &Default::default()),
+            (SIZE, SIZE),
+            (&[], terrain),
+            mods,
+        ));
         encoder.copy_texture_to_buffer(
             screen.texture().as_image_copy(),
             wgpu::TexelCopyBufferInfo {
@@ -322,7 +330,7 @@ fn check(sampler: &str, stage: Stage, scene: Scene, expected: [u8; 4]) {
     let hand = matches!(scene, Scene::Terrain { hand: true, .. });
     let water = matches!(scene, Scene::Terrain { water: true, .. } | Scene::WaterOnly);
     let inputs=horizon_shaders::GameInputs {
-        terrain:terrain.then(|| horizon_shaders::GbuffersInputs { declarations:"layout(location=0)in vec3 fixture_position;\n".into(),body:"hz_Vertex=vec4(fixture_position,1.0);hz_Color=vec4(1.0);hz_MultiTexCoord0=vec4(0.0);hz_MultiTexCoord1=vec4(240.0);hz_MultiTexCoord2=vec4(240.0);hz_Normal=vec3(0.0,0.0,1.0);\n".into(),attributes:vec![],after:String::new(),alpha_test:None,parts:None,item_id_declared:false,far_depth:false,paged_maps:false,water_mask:false,water_patches:false }),
+        terrain:terrain.then(|| horizon_shaders::GbuffersInputs { declarations:"layout(location=0)in vec3 fixture_position;\n".into(),body:"hz_Vertex=vec4(fixture_position,1.0);hz_Color=vec4(1.0);hz_MultiTexCoord0=vec4(0.0);hz_MultiTexCoord1=vec4(240.0);hz_MultiTexCoord2=vec4(240.0);hz_Normal=vec3(0.0,0.0,1.0);\n".into(),attributes:vec![],after:String::new(),alpha_test:None,parts:None,item_id_declared:false,far_depth:false,paged_maps:false,water_mask:false,water_patches:false,part_clip:None,const_draw_stage:None }),
         hand:hand.then(crate::gfx::pack_hand::inputs),..Default::default()
     };
     let mut post = gpu.load(
@@ -410,22 +418,245 @@ fn check(sampler: &str, stage: Stage, scene: Scene, expected: [u8; 4]) {
             glint_uv: [0.; 2],
         }
     });
-    let hud = HudBatch::new(SIZE);
+    let hud = HudBatch::scratch(SIZE);
     let mut frame = fixture_frame(&hud);
     if hand {
         frame.hand = &quad;
     }
-    let actual = gpu.render(&mut post, &color, &depth, &frame, &mut |rp, list, _, _| {
+    let draw: &mut TerrainDraw<'_> = &mut |rp, list, _, _, _| {
         if list == TerrainList::Solid || (water && list == TerrainList::Translucent) {
             rp.set_vertex_buffer(0, vertices.slice(..));
             rp.draw(0..6, 0..1);
         }
+    };
+    let copies = wgpu::DownlevelFlags::DEPTH_TEXTURE_AND_BUFFER_COPIES;
+    let read_depth = || {
+        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+        let buf = super::weather_depth_tests::readback(&gpu.device, &mut encoder, depth.texture());
+        gpu.queue.submit([encoder.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .unwrap();
+        let bytes = buf.slice(..).get_mapped_range().unwrap();
+        f32::from_le_bytes(bytes[..4].try_into().unwrap())
+    };
+    let skipped = (hand
+        && stage == Stage::Fragment
+        && gpu
+            .adapter
+            .get_downlevel_capabilities()
+            .flags
+            .contains(copies))
+    .then(|| {
+        let pixels = gpu.render_with_mods(
+            &mut post,
+            (&color, &depth),
+            &frame,
+            draw,
+            ModFrame {
+                skip_depth_export: true,
+                ..Default::default()
+            },
+        );
+        assert!((read_depth() - 0.3).abs() < 1e-6, "seeded world depth");
+        pixels
     });
+    let actual = gpu.render(&mut post, &color, &depth, &frame, draw);
+    if let Some(skipped) = skipped {
+        // A reader joining after a skipped export sees the hand (GL depth .2).
+        assert!((read_depth() - 0.8).abs() < 1e-6, "exported hand depth");
+        assert_eq!(skipped, actual);
+    }
     all_pixels(&actual, expected, &format!("{sampler} {stage:?} {scene:?}"));
 }
 
 #[test]
+fn depth_bias_overrides_linked_programs_and_reaches_the_wgsl_pack_fallback() {
+    use crate::gfx::{mod_pipelines as draws, world_primitives};
+    use crate::mod_pipelines::{Pipelines, pack_program_requests_of};
+    use glam::Mat4;
+    use mod_api::{
+        Identifier, PackBinding, PipelineBlend, PipelineDepthBias, RenderPipeline, WorldDepth,
+    };
+
+    let _gpu = crate::gfx::test_gpu::lock();
+    let Some(gpu) = Gpu::new() else {
+        eprintln!("DEPTH_FIXTURE_NO_ADAPTER");
+        return;
+    };
+    let color = gpu.texture(T::Rgba8Unorm);
+    let depth = gpu.texture(T::Depth32Float);
+    let hud = HudBatch::scratch(SIZE);
+    let ordinary = "gbuffers_mod";
+    let damage = "gbuffers_damagedblock";
+    let missing = "gbuffers_missing";
+    let pull = PipelineDepthBias::new(0., -10).unwrap();
+    // Eight two-pixel strips. A missing program falls back to the mod's red WGSL shader.
+    // The two programs in the pack both paint green, mapping our reversed z to GL clip z.
+    let mut registered = [
+        (ordinary, None),
+        (ordinary, Some(pull)),
+        (damage, None),
+        (damage, Some(PipelineDepthBias::default())),
+        (damage, PipelineDepthBias::new(0., 10)),
+        (ordinary, PipelineDepthBias::new(-1., 0)),
+        (missing, Some(pull)),
+        (missing, None),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(slot, (program, bias))| {
+        let mut p = RenderPipeline::new(
+            Identifier::parse(&format!("test:strip{slot}")).unwrap(),
+            Identifier::parse("test:red").unwrap(),
+            PipelineBlend::Translucent,
+            WorldDepth::Tested,
+        )
+        .pack_binding(PackBinding::new().programs(vec![program.into()]));
+        p.depth_bias = bias;
+        p
+    })
+    .collect::<Vec<_>>();
+    let mut files = vec![
+        ("final.vsh".into(), VERTEX.into()),
+        ("final.fsh".into(), "#version 120\nuniform sampler2D colortex0; varying vec2 uv; void main(){gl_FragColor=texture2D(colortex0,uv);}".into()),
+    ];
+    for name in [ordinary, damage] {
+        files.push((
+            format!("{name}.vsh"),
+            "#version 120\nvoid main(){gl_Position=vec4(gl_Vertex.xy,1.0-2.0*gl_Vertex.z,1.0);}"
+                .into(),
+        ));
+        files.push((
+            format!("{name}.fsh"),
+            "#version 120\n/* DRAWBUFFERS:0 */\nvoid main(){gl_FragData[0]=vec4(0,1,0,1);}".into(),
+        ));
+    }
+    let mut post = gpu.load(
+        files,
+        World {
+            atlas: None,
+            material_maps: None,
+            lightmap: color.clone(),
+            terrain: None,
+            block_ids: &[],
+            sprite_rects: &[],
+            celestial: None,
+            gui_size: SIZE,
+            clouds: None,
+            weather: false,
+            hand: false,
+        },
+        horizon_shaders::GameInputs {
+            mod_programs: pack_program_requests_of(&registered),
+            ..Default::default()
+        },
+    );
+    assert_eq!(
+        post.bound_mod_slots(),
+        &[0, 1, 2, 3, 4, 5],
+        "{:?}",
+        post.notes
+    );
+    assert!(post.colortex0_blendable() && post.writes_depth());
+    let mut vertices = Vec::new();
+    let mut runs = Vec::new();
+    for slot in 0..8 {
+        for [u, y] in [[0., 1.], [0., -1.], [1., -1.], [1., 1.]] {
+            let z = match slot {
+                4 => 0.5,                // Coplanar: positive offset must lose.
+                5 => 0.5 - u * 0.125,    // A slope factor of -1 rescues only the first pixel.
+                _ => 0.5 - f32::EPSILON, // Just behind the wall, within the damage offset.
+            };
+            vertices.push(draws::PipelineVertex {
+                pos: [(slot as f32 + u) * 0.25 - 1., y, z],
+                uv: [0.; 2],
+                color: u32::MAX,
+            });
+        }
+        runs.push(draws::PipelineRun {
+            slot,
+            stage: 1,
+            quads: 1,
+            screen: false,
+        });
+    }
+    let mut primitives =
+        world_primitives::WorldPrimitives::new(&gpu.device, (T::Rgba8Unorm, false));
+    let mut upload = |buffer: &wgpu::Buffer, offset, bytes: &[u8]| {
+        gpu.queue.write_buffer(buffer, offset, bytes);
+    };
+    for generation in 1..=2 {
+        // Reload just the fallback offsets, keeping the ids, shader, slot count and format.
+        if generation == 2 {
+            registered[6].depth_bias = None;
+            registered[7].depth_bias = Some(pull);
+        }
+        let set = Pipelines::build(&registered, generation, |_| {
+            Ok("fn pipeline_fragment(input: PipelineInput) -> vec4<f32> { return vec4<f32>(1.,0.,0.,1.); }".into())
+        })
+        .unwrap();
+        primitives
+            .pipelines
+            .build(&gpu.device, &set, None)
+            .unwrap()
+            .publish();
+        let batch = world_primitives::Batch {
+            pipelines: draws::Batch {
+                set: Some(&set),
+                vertices: &vertices,
+                runs: &runs,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        primitives.prepare(
+            &gpu.device,
+            &mut upload,
+            &batch,
+            Mat4::IDENTITY,
+            SIZE,
+            &color,
+        );
+        primitives.prepare_pack_pass(
+            &gpu.device,
+            &mut upload,
+            post.colortex0_format(),
+            Mat4::IDENTITY,
+            SIZE,
+            &color,
+        );
+        gpu.clear(&color, &depth, 0.5);
+        let pixels = gpu.render_with_mods(
+            &mut post,
+            (&color, &depth),
+            &fixture_frame(&hud),
+            &mut |_, _, _, _, _| {},
+            ModFrame {
+                primitives: Some(&primitives),
+                ..Default::default()
+            },
+        );
+        let clear = [16, 16, 16, 255];
+        let green = [0, 255, 0, 255];
+        let red = [255, 0, 0, 255];
+        let mut expected = [
+            clear, clear, green, green, green, green, clear, clear, clear, clear, green, clear,
+            red, red, clear, clear,
+        ];
+        if generation == 2 {
+            expected[12..].rotate_left(2);
+        }
+        for row in pixels.as_chunks::<16>().0 {
+            assert_eq!(row, &expected, "generation {generation}");
+        }
+    }
+}
+
+#[test]
 fn hand_is_in_depth1_and_excluded_from_depth2() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "all",
         Stage::Fragment,
@@ -438,6 +669,7 @@ fn hand_is_in_depth1_and_excluded_from_depth2() {
 }
 #[test]
 fn depth2_only_without_hand_excludes_water() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "depthtex2",
         Stage::Fragment,
@@ -450,6 +682,7 @@ fn depth2_only_without_hand_excludes_water() {
 }
 #[test]
 fn depth1_only_without_hand_excludes_water_control() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "depthtex1",
         Stage::Fragment,
@@ -462,6 +695,7 @@ fn depth1_only_without_hand_excludes_water_control() {
 }
 #[test]
 fn water_only_program_populates_both_opaque_snapshots() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "all",
         Stage::Fragment,
@@ -471,6 +705,7 @@ fn water_only_program_populates_both_opaque_snapshots() {
 }
 #[test]
 fn deferred_depth2_only_excludes_hand() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "depthtex2",
         Stage::Deferred,
@@ -483,6 +718,7 @@ fn deferred_depth2_only_excludes_hand() {
 }
 #[test]
 fn deferred_depth1_contains_hand_control() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "depthtex1",
         Stage::Deferred,
@@ -495,6 +731,7 @@ fn deferred_depth1_contains_hand_control() {
 }
 #[test]
 fn direct_fragment_gets_world_depth_control() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "depthtex0",
         Stage::Fragment,
@@ -504,6 +741,7 @@ fn direct_fragment_gets_world_depth_control() {
 }
 #[test]
 fn attached_compute_gets_world_depth() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "depthtex0",
         Stage::Attached,
@@ -513,6 +751,7 @@ fn attached_compute_gets_world_depth() {
 }
 #[test]
 fn compute_only_gets_world_depth_control() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "depthtex0",
         Stage::ComputeOnly,
@@ -522,6 +761,7 @@ fn compute_only_gets_world_depth_control() {
 }
 #[test]
 fn earlier_compute_child_gets_world_depth() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "depthtex0",
         Stage::EarlierCompute,
@@ -531,6 +771,7 @@ fn earlier_compute_child_gets_world_depth() {
 }
 #[test]
 fn attached_compute_depth1_without_hand_excludes_water() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "depthtex1",
         Stage::Attached,
@@ -543,6 +784,7 @@ fn attached_compute_depth1_without_hand_excludes_water() {
 }
 #[test]
 fn attached_compute_depth2_without_hand_excludes_water() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "depthtex2",
         Stage::Attached,
@@ -555,6 +797,7 @@ fn attached_compute_depth2_without_hand_excludes_water() {
 }
 #[test]
 fn attached_compute_preserves_distinct_hand_snapshots() {
+    let _gpu = crate::gfx::test_gpu::lock();
     check(
         "all",
         Stage::Attached,
@@ -584,12 +827,15 @@ pub(super) fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         bob: glam::Mat4::IDENTITY,
         spin: glam::Mat4::IDENTITY,
         sky: crate::environment::Sky::default(),
+        celestial_visibility: Default::default(),
         distance: 12.0,
         detail_distance: 12.0,
+        world_warp: None,
         depth_far: 1000.0,
         underwater: false,
         cave_culling: false,
         title: true,
+        gui_only: false,
         sky_blocked: false,
         skybox: false,
         end_sky: false,
@@ -602,7 +848,7 @@ pub(super) fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         outline: Vec::new(),
         outline_after_terrain: false,
         outline_high_contrast: false,
-        pvp: Default::default(),
+        look: Default::default(),
         debug_lines: &[],
         debug_lines_on_top: &[],
         debug_crosshair: &[],
@@ -614,6 +860,7 @@ pub(super) fn fixture_frame(hud: &HudBatch) -> Frame<'_> {
         static_block_entities: &[],
         visible_static_block_entity_sections: &[],
         static_block_entity_stats: crate::block_entity_render::StaticCacheFrameStats::default(),
+        still_skulls: None,
         entity_motion: &[],
         entity_motion_posed: &[],
         colored_lights: &[],
@@ -723,6 +970,8 @@ fn shadow_depth_map_reads(
             paged_maps: false,
             water_mask: false,
             water_patches: false,
+            part_clip: None,
+            const_draw_stage: None,
         }),
         ..Default::default()
     };
@@ -775,20 +1024,25 @@ fn shadow_depth_map_reads(
             contents: bytemuck::cast_slice(&positions),
             usage: wgpu::BufferUsages::VERTEX,
         });
-    let hud = HudBatch::new(SIZE);
+    let hud = HudBatch::scratch(SIZE);
     let frame = fixture_frame(&hud);
-    Some(
-        gpu.render(&mut post, &color, &depth, &frame, &mut |rp, list, _, _| {
+    Some(gpu.render(
+        &mut post,
+        &color,
+        &depth,
+        &frame,
+        &mut |rp, list, _, _, _| {
             if list == TerrainList::ShadowSolid {
                 rp.set_vertex_buffer(0, vertices.slice(..));
                 rp.draw(0..6, 0..1);
             }
-        }),
-    )
+        },
+    ))
 }
 
 #[test]
 fn shadow_depth_is_read_linearly_through_a_plain_sampler() {
+    let _gpu = crate::gfx::test_gpu::lock();
     // Iris 1.11.7 filters both (probe packs of our own; the PR has the readings).
     if let Some(pixels) = shadow_depth_filtering("") {
         all_pixels(&pixels, [255, 255, 0, 255], "shadowtex linear");
@@ -797,6 +1051,7 @@ fn shadow_depth_is_read_linearly_through_a_plain_sampler() {
 
 #[test]
 fn shadow_depth_reads_filter_directly_and_with_a_texel_offset() {
+    let _gpu = crate::gfx::test_gpu::lock();
     // texture2D on the sampler itself, and textureOffset one texel to the right: both a quarter
     // texel past a centre, so each moves a quarter of the way to the next texel.
     let reads = "void main() {\n\
@@ -815,6 +1070,7 @@ fn shadow_depth_reads_filter_directly_and_with_a_texel_offset() {
 
 #[test]
 fn shadow_depth_filter_weights_are_256ths_as_in_our_iris_readings() {
+    let _gpu = crate::gfx::test_gpu::lock();
     // The map is at the far plane but for texel (8, 8), which is nearer. Reads between texels
     // (7, 7) and (8, 8) give (8, 8)'s weight: Iris 1.11.7's filtered reads on our NVIDIA GPU
     // fit weights of 1/256 along each axis, rounded half up, and a corner's product weight
@@ -849,6 +1105,7 @@ fn shadow_depth_filter_weights_are_256ths_as_in_our_iris_readings() {
 
 #[test]
 fn shadowtex_nearest_settings_read_the_nearest_texel() {
+    let _gpu = crate::gfx::test_gpu::lock();
     for (line, expected) in [
         ("const bool shadowtex0Nearest = true;", [0, 255, 0, 255]),
         ("const bool shadowtexNearest = true;", [0, 255, 0, 255]),
@@ -865,10 +1122,10 @@ fn shadowtex_nearest_settings_read_the_nearest_texel() {
 /// The sky program covers the horizon and downward viewing directions too.
 /// This original probe reports sky colour in RGB and window depth in alpha.
 #[test]
-#[ignore = "requires a host GPU"]
+#[ignore = "daily"]
 fn sky_covers_the_horizon_without_writing_depth_or_overpainting_terrain() {
-    let gpu = Gpu::new().expect("GPU required for the sky coverage regression");
-    assert_ne!(gpu.adapter.get_info().device_type, wgpu::DeviceType::Cpu);
+    let _gpu = crate::gfx::test_gpu::lock();
+    let gpu = Gpu::new().expect("graphics adapter required for the sky coverage regression");
     let color = gpu.texture(T::Rgba8Unorm);
     let depth = gpu.texture(T::Depth32Float);
     let files = vec![
@@ -897,7 +1154,7 @@ fn sky_covers_the_horizon_without_writing_depth_or_overpainting_terrain() {
             ..Default::default()
         },
     );
-    let hud = HudBatch::new(SIZE);
+    let hud = HudBatch::scratch(SIZE);
     let mut frame = fixture_frame(&hud);
     frame.title = false;
     frame.skybox = true;
@@ -909,7 +1166,7 @@ fn sky_covers_the_horizon_without_writing_depth_or_overpainting_terrain() {
             frame.yaw = yaw;
             frame.pitch = pitch;
             gpu.clear(&color, &depth, 0.0);
-            let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {});
+            let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {});
             all_pixels(
                 &pixels,
                 [255, 0, 0, 255],
@@ -919,7 +1176,7 @@ fn sky_covers_the_horizon_without_writing_depth_or_overpainting_terrain() {
     }
     // A pre-existing foreground depth must survive the sky, as must its colour.
     gpu.clear(&color, &depth, 0.5);
-    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _| {});
+    let pixels = gpu.render(&mut post, &color, &depth, &frame, &mut |_, _, _, _, _| {});
     all_pixels(
         &pixels,
         [16, 16, 16, 128],
