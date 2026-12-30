@@ -980,6 +980,8 @@ mod tests {
 
     use gpui::{div, prelude::*, Context, FocusHandle, Render, ScrollHandle};
 
+    // Its tests need debug assertions: a release test build (CLEAN_BUILD.sh) has no other user.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     struct ScrollList {
         scroll: ScrollHandle,
         first: Option<FocusHandle>,
