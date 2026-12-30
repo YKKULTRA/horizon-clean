@@ -109,7 +109,7 @@ Horizon Clean's own texts in the launcher (the Update row and its messages) are 
 
 ## Build (Linux x86-64)
 
-You need Rust stable (1.95 or newer), Python 3.11+, CMake, JDK 25 (for preparing the game's files from your Minecraft), a C compiler, and the ALSA and udev headers (`cmake libasound2-dev libudev-dev` on Debian/Ubuntu, `cmake alsa-lib systemd-libs` on Arch). With rustup, the build also adds the exact Rust in `tools/ci/rust-version` for the WebAssembly runtime; without it, WebAssembly mods don't load in that build.
+You need Rust stable (1.95 or newer), Python 3.11+, CMake, a JDK 25 or newer (for preparing the game's files from your Minecraft), a C compiler, and the ALSA and udev headers (`cmake libasound2-dev libudev-dev` on Debian/Ubuntu, `cmake alsa-lib systemd-libs` on Arch). With rustup, the build also adds the exact Rust in `tools/ci/rust-version` for the WebAssembly runtime; without it, WebAssembly mods don't load in that build.
 
 ```sh
 git clone https://github.com/YKKULTRA/horizon-clean
@@ -129,7 +129,20 @@ bash PACKAGE_CLEAN.sh    # a portable folder in ../dist/horizon-clean
 
 ## Verification
 
-The checks of this version are being run; the results go here before it reaches `main`.
+On Linux x86-64 with this source (the merge of upstream `37e6476aa2`):
+
+- Clippy with warnings denied passes on every crate and target of both workspaces; upstream's layer and address checks pass (55 built-in hosts, none of Horizon's servers).
+- Launcher: about 2,400 tests pass, among them the tripwires in `launcher/tests/clean_privacy.rs`. One download test measures time and can fail on a busy computer.
+- Game: about 19,000 tests pass over the workspace. Not passing: four GPU tests of the render crate, in code this fork does not change, on the driver they ran on (two of frame generation just outside their tolerance, two that need a feature an adapter lacks). Run at once, that crate's GPU tests crashed the driver; one at a time they finish.
+- `CLEAN_BUILD.sh` passes end to end, and no built program names Horizon's website.
+- **Update**, in an empty folder: it got Rust, built the game, the WebAssembly runtime and the launcher from a branch of this repository, put the new launcher in place and selected the version (13 minutes on a busy 24-core computer). The previous launcher's build command also resolves against this source.
+- **Native mods**, by the launcher alone: it built the kit, then four of upstream's test mods, some of which change private game functions, and the game ran them in a new world. With the kit made, a rebuild took a second. A mod that does not compile was left out and the others built.
+- The packaged game prepared Minecraft 26.4.1's files, opened its first screen, and created and played a new world.
+- **Connections, recorded while running:** the launcher's Home, Versions, Settings and Servers pages contacted nobody, its Mods page only Modrinth; the game contacted nobody on its title screen and only `discovery.minecraftservices.com` and `api.minecraftservices.com` in a world.
+
+Not exercised: Microsoft sign-in, joining a server, sharing a world, shader packs, long play.
+
+This is not a full security audit.
 
 ## Upstream
 

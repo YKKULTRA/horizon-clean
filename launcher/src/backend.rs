@@ -774,16 +774,30 @@ fn is_launcher_tag(tag: &str) -> bool {
     launcher_version(tag).is_some()
 }
 
-/// The installed builds as the Versions page lists them. Horizon Clean publishes no release and
-/// reads no list of Horizon's: a new version is compiled from source (`clean_update`).
+/// The installed builds as the Versions page lists them, the one installed last first and dated by
+/// its installation. Horizon Clean publishes no release and reads no list of Horizon's: a new
+/// version is compiled from source (`clean_update`).
 pub fn local_releases() -> Vec<Release> {
-    installed()
+    let made = |tag: &str| {
+        fs::metadata(version_dir(tag).join(COMPLETE))
+            .and_then(|m| m.modified())
+            .ok()
+    };
+    let mut tags: Vec<_> = installed()
         .into_iter()
-        .map(|tag| Release {
+        .map(|tag| (made(&tag), tag))
+        .collect();
+    tags.sort_by(|a, b| b.0.cmp(&a.0));
+    tags.into_iter()
+        .map(|(made, tag)| Release {
             name: tag.clone(),
             tag,
             body: String::new(),
-            date: String::new(),
+            date: made.map_or_else(String::new, |at| {
+                chrono::DateTime::<chrono::Local>::from(at)
+                    .format("%Y-%m-%d")
+                    .to_string()
+            }),
             time: String::new(),
             asset: None,
             withdrawn: false,

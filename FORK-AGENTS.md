@@ -54,7 +54,7 @@ disagree, this file wins. [FORK.md](FORK.md) is the public description of what t
 
 ## Build and test (Linux x86-64)
 
-Needs Rust stable, Python 3.11+, CMake, JDK 25, a C compiler, the ALSA and udev headers, and for the launcher
+Needs Rust stable, Python 3.11+, CMake, a JDK 25 or newer, a C compiler, the ALSA and udev headers, and for the launcher
 `libxkbcommon-x11 wayland libx11/libxcb fontconfig vulkan-icd-loader alsa-lib` (Debian names: `libxkbcommon-x11-dev
 libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev`).
 
