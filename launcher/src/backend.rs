@@ -787,7 +787,7 @@ pub fn local_releases() -> Vec<Release> {
         .into_iter()
         .map(|tag| (made(&tag), tag))
         .collect();
-    tags.sort_by(|a, b| b.0.cmp(&a.0));
+    tags.sort_by_key(|(made, _)| std::cmp::Reverse(*made));
     tags.into_iter()
         .map(|(made, tag)| Release {
             name: tag.clone(),
