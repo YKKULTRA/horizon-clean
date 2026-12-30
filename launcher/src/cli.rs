@@ -1863,9 +1863,14 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
         Cmd::UpdateClean { branch } => {
             use horizon_launcher::clean_update;
             let started = std::time::Instant::now();
+            // A download reports every chunk: only what changes is a new line.
+            let shown = std::cell::RefCell::new(String::new());
             let updated = clean_update::update(&branch, false, |step| {
                 let secs = started.elapsed().as_secs();
-                eprintln!("[{:>2}:{:02}] {}", secs / 60, secs % 60, step.label())
+                let label = step.label();
+                if shown.replace(label.clone()) != label {
+                    eprintln!("[{:>2}:{:02}] {label}", secs / 60, secs % 60);
+                }
             })?;
             match updated.game {
                 clean_update::Outcome::UpToDate(v) => {

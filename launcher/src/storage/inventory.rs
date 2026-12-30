@@ -257,6 +257,8 @@ impl Entry {
     fn access(&self) -> Result<Access, Error> {
         match self.category {
             Category::RustCompiler => Ok(Access::BuildTools),
+            // Horizon Clean's build folder: only its builds read it, under the build lease held here.
+            _ if self.relative.starts_with("native/horizon-clean") => Ok(Access::BuildTools),
             _ => Access::for_unit(&self.path),
         }
     }
@@ -309,6 +311,16 @@ impl Entry {
                 self.links,
                 self.instance.as_deref(),
             );
+        }
+        // Horizon Clean's build folder: its builds hold the lease this cleanup holds. Moved aside
+        // whole, then removed: a link goes, never what it names.
+        if self.relative.starts_with("native/horizon-clean") {
+            let name = self.path.file_name().unwrap_or_default().to_string_lossy();
+            let aside = self
+                .path
+                .with_file_name(format!(".trash-{}-{name}", std::process::id()));
+            fs::rename(&self.path, &aside)?;
+            return Ok(fs::remove_dir_all(&aside)?);
         }
         access.check(crate::cache_cleanup::Proof::Lease)?;
         // This build folder's lease doesn't cover a build of another one, which may be using the
@@ -406,6 +418,7 @@ impl Storage {
                     | BuildCache::PrebuiltOutput
                     | BuildCache::Prebuilt
                     | BuildCache::InternalsSync
+                    | BuildCache::Clean
             ) {
                 let parent = self.root.join(cache.relative());
                 if checked(&parent, true)?.is_some() {
@@ -414,11 +427,16 @@ impl Storage {
                         if usage_stamp(Path::new(&child.file_name())) {
                             continue;
                         }
-                        entries.push(Entry::fixed(
+                        let mut entry = Entry::fixed(
                             &build_root,
                             &Path::new(cache.relative()).join(child.file_name()),
                             cache.category(),
-                        )?);
+                        )?;
+                        // Build scripts link libraries inside Cargo's target folders.
+                        if matches!(cache, BuildCache::Clean) {
+                            entry.links = Links::GameMade;
+                        }
+                        entries.push(entry);
                     }
                 }
             } else {

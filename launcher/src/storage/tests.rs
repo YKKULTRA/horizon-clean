@@ -301,6 +301,7 @@ fn child_cargo_locks_prevent_clear_and_survive_idle_cleanup() {
         (BuildCache::Rust, "rust"),
         (BuildCache::Cargo, "cargo"),
         (BuildCache::Scratch, "tmp"),
+        (BuildCache::Clean, "native/horizon-clean"),
     ] {
         for depth in ["", "target", "rev/target/debug"] {
             let directory = format!("{expected}/{depth}");

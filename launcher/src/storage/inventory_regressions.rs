@@ -86,6 +86,39 @@ fn entry_uses_held_directory_after_root_path_is_redirected() {
     fs::rename(moved, &home.0).unwrap();
 }
 
+/// Horizon Clean's build folder holds Cargo target folders, where a build script may link a library:
+/// the report counts it, and clearing takes the link, not what it names.
+#[cfg(unix)]
+#[test]
+fn a_build_folder_with_links_is_counted_and_cleared() {
+    let home = Home::new();
+    let output = home.seed("native/horizon-clean/target/release/build/sdl/out/libSDL3.so.0.4");
+    let outside = home.seed("worlds/precious/level.dat");
+    let out = output.parent().unwrap();
+    std::os::unix::fs::symlink("libSDL3.so.0.4", out.join("libSDL3.so")).unwrap();
+    std::os::unix::fs::symlink(outside.parent().unwrap(), out.join("elsewhere")).unwrap();
+    let storage = Storage::at(&home.0).unwrap();
+    let ours = || -> Vec<Entry> {
+        let entries = storage.entries().unwrap();
+        let ours = |e: &Entry| e.relative.starts_with("native/horizon-clean");
+        entries.into_iter().filter(ours).collect()
+    };
+    let report = storage.apply(ours(), None, false).unwrap();
+    let row = |report: &Report| {
+        let row = report
+            .rows
+            .iter()
+            .find(|row| row.category == Category::BuildFiles);
+        row.map_or(0, |row| row.remaining_bytes)
+    };
+    assert!(row(&report) > 0);
+    storage
+        .apply(ours(), Some(Category::BuildFiles), false)
+        .unwrap();
+    assert!(!output.exists());
+    assert!(outside.exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn hard_linked_outputs_across_entries_count_once() {
