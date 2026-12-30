@@ -479,30 +479,8 @@ A server-only `prepare` (from `server.jar` alone, without the client jar or a JD
 removes the last Java step. It needs a list of which prepared files the server really reads, and that list
 comes out of the headless-engine work.
 
-**One-command install** (`packaging/server/`):
-
-- Linux and macOS:
-  `curl -fsSL https://dl.playhorizon.dev/install/install.sh | sh`
-  The script picks the release archive for the OS and architecture (on Linux x86_64 the server archive,
-  on macOS arm64 the game's) from Horizon's signed releases list on `dl.playhorizon.dev`, checks the list's
-  signature with OpenSSL 3, and checks the download against the SHA-256 the list pins (docs/security.md). It never asks for sudo. Options: `--version vX.Y.Z`, `--dir` (default
-  `~/.local/share/horizon`), `--bin` (default `~/.local/bin`), and `--archive FILE` to install an archive
-  already on the machine (a build of your own; no download and no checksum).
-  A Linux release from before the server archive installs the full game, which links ALSA's and udev's
-  libraries (`libasound.so.2`, `libudev.so.1`); minimal server images often lack them (Debian and Ubuntu:
-  `sudo apt install libasound2 libudev1`, `libasound2t64` on Ubuntu 24.04 and later). Then the script lists
-  any that are missing, `init` warns, and `run` stops at once with what to install, rather than restarting
-  a game that can't load.
-- Windows:
-  `irm https://dl.playhorizon.dev/install/install.ps1 | iex`
-  The script does the same into `%LOCALAPPDATA%\Horizon` (`-Version`, `-Dir`), with junctions instead of
-  links (no admin rights), and adds `bin` to the user's PATH. It finds OpenSSL 3 on the PATH or in Git for
-  Windows to check the signature.
-- **Layout.** Each release goes to `<dir>/releases/<tag>` and `<dir>/current` points at the one in use, so an
-  update or a rollback is one link. `<bin>/horizon-server` and `<bin>/horizon-prepare` are two-line launchers
-  that run `current`. The prepared game files live in `<dir>/game-files/horizon-client` and each release's
-  `.local/horizon-client` links there, so updates keep them. The script then prints the next steps
-  (`horizon-prepare`, `horizon-server init`).
+**Install:** Horizon Clean publishes no server builds and has no install script. Build the server from the source
+([hosting.md](hosting.md#1-install)) or with Docker:
 
 **Docker** (`packaging/server/Dockerfile`, built the same way as the relay's image): a multi-stage build that
 ends on `debian:bookworm-slim` as user `horizon`, with the server build as `horizon-engine`, so the image needs

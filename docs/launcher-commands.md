@@ -173,6 +173,8 @@ Horizon Clean: build the newest commit of this fork's main branch on GitHub from
 
     horizon-launcher update-clean
 
+- `--branch`: Another branch of this fork, to try a change before it is merged
+
 MCP: none: the player's switch.
 
 ## `horizon-launcher notes`

@@ -157,10 +157,8 @@ The statistic, in `horizon_bench::compare`, exact and deterministic:
 ## Privacy
 
 Reports do not record user names, host names, addresses or world names. Saved reports may
-include a player-chosen `label` and `local` log paths. Automatic uploads require benchmark
-upload consent and send the report as it is after scrubbing, `label` and `local` included, with
-the user folder in paths replaced. See [telemetry](telemetry.md) for what is sent and how to
-preview it.
+include a player-chosen `label` and `local` log paths. Nothing uploads them:
+Horizon Clean has no telemetry ([telemetry.md](telemetry.md)).
 
 ## Where reports go
 

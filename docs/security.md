@@ -1,5 +1,7 @@
 # Security
 
+> **Horizon Clean:** This page is upstream's policy for its own releases and servers. This fork publishes no release, fetches no signed list and runs no CI: [FORK.md](../FORK.md).
+
 How Horizon keeps its code and its downloads safe while most of the work is done by AI agents and releases go out
 by themselves, including when no maintainer is at their computer. In plain words: what someone could have done before,
 what stops them now, and what still needs the council and maintainers.

@@ -1,5 +1,7 @@
 # Horizon
 
+> **This is Horizon Clean (YKKULTRA/horizon-clean), a telemetry-free fork.** Read [FORK-AGENTS.md](FORK-AGENTS.md) first: its rules (no contact with Horizon's servers, Exploit Preventer on, no prebuilt releases, pull requests to `main`) override this page, and it explains building, updating, native mods and syncing with upstream.
+
 Minecraft: Java Edition 26.4.1 in Rust (wgpu). Vanilla is the spec; internal perf changes stay vanilla-compatible ([CONTRIBUTING.md](CONTRIBUTING.md#when-it-doesnt-have-to-be-11)).
 Crates, file map, `Game` layout, and server-thread details: [docs/architecture.md](docs/architecture.md).
 

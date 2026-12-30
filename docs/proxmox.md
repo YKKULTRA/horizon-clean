@@ -41,11 +41,9 @@ lets the user's service start when the guest boots and stay up after logout.
 ## Install and import the game files
 
 Log in to the guest over SSH as `horizon`. This gives systemd a user session for the service.
-Install a [signed release](hosting.md#1-install) and check the version.
+[Build the server](hosting.md#1-install), copy its programs to `~/bin` in the guest and check the version.
 
 ```sh
-curl -fsSL https://dl.playhorizon.dev/install/install.sh -o install.sh
-sh install.sh --dir "$HOME/apps/horizon" --bin "$HOME/bin"
 export PATH="$HOME/bin:$PATH"
 horizon-server version
 ```

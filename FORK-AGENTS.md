@@ -1,7 +1,7 @@
 # Horizon Clean: notes for agents (and people) working on this fork
 
 This repository is **YKKULTRA/horizon-clean**, a fork of [horizon-rust/horizon](https://github.com/horizon-rust/horizon)
-(Minecraft: Java Edition 26.3 rewritten in Rust). It is owned by YKKULTRA (Yağız); friends contribute through
+(Minecraft: Java Edition 26.4.1 rewritten in Rust). It is owned by YKKULTRA (Yağız); friends contribute through
 branches and pull requests. Read this file before the upstream guides (`AGENTS.md`, `CONTRIBUTING.md`): where they
 disagree, this file wins. [FORK.md](FORK.md) is the public description of what the fork changes.
 
@@ -11,7 +11,7 @@ disagree, this file wins. [FORK.md](FORK.md) is the public description of what t
    uploads, sponsor or "official server" promotion, and no request to any Horizon host: their website and its
    services (`*.playhorizon.dev`: cosmetics, perf viewer and upload, mod ratings and pages, docs, shop) and
    their GitHub (`github.com/horizon-rust`, `horizon-rust.github.io`: the mod registry, releases, build tools).
-   Builds come from this repository and `YKKULTRA/horizon-mixins`. The code is gone or has no address, not
+   Builds come from this repository, `YKKULTRA/horizon-mixins` and `YKKULTRA/gpui-fast`. The code is gone or has no address, not
    switched off. `launcher/tests/clean_privacy.rs` scans every source, translation, build script and package
    file and fails if a Horizon website host, a Horizon GitHub address (outside test data), a telemetry
    endpoint or crate comes back; `CLEAN_BUILD.sh` and Update refuse a built program that names Horizon's
@@ -20,7 +20,9 @@ disagree, this file wins. [FORK.md](FORK.md) is the public description of what t
 2. **The Exploit Preventer stays on by default** (`crates/horizon-client-core/src/exploit_guard.rs`, the
    `exploitPreventer` switch in `horizon-extras.txt`). Servers must see a vanilla client: brand `vanilla` (no
    `horizon` answer to a server that says `horizon`), sign and anvil text resolved only from vanilla's and the
-   resource packs' strings, no server resource pack reaching local addresses, a pack cache per account.
+   resource packs' strings, no server resource pack reaching local addresses, a pack cache per account, and no answer to any
+   `horizon:` plugin message (`hidden_payload` in `net.rs` covers new channels by their namespace; a new way to
+   reach a server that isn't a custom payload needs its own check). A world of this process's own is exempt.
 3. **No prebuilt downloads, and nothing updates by itself.** Do not create GitHub releases, upload binaries or
    turn on GitHub Actions for this repository. Everyone compiles: the launcher's Update builds the game (and the
    launcher) from this repository's `main`, when the player presses it. Sharing a build privately with a friend
@@ -37,21 +39,22 @@ disagree, this file wins. [FORK.md](FORK.md) is the public description of what t
 | What | Where |
 |---|---|
 | Telemetry removed: the crates `horizon-telemetry`, `-telemetry-server`, `-heartbeat` (the ping) and `-official-servers` are deleted; the game's and launcher's users of them are gone (outbox, uploads, consent, `data` command, player counts, sponsor banner) | `git diff upstream main`; `crates/horizon-official/src/lib.rs` registers this fork's in-game parts (Play with Friends, Discord) |
-| Cosmetics without Horizon's service: the own model wears a local folder's item files (`cosmetics/` in the game folder); no other player's cosmetics, emotes or Horizon mark; no Wardrobe or Shop | `crates/horizon-client/src/game/cosmetics.rs` (`folder`, `Seat::others`, `Seat::frame`), `cosmetics/settings.rs` (`SHOWN`), `cosmetics/emotes.rs`, `crates/horizon-cosmetics/src/lib.rs`, `launcher/src/wardrobe_page.rs` (`wardrobe_shown`), `wardrobe.rs` (`Service::live`), `shop.rs` |
-| No Horizon mod registry: no Horizon tab, in-game browsing, ratings, pages or report links; only a local test index (`HORIZON_MOD_INDEX`); the registry server and `cargo horizon-mod registry` deleted | `launcher/src/browser.rs` (`sources`), `browser/horizon.rs` (`location`), `mods_page.rs` (`SOURCES`, `source_for`), `crates/horizon-client/src/mod_registry.rs` (`location`) |
-| Builds and fetches name our repositories: native mods install `YKKULTRA/horizon-mixins`; the mod template, installers and tools name `YKKULTRA/horizon-clean` | `launcher/src/native_mods.rs` (`MIXINS_REPO`, `MIXINS_GIT`), `crates/cargo-horizon-mod/template/native/api.toml`, `packaging/server/` |
-| No perf-capture Open/Share, Discord button or Horizon website links | `crates/horizon-perf-share/src/lib.rs`, `crates/horizon-official/src/lib.rs`, `crates/horizon-addresses/src/lib.rs`, `launcher/links.json` |
-| Discord presence off by default | `crates/horizon-discord/src/lib.rs` (`DEFAULT_ON`) |
-| Upstream's GitHub mirror never asked; mods' auto-update off by default | `launcher/src/github.rs` (`mirror_base`), `launcher/src/backend.rs` (`auto_updates_mods`) |
-| Exploit Preventer | `crates/horizon-client-core/src/exploit_guard.rs`, `component.rs` (`to_text_guarded`), `lang.rs` (`get_vanilla`), `crates/horizon-client-render/src/signs.rs`, `extras.rs` and `options_ui_pages.rs` (the switch), `crates/horizon-client/src/stations.rs` (`rename_box_name`), `net.rs` (brand answer, `peer_ip`), `server_packs/download.rs`, `game/server_packs.rs`, `lan/conn.rs` |
-| Update from source (game + launcher), the auto-update switch | `launcher/src/clean_update.rs`; the row and switch in `launcher/src/main.rs` (classic look, Settings) and `glass_versions.rs`, `glass_settings.rs` (the default look); `horizon-launcher update-clean` |
-| Releases, links, native-mod sources and `horizon-server update` point at this repository; native mods build only on this fork's commits | `launcher/src/backend.rs` (`REPO`), `launcher/src/native_mods.rs` (`clean_source`, `on_base`), `crates/horizon-server/src/update.rs` |
-| Version labels | `CLEAN_VERSION`; the launcher reads `<upstream launcher>-clean+<commit>`; Update installs games as `clean-<12 hex commit>`, the portable package as `clean-<7 hex>` |
+| Cosmetics without Horizon's service: the own model wears a local folder's item files (`cosmetics/` in the game folder); no other player's cosmetics, emotes or Horizon mark; no Wardrobe or Shop | `crates/horizon-client/src/game/interface/cosmetics/` (`Seat::others`, `player_mark`), `crates/horizon-cosmetics/src/lib.rs`; the launcher's `wardrobe*` and `shop*` files, `account.rs` and `feed.rs` of `horizon-cosmetics` are deleted |
+| No signed lists of Horizon's: no releases, launcher updates, SDKs, sources or registry from their servers | `launcher/src/dist.rs` (`no_lists`; upstream's reading stays for its tests only), `launcher/src/backend.rs` (`local_releases`, `releases_and_updates`, `refuse_launcher_download`), `crates/horizon-addresses/src/lib.rs` (`DIST_BASES` empty), `crates/cargo-horizon-mod/src/sdk_fetch.rs` |
+| No Horizon mod registry: no Horizon tab, in-game browsing, ratings, pages or report links; only a local test index (`HORIZON_MOD_INDEX`) | `launcher/src/browser.rs` (`sources`), `browser/horizon.rs` (`location`, `loaded`), `mods_page.rs` (`SOURCES`, `source_for`), `crates/horizon-client/src/mod_registry.rs` (`location`, `load_index`) |
+| Builds and fetches name our repositories | `launcher/src/native_mods.rs` (`MIXINS_REPO`, `clean_archive`), `launcher/Cargo.toml` (`gpui-fast`), `crates/cargo-horizon-mod/template/native/api.toml` |
+| No perf-capture Open/Share, Discord button or Horizon website links; no server installers or panel files that download Horizon's builds | `crates/horizon-perf-share/src/lib.rs`, `crates/horizon-official/src/lib.rs`, `launcher/links.json`, `packaging/server/` (only the Dockerfile) |
+| Discord presence off by default; mods' auto-update off; the hardware probe only for a capture | `crates/horizon-discord/src/lib.rs` (`DEFAULT_ON`), `launcher/src/backend/settings.rs` (`auto_updates_mods`), `crates/horizon-client/src/game/interface/profile_capture.rs` |
+| Exploit Preventer | `crates/horizon-client-core/src/exploit_guard.rs` (`as_vanilla`), `component.rs`, `lang.rs` (`Language::vanilla`), `crates/horizon-client-render/src/signs.rs`, `extras.rs` and `options_ui_pages.rs` (the switch), `crates/horizon-client/src/net.rs` (`answers_horizon`, `hidden_payload`, `Session::try_send`), `lan/conn.rs` (`open`), `game/blocks/stations.rs` (`rename_box_name`), `server_packs/download.rs`, `game/world/server_packs.rs`, `game/world/packs/mod.rs` |
+| Update from source (game + launcher), the auto-update switch | `launcher/src/clean_update.rs`; its window code is all in `clean_page.rs`, called from `glass_versions.rs`, `blocks_versions.rs`, `glass_settings.rs`, `blocks_settings.rs`; `horizon-launcher update-clean [--branch NAME]` |
+| The native-mod kit, built here instead of downloaded | `launcher/src/clean_update.rs` (`kit`), `launcher/src/native_mods.rs` (search `clean`), `native_mods/planning.rs`, `native_mods/sdk_cache/local_fit.rs`, `browser/horizon/next_build.rs` (`native_refusal`), `tools/prebuilt_game.py` (`HORIZON_SOURCE_COMMIT`) |
+| Native mods and Update build only on this fork's commits | `launcher/src/native_mods.rs` (`clean_source`) |
+| Version labels | `CLEAN_VERSION`; the launcher reads `<upstream launcher>-clean+<commit>`; Update installs games as `clean-<12 hex commit>`, the portable package as `clean-<7 hex>`; `horizon-clean.json` in a version folder names its commit |
 | Resource packs: files whose names are no identifier are skipped | `crates/horizon-client-render/src/model_library.rs`, `atlas_sources.rs` |
 
 ## Build and test (Linux x86-64)
 
-Needs Rust stable, Python 3.10+, JDK 25, a C compiler, the ALSA and udev headers, and for the launcher
+Needs Rust stable, Python 3.11+, CMake, JDK 25, a C compiler, the ALSA and udev headers, and for the launcher
 `libxkbcommon-x11 wayland libx11/libxcb fontconfig vulkan-icd-loader alsa-lib` (Debian names: `libxkbcommon-x11-dev
 libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev`).
 
@@ -61,10 +64,13 @@ bash PACKAGE_CLEAN.sh                    # a portable folder in ../dist/horizon-
 cd launcher && cargo test --release --test clean_privacy   # the no-Horizon tripwires alone
 cargo test -p horizon-client-core        # Exploit Preventer translation/keybind rules
 python3 tools/check_addresses.py         # upstream's list of every built-in outside address
+python3 -m unittest tests.test_prebuilt_game   # the native-mod kit's script
 ```
 
-The game players get is `horizon-official` (installed as `horizon-client`), `horizon-ctl` is in
-`horizon-client-lib`: `CLEAN_BUILD.sh` and Update build them as upstream's releases do.
+The game players get is `horizon-official` (installed as `horizon-client`): `CLEAN_BUILD.sh` and Update build it,
+`horizon-ctl`, `horizon-prepare`, `horizon-server` and the WebAssembly runtime as upstream's releases do. The
+render crate's GPU tests can crash a graphics driver when they run at once: `cargo test -p horizon-client-render
+-- --test-threads=1`.
 
 Before a pull request: `cargo fmt` on the crates you touched, the tests of those crates, Clippy with
 `-D warnings` on the launcher (`cd launcher && cargo clippy --release --lib --bins --tests -- -D warnings`), and
@@ -82,29 +88,32 @@ The launcher's Versions page has a **Horizon Clean** row with **Update**, and Se
 automatically" (off by default; on: Update runs every time the launcher opens). Update asks GitHub for the newest
 commit of `main`, downloads that snapshot, compiles the game, `horizon-ctl`, `horizon-prepare` and
 `horizon-server` with the launcher's own Rust (release profile), installs `clean-<commit>`, reuses the prepared
-Minecraft files and selects it. When the running launcher was built from another commit it rebuilds the launcher
+Minecraft files and selects it. **Players' installed launchers do this with their own, older code**: before
+changing what a build needs (a program's crate, a variable a `build.rs` wants, the release folder's files), check
+that the last few commits' `clean_update.rs` can still build and install `main`. When the running launcher was built from another commit it rebuilds the launcher
 too and swaps it in; the next start runs it. Anything merged to `main` reaches players the next time they press
 Update, so keep `main` building.
 
 ## Native mods (compiling mods for a player)
 
-Native mods are mixin bundles compiled into the game (`docs/native-mods.md`). In this fork the launcher compiles
-them on **this repository's** source, at the commit of the clean build the instance plays:
+Native mods are Rust compiled into the game (`docs/native-mods.md`), against the kit: a prebuilt game with every
+crate's metadata, which upstream publishes and this fork's launcher builds on the player's computer from the
+source of the clean build the instance plays.
 
 ```sh
-horizon-launcher native-build [FOLDER] --instance NAME --trust-native-code [--profile release] [--allow-version-mismatch]
+horizon-launcher native-build [FOLDER] --instance NAME --trust-native-code
 ```
 
-- Without FOLDER it builds the native mods installed and turned on in the instance (`.hnmod` files in the
-  instance's `horizon-native-mods/`). FOLDER may be a mod's bundle (`horizon-mixin.toml`), an unpacked `.hnmod`,
-  or a folder of them. Only build mods whose source the player has read and trusts: they run with full access.
-- The build installs as `native-<revision>-<key>` and the instance plays it. It starts from the clean build the
-  instance plays (`clean-<commit>`), so update Horizon Clean first, then rebuild the mods.
-- A mod that pins an upstream Nightly commit (`horizon` in its `horizon-native.json`) names a commit this
-  fork may not have yet. Prefer mods that name a hook points version (`"hooks": N`): they build on any Horizon
-  whose `NATIVE_HOOKS_API` (`crates/horizon-client/src/game/native_hooks.rs`) is at least N. Otherwise try
-  `--allow-version-mismatch`; if it still doesn't apply, the fork needs a sync with upstream (below), not a patch
-  to the mod.
+- Without FOLDER it builds the native mods installed and turned on in the instance (`.hmod`). Only build mods
+  whose source the player has read and trusts: they run with full access.
+- The build installs as `native-<key>` and the instance plays it. It starts from the clean build the instance
+  plays, so update Horizon Clean first, then rebuild the mods.
+- The first build after an Update makes the kit: about as long as an Update, with Python 3.11+ and CMake. It is kept
+  in `native/horizon-clean/kit/` of the launcher's data folder until another commit's replaces it.
+- The commit a mod pins is not enforced here. A mod that doesn't compile is left out and named, and the build log
+  says why. If it needs something newer, the fork needs a sync with upstream (below), not a patch to the mod.
+- A commit must be on this repository's GitHub before a kit or a mod with mixins can be built on it: both fetch the
+  source from there.
 - Never build Horizon Clean mods against upstream's repository or install an upstream build to make them work.
 
 ## Syncing with upstream
@@ -117,7 +126,7 @@ rebase or a force-push, and it reaches `main` only after it builds and the tests
 2. On a new branch from `main`: `git merge upstream/main`. Then, in this order:
    - **Deleted stays deleted:** `git rm` whatever upstream changed in files or crates this fork deleted
      (`crates/horizon-telemetry*`, `-heartbeat`, `-official-servers`, the launcher's `telemetry.rs`,
-     `collection.rs`, `partner.rs`), and take them out of the workspace's members and of
+     `collection.rs`, `partner.rs`, `glass_smp.rs`, `wardrobe*`, `shop*`, the server installers), and take them out of the workspace's members and of
      `tools/layers.json` and `tools/addresses.json`.
    - **New crates and addresses:** read `docs/layers.md`, `crates/horizon-addresses/src/lib.rs` and what
      `crates/horizon-official` registers. A new part that contacts a service by itself is left out or off by
@@ -127,21 +136,28 @@ rebase or a force-push, and it reaches `main` only after it builds and the tests
      lines, the code moved, and the fork's lines go to its new home.
    - **Lock files:** take upstream's `Cargo.lock` and `launcher/Cargo.lock`, then let `cargo check` drop the
      deleted crates from them.
+   - **The game's English texts:** `crates/horizon-client/assets/horizon/lang/en_us.json` is also this fork's:
+     taking upstream's file loses the Exploit Preventer's lines.
    - **Launcher language files:** take upstream's (`git checkout upstream/main -- launcher/lang`), then
      `cd launcher && HORIZON_CLEAN_PRUNE_LANG=1 cargo test --release --lib prune_lang_files -- --ignored`
-     removes the strings this fork's launcher no longer has.
+     removes the strings this fork's launcher no longer has and adds its own to `en.json`; `zh.json` must have them
+     too, by hand.
 3. Build until `cargo check --workspace --all-targets` and `cd launcher && cargo check --release --all-targets`
    are clean: what still names a deleted module is telemetry upstream added since the last sync; remove the
    use, never restore the module.
 4. `python3 tools/check_layers.py` and `python3 tools/check_addresses.py` must pass, and every host the second
    one lists must be one FORK.md's "What still uses the network" covers.
 5. Update `CLEAN_VERSION` (`upstream_commit` = the merged upstream commit, `upstream_launcher` = upstream's newest
-   `launcher@X.Y.Z` tag reachable from it) and move the `upstream` branch to that commit.
-6. Run the tripwire, the tests above and `CLEAN_BUILD.sh`, update FORK.md, then open the pull request.
+   `launcher@X.Y.Z` tag reachable from it) and move the `upstream` branch to that commit. When
+   `tools/ci/rust-version` changed, update `RUST_SRC` in `launcher/src/rust_toolchain.rs` (a test checks).
+6. Run the tripwire, the tests above and `CLEAN_BUILD.sh`, press Update with the previous launcher against the
+   branch (`update-clean --branch NAME`), build one native mod, update FORK.md, then open the pull request.
+7. Read what is new in the network and settings code by hand: a scan finds hosts, not a new packet a server can
+   recognise Horizon by, nor a default that changed.
 
 After a sync, also remove whatever new code names a Horizon host or GitHub address (the tripwire lists it),
-and keep `MIXINS_REV` in `launcher/src/native_mods.rs` at a revision `YKKULTRA/horizon-mixins` has: update that
-repository from upstream's horizon-mixins first, only when the owner asks.
+and keep `MIXINS_REV` in `launcher/src/native_mods.rs` and the `gpui-fast` revision in `launcher/Cargo.toml` at
+ones `YKKULTRA/horizon-mixins` and `YKKULTRA/gpui-fast` have: update those copies first, as part of a sync.
 
 ## If you made your own cleaned build
 

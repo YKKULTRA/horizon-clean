@@ -313,10 +313,8 @@ turn the switch off.
   (`horizon_mcp::mark_untrusted`). The first block stays the data, so parsers are unaffected.
 - **Ask before reaching out.** A command that sends data or reaches other people carries
   `openWorldHint`, and its description says "only when the player asks". In the game these are
-  `connect`, `lan`, `friends`, `chat` and `command`; in the launcher, `data allow`, `data send`,
-  `data bug`, `data benchmark`, `servers create` and `share-log` (`cli_tools::OPEN_WORLD`).
-  `play`'s `join` and `server` arguments say the same. `bug-report` writes a local file; opt-in data
-  collection is off until the player enables it ([Opt-in data collection](telemetry.md)).
+  `connect`, `lan`, `friends`, `chat` and `command`; in the launcher, `servers create` and
+  `share-log`. `play`'s `join` argument says the same. Horizon Clean has no telemetry to turn on.
 - **No secrets.** No surface returns tokens, session files, keychain entries or invite secrets
   the player didn't ask to share:
   - accounts are names and UUIDs;

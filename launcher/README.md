@@ -1,5 +1,7 @@
 # Horizon launcher
 
+> **Horizon Clean:** this page is upstream's. This fork's launcher fetches no release list, has no mod registry, Wardrobe, Shop, player counts or data collection, and updates by compiling its own source. [FORK.md](../FORK.md) says what it does instead.
+
 A small desktop app that installs Horizon builds, prepares them from your own copy of
 Minecraft, and starts the client or a dedicated server. Built with [GPUI Fast](https://github.com/longbridge/gpui-fast),
 a fork of Zed's UI framework [GPUI](https://www.gpui.rs) that draws unchanged views from the last frame;
@@ -348,78 +350,8 @@ macOS keeps its native traffic-light controls.
 
 ## Updates
 
-The launcher checks for a newer Nightly at startup and every 30 minutes while open. Home offers
-the update for Horizon instances on **Latest**.
-
-Releases come from Horizon's signed releases list ([docs/security.md](../docs/security.md)). The launcher keeps
-the verified roles and lists in `dist/` in the data folder and asks for newer ones at most every 5 minutes, from
-`https://dl.playhorizon.dev` and the other hosts the list names (`HORIZON_DIST`, space-separated
-`https://…/{tag}/{file}` templates, replaces the built-in host; an invalid value stops downloads rather than
-falling back). Offline, the saved list is used. Every file, source and launcher update is checked against the
-SHA-256 and size the list pins; a launcher update also needs its `SHA256SUMS` signed by the launcher key. A list
-more than 14 days old shows "Horizon's update list is N days old". A saved list that no longer verifies stops
-new downloads (installed versions still start) until `horizon-launcher dist-reset`, which fetches it again.
-
-It also updates itself from GitHub releases tagged `launcher@X.Y.Z` (the game's are `nightly`, and
-`vX.Y.Z` before 2026-10-28; neither is ever taken for the other). Before 0.2 they were `launcher-vX.Y.Z` and `vYYYY.MM.DD`:
-every 0.2 tag counts as newer than all of those ([docs/versioning.md](../docs/versioning.md)). It downloads the new build, checks it
-against the release's signed `SHA256SUMS`, and says "A new version is available" in the sidebar with
-**Update**: the window closes, the launcher's own file runs again as the installer (`apply-update`,
-`src/update_handoff.rs`), which waits for the window's process to exit, puts the new launcher in place (the
-binary, the `.app` bundle or the AppImage) and starts it. Until then the sidebar says it installs when the
-launcher closes: closing the window installs it the same way without the restart, so the next start is the new
-launcher, and a game started from the window keeps running. Quitting for a data move drops it, and the next start
-checks again. When the installer can't put it in place, the old launcher stays (after **Update** it starts again)
-and says why at its next start. Each process stages in its own folder, and the installer checks the signed
-SHA-256 again before anything goes in; when the launcher in place is already that version or newer, it changes
-nothing. Servers keep running through **Update**. A copy that can't replace itself says so at once and offers
-**Download again** (the website's install page): one in a read-only folder (the disk image, or the read-only copy
-macOS runs a downloaded app from until it is moved to Applications), or on Windows one running from the temporary
-folder, as a program opened inside a `.zip` does. `horizon-launcher update` replaces it at once. Development builds and
-`HORIZON_LAUNCHER_NO_SELF_UPDATE=1` never replace themselves.
-
-On Linux the release also comes as an AppImage, `horizon-launcher-linux-x86_64.AppImage`: one file
-to download, make executable and run, with no installation and no `libfuse2` (its runtime mounts
-the image where FUSE 2 is there and unpacks it where it is not). It is the same binary as the
-`.tar.gz`, with the libraries GPUI needs beside it; glibc, the graphics drivers and the session's
-D-Bus stay the machine's, so it needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36 and
-newer). Subcommands run directly from the AppImage file without unpacking it, for example
-`./horizon-launcher-linux-x86_64.AppImage native-lock <folder>`. A launcher running from one
-replaces the AppImage itself when it updates (`$APPIMAGE`), and the menu entry it writes starts the
-AppImage rather than the copy inside the image, which is gone when the launcher exits.
-
-On Linux a release build that starts writes its applications-menu entry only when there is
-none, or when the program the entry starts (its `TryExec`, else its `Exec`) no longer exists.
-An entry pointing at another launcher that works is left alone, so a test or development build
-never takes it over. Turning the Settings switch on, or `horizon-launcher desktop-entry`,
-points the entry at this launcher whatever is there.
-
-Linux packagers can set `HORIZON_LAUNCHER_DESKTOP_EXEC` to a wrapper's absolute path.
-Menu entries the launcher writes then start that wrapper, which can
-set `HORIZON_LAUNCHER_NO_SELF_UPDATE=1` to keep launcher updates with the package manager.
-
-Launcher releases are automatic ([docs/release-flow.md](../docs/release-flow.md)): when main changes the
-launcher, `horizon-prepare` or `horizon-theme`, the `launcher` workflow builds Linux, macOS, Windows x64 and
-Windows ARM64 and publishes `launcher@X.Y.Z` (the next patch on the release line in `.github/release-line.txt`;
-a `feature` label lists the change under "New" rather than bumping the minor version) with `horizon-launcher-linux-x86_64.tar.gz`,
-`horizon-launcher-linux-x86_64.AppImage`, `horizon-launcher-macos-arm64.zip`,
-`horizon-launcher-macos-x64.zip` (Intel Macs), `horizon-launcher-windows-x64.zip` and
-`horizon-launcher-windows-arm64.zip`, never marked latest. The version is built in from the tag
-(`HORIZON_LAUNCHER_VERSION`); `Cargo.toml`'s version is only what local builds report.
-
-Windows also publishes `horizon-launcher-setup.exe` (x64) and `horizon-launcher-setup-arm64.exe`: the launcher's own
-binary under another name, which opens
-a per-user setup instead of the window (no administrator). By default it copies itself to
-`%LOCALAPPDATA%\Programs\Horizon Launcher\horizon-launcher.exe`. Choose **Change** to install directly in
-the folder you select. Setup makes the Start menu shortcut (and the desktop one if asked) and an entry in
-*Apps & features*, then starts the copy. For scripts, `horizon-launcher-setup.exe setup --quiet
-[--dir <folder>] [--desktop-shortcut]` uses the `Horizon Launcher` subfolder unless `--dir` already names it or is where
-the launcher is installed. Without `--dir` it updates the install there is, or uses the default folder when that
-install's `horizon-launcher.exe` is gone (name its folder with `--dir` to put it back there).
-`horizon-launcher.exe uninstall` (or `... uninstall --quiet [--remove-data]`) removes the launcher's files,
-shortcuts and registry entries. A folder with a custom name and any unrelated files stay. The game's folders are never touched, and the
-launcher's data folder only with `--remove-data`. An installed launcher keeps updating itself, so the
-uninstaller at that path is always the newest one.
+**Update** on the Versions page compiles the newest commit of this repository, the game and the launcher
+([FORK.md](../FORK.md#updating-from-source)). Nothing is checked by itself.
 
 ## Command line
 
@@ -615,13 +547,7 @@ the sticky-bit `/tmp` directory is allowed.
 
 ## Data collection
 
-The first time it opens, the launcher asks whether you want to send performance statistics,
-crash reports, bug reports and benchmark uploads, each on its own switch and all off until you
-turn one on ("Send nothing" is one click). Settings → Data collection changes them any time, shows
-exactly what would be sent (the JSON), and deletes everything sent from your install. It asks
-again only when what is collected changes. The game obeys the same answer, kept in
-`telemetry/consent.json` in the game folder. What waits is sent when the launcher starts and
-closes. Every field, the caps and the format: [docs/telemetry.md](../docs/telemetry.md).
+Horizon Clean collects nothing and asks nothing: [docs/telemetry.md](../docs/telemetry.md).
 
 
 ## Performance log

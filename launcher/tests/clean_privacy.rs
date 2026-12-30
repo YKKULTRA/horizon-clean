@@ -104,6 +104,7 @@ fn no_source_names_a_horizon_server() {
         "PACKAGE_CLEAN.sh",
         "Cargo.toml",
         "launcher/Cargo.toml",
+        "launcher/README.md",
     ] {
         files.push(repo.join(file));
     }
@@ -145,6 +146,28 @@ fn no_source_names_a_horizon_server() {
         "packaging/macos/homebrew-cask.sh".into(),
     ] {
         assert!(!repo.join(&gone).exists(), "{gone} is back");
+    }
+}
+
+/// What a player or an agent reads first sends nobody to Horizon's downloads, website or server,
+/// and no page tells anyone to run an install script of theirs.
+#[test]
+fn no_guide_sends_players_to_horizon() {
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let read = |file: &Path| std::fs::read_to_string(file).unwrap();
+    let site = ["playhorizon", ".dev"].concat();
+    assert!(!read(&repo.join("README.md")).contains(&site));
+    for file in ["README.md", "AGENTS.md"] {
+        assert!(read(&repo.join(file)).contains("FORK-AGENTS.md"), "{file}");
+    }
+    let installer = format!("https://dl.{site}/install/");
+    let mut pages = vec![repo.join("docs")];
+    while let Some(path) = pages.pop() {
+        if path.is_dir() {
+            pages.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+        } else if path.extension().is_some_and(|e| e == "md") {
+            assert!(!read(&path).contains(&installer), "{}", path.display());
+        }
     }
 }
 

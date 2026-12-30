@@ -1,5 +1,7 @@
 # Horizon documentation
 
+> **Horizon Clean:** These pages are upstream's. Where they describe downloads, signed release lists, a mod registry, data collection, cosmetics or an official server, this fork has none: [FORK.md](../FORK.md) says what it does instead.
+
 To play, use [the launcher](../launcher/README.md); the project site is [playhorizon.dev](https://playhorizon.dev). These pages are for developers. See [Contributing](../CONTRIBUTING.md) to report bugs, suggest changes or pick a task.
 
 ## Start here and workflow
@@ -76,7 +78,7 @@ To play, use [the launcher](../launcher/README.md); the project site is [playhor
 - [Memory](memory.md): what holds the game's memory (`horizon-ctl memory`, the `alloc-census` heap census and its measured cost, resident memory in benchmark reports, heap profilers on probes).
 - [Performance platform (Spec P)](perf-platform.md): design for the `.hzperf` capture format, the `horizon-perf` dev tool and the web viewer.
 - [JFR analysis for Java comparisons](profiling.md): profiling vanilla Java runs with Java Flight Recorder when comparing hot paths.
-- [Opt-in data collection](telemetry.md): consent switches (all off by default), what is sent when enabled, the anonymous "I'm playing" ping, *Show me as Horizon*, and in-game bug reports.
+- [Telemetry](telemetry.md): none in Horizon Clean, and what stays local.
 
 ## Launcher and platforms
 

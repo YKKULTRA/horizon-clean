@@ -41,32 +41,7 @@ plan are in [server.md](server.md). For a home server on Proxmox VE, see the
 
 ## 1. Install
 
-Linux (x86-64) and macOS (Apple Silicon or Intel):
-
-```sh
-curl -fsSL https://dl.playhorizon.dev/install/install.sh | sh
-```
-
-Windows (x64 or ARM64), in PowerShell:
-
-```powershell
-irm https://dl.playhorizon.dev/install/install.ps1 | iex
-```
-
-The script picks the machine's x64 or ARM64 archive, including when PowerShell runs under x64 emulation. It installs
-the newest Horizon Nightly that Horizon's signed releases list offers (`--version` picks another listed build),
-downloaded from dl.playhorizon.dev and checked against the SHA-256 the list pins. It needs OpenSSL 3 to check the
-list's signature (on Windows, Git for Windows includes it; on macOS, `brew install openssl@3`) and installs nothing
-without it. It never asks for sudo or administrator rights. It installs:
-
-- the release in `~/.local/share/horizon/releases/<version>` (Windows: `%LOCALAPPDATA%\Horizon`), with
-  `current` pointing at the one in use;
-- `horizon-server` and `horizon-prepare` in `~/.local/bin` (Windows: added to your PATH);
-- a `game-files` folder for the files you prepare, kept across updates.
-
-Options: `--version vX.Y.Z`, `--dir FOLDER`, `--bin FOLDER` (Windows: `-Version`, `-Dir`).
-
-On a Linux host without a release archive (for example, ARM64), build from a Git checkout.
+Horizon Clean publishes no server download and has no install script: build the server from a Git checkout.
 Run these commands at the repository root with Rust installed. The headless engine skips audio
 and controller support, so you don't need the ALSA or udev development packages.
 
@@ -1011,24 +986,8 @@ folder alone.
 
 ## Hosting panels (Pterodactyl, AMP)
 
-The egg installs the server build of the current Nightly (nothing of Mojang's) and runs `horizon-server`
-through `packaging/server/panel-start.sh`: the first start writes `server.toml` from the panel's settings, and the
-port always follows the panel's allocation. Prepare the game files on your own computer (section 2) and upload the
-prepared `26.4.1` folder's contents to `resources/` in the server's files. Set the EULA setting to true before the
-first start: until then the server stops and says why. The settings (world, seed, whitelist, players, operator,
-online mode) are read on the first start; afterwards edit `server.toml`. The panel's Stop sends `stop`, which saves
-the world first.
-
-Import `packaging/server/pterodactyl-egg.json` under Nests. Its Docker image is
-`ghcr.io/ptero-eggs/yolks:debian`. The `HORIZON_VERSION` variable picks the release to install (`nightly`, or a tag);
-it is read at install and reinstall. The install fetches `install.sh` from GitHub and runs it, so it installs only
-what Horizon's signed releases list pins; it installs OpenSSL in the installer container when the image lacks it.
-
-**AMP** (CubeCoders): `packaging/server/amp/` is a template for AMP's generic module, the same setup with AMP's
-words. Its update runs the egg's install script (the release named by "Horizon release", through `install.sh`) and the start runs the same `horizon-start.sh`, with the port from AMP's "Server Port". AMP reads templates
-from the root of a configuration repository: put the five files at the root of a repository of yours (a fork of
-CubeCoders/AMPTemplates, for example), add it under Configuration → Instance Deployment → Configuration Repositories,
-then Fetch latest, and "Horizon" is in the list of applications for a new instance. Linux only, x86-64.
+Horizon Clean has no panel files: upstream's install its published builds. Use the Docker image above, or run
+`horizon-server` as your panel's custom start command.
 
 ## 9. Docker (build it yourself)
 

@@ -26,7 +26,7 @@ Checks depend on which files a change touches.
 - **Signed checksums.** Every release has a `SHA256SUMS` file, a fingerprint of each download, and `SHA256SUMS.sig`, a signature of that list made with Horizon's release key, which only release builds from main can use. The launcher and `horizon-server update` check both before they install anything, and refuse a file that does not match. The very first server install with `install.sh` installs only what Horizon's signed releases list pins, and checks that list's signature.
 - **Not yet signed by Apple or Microsoft.** The macOS app is not notarized by Apple, because it is not signed with a paid Apple developer account, so macOS asks you to confirm the first time ([Install](https://playhorizon.dev/docs/install#download-the-launcher) shows how). The Windows programs are not code-signed either, so Windows may warn you too.
 - **Mods.** Content mods supply data, and WebAssembly mods run in a sandbox. Native mods run with your permissions. The launcher asks before building them locally against the signed SDK for the exact game build. Read the [mod guide](modding/src/how-to/native-mods.md) before installing native code.
-- **Privacy controls.** Performance statistics, crash reports, bug reports and benchmark uploads are opt-in. The anonymous player count and *Show me as Horizon* are on by default. The latter publishes signed-in account presence. *Horizon logos* also looks up other players by default. See [privacy settings](telemetry.md) for the separate controls.
+- **Nothing collected.** Horizon Clean removed data collection, the "I'm playing" ping and account presence, code included. See [Telemetry](telemetry.md).
 
 ## What it doesn't contain
 
