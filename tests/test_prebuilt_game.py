@@ -1327,5 +1327,38 @@ class SdkModuleTests(unittest.TestCase):
                 self.assertIn(name, result.stderr)
 
 
+class SourceSnapshot(unittest.TestCase):
+    """Horizon Clean: the launcher builds the kit from GitHub's snapshot of a commit, a folder without a repository."""
+
+    def setUp(self):
+        self.folder = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.folder)
+        for name, text in {"Cargo.toml": "a", "crates/x/src/lib.rs": "b", ".pin": "p", ".last-used": "",
+                           "horizon-clean.json": "{}"}.items():
+            (self.folder / name).parent.mkdir(parents=True, exist_ok=True)
+            (self.folder / name).write_text(text)
+        environment = patch.dict(os.environ, {prebuilt_game.SOURCE_COMMIT: "c" * 40})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+    def test_the_commit_and_files_come_without_git(self):
+        with patch.object(prebuilt_game.subprocess, "Popen", side_effect=AssertionError("git")), \
+                patch.object(prebuilt_game.subprocess, "run", side_effect=AssertionError("git")):
+            self.assertEqual(prebuilt_game.head(), "c" * 40)
+            self.assertEqual(dict(prebuilt_game.tracked_blobs(self.folder, "c" * 40)),
+                             {"Cargo.toml": b"a", "crates/x/src/lib.rs": b"b"})
+            self.assertEqual(dict(prebuilt_game.tracked_blobs(self.folder, "c" * 40, ("crates/x",))),
+                             {"crates/x/src/lib.rs": b"b"})
+
+    def test_cargo_reads_only_the_sources_configuration(self):
+        with patch.object(prebuilt_game.subprocess, "run") as run:
+            prebuilt_game.run(["cargo", "build", "--locked"], cwd=self.folder)
+        command, kwargs = run.call_args.args[0], run.call_args.kwargs
+        folder = self.folder.resolve()
+        self.assertEqual(command, ["cargo", "build", "--config", str(folder / ".cargo/config.toml"),
+                                   "--manifest-path", str(folder / "Cargo.toml"), "--locked"])
+        self.assertEqual(kwargs["cwd"], folder.anchor)
+
+
 if __name__ == "__main__":
     unittest.main()

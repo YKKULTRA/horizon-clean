@@ -233,6 +233,15 @@ pub(crate) fn legacy_stable_latest(installed: &[String], selected: Option<&str>)
 
 /// Latest follows the newest installed Nightly. Keep an installed fallback until one arrives.
 pub fn latest_for(installed: &[String], selected: Option<&str>) -> Option<String> {
+    // Horizon Clean's own builds before any other: the selected one, else the newest made.
+    use crate::clean_update::{is_clean, newest_installed};
+    if let Some(clean) = installed
+        .iter()
+        .find(|tag| is_clean(tag) && Some(tag.as_str()) == selected)
+        .or_else(|| newest_installed(installed))
+    {
+        return Some(clean.clone());
+    }
     newest(installed, |tag| date_of(tag).is_some())
         .or_else(|| {
             installed
@@ -262,6 +271,28 @@ fn newest(installed: &[String], keep: impl Fn(&str) -> bool) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Horizon Clean's builds come before an upstream Nightly left in the data folder, whatever
+    /// their commit sorts as.
+    #[test]
+    fn a_clean_build_is_followed_before_a_nightly() {
+        let installed: Vec<String> = [
+            "nightly-2026-12-29-0c02067",
+            "clean-0aaaaaaaaaaa",
+            "clean-fbbbbbbbbbbb",
+        ]
+        .map(String::from)
+        .to_vec();
+        for clean in &installed[1..] {
+            assert_eq!(latest_for(&installed, Some(clean)).as_ref(), Some(clean));
+        }
+        let picked = latest_for(&installed, Some(&installed[0])).unwrap();
+        assert!(crate::clean_update::is_clean(&picked), "{picked}");
+        assert_eq!(
+            latest_for(&installed[..1], None).as_ref(),
+            Some(&installed[0])
+        );
+    }
 
     fn release(name: &str, date: &str) -> Release {
         Release {

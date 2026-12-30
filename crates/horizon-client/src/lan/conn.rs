@@ -2511,6 +2511,9 @@ fn configure(
     c.reader.set_read_timeout(Some(READ_TIMEOUT)).map_err(e)?;
     super::flood::reached(super::flood::Stage::Configuration);
     // Configuration.
+    // This process's own player or a splitscreen seat, through memory: no one to hide from, and
+    // the world's mods are checked against this same game's.
+    let open = c.is_memory() || cfg!(test) || !horizon_client_core::exploit_guard::enabled();
     let payload_transport = Transport::new(shared.payload_local.clone(), Side::Server);
     let mut config_io =
         ConfigIo::new(c, payload_transport.clone(), shared.events.clone()).map_err(e)?;
@@ -2532,8 +2535,8 @@ fn configure(
                 let mut w = horizon_protocol::buf::Writer::new();
                 // MinecraftServer.getServerModName: "vanilla" there; a modded
                 // server names itself, and Horizon's says "horizon", as its client does
-                // ("vanilla" too with the Exploit Preventer on).
-                w.string(horizon_client_core::exploit_guard::client_brand());
+                // ("vanilla" to other computers with the Exploit Preventer on).
+                w.string(if open { "horizon" } else { "vanilla" });
                 w.data
             },
         }),
@@ -2557,18 +2560,21 @@ fn configure(
     let mut payload_negotiation = horizon_protocol::payload_negotiation::Negotiation::new(
         payload_transport.local.manifest.clone(),
     );
-    // This build's name goes first, so a Horizon client can name it if the negotiation fails
-    // (crate::build_mismatch). A vanilla client discards it, as it discards the Query.
-    send(
-        c,
-        cfg::Clientbound::CustomPayload(cfg::CustomPayload {
-            channel: crate::build_mismatch::CHANNEL.into(),
-            data: crate::build_mismatch::encode(&crate::build_mismatch::this_build()),
-        }),
-    )?;
-    // Query must precede known packs even for empty installations: a client
-    // answers it before its pack reply, so the barrier cannot overtake its Offer.
-    send_payload_control(c, horizon_protocol::payload_negotiation::Control::Query)?;
+    // With the Exploit Preventer on neither is sent to another computer: both name Horizon.
+    if open {
+        // This build's name goes first, so a Horizon client can name it if the negotiation fails
+        // (crate::build_mismatch). A vanilla client discards it, as it discards the Query.
+        send(
+            c,
+            cfg::Clientbound::CustomPayload(cfg::CustomPayload {
+                channel: crate::build_mismatch::CHANNEL.into(),
+                data: crate::build_mismatch::encode(&crate::build_mismatch::this_build()),
+            }),
+        )?;
+        // Query must precede known packs even for empty installations: a client
+        // answers it before its pack reply, so the barrier cannot overtake its Offer.
+        send_payload_control(c, horizon_protocol::payload_negotiation::Control::Query)?;
+    }
     // Horizon clients announce their list after recognizing our brand, before
     // answering known packs. That reply orders the announcement without a ping.
     let server_mods = horizon_protocol::mod_list::local();

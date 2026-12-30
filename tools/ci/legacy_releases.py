@@ -20,7 +20,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 OUT = ROOT / "crates" / "horizon-release-sign" / "legacy-releases.txt"
-REPO = "horizon-rust/horizon"
+REPO = "YKKULTRA/horizon-clean"
 # A mod index Nightly has only the second one, and Nightlies will (docs/security.md, "The changeover").
 SIGNATURES = {"SHA256SUMS.sig", "SHA256SUMS.v2.sig"}
 HEADER = """\

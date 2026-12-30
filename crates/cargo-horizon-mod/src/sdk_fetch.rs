@@ -583,6 +583,8 @@ impl Trust {
         let mut snapshot = dist_store::snapshot(&records, &anchor)?;
         let mut refreshed = false;
         if let Base::Dist { bases, .. } = base
+            // Horizon Clean has no built-in base: a list another Horizon left here is never renewed.
+            && !bases.is_empty()
             && (refresh || snapshot.releases().is_err())
         {
             let fetch = |url: &str, cap: usize| get(url, cap as u64);
@@ -750,6 +752,8 @@ impl Base {
     /// The hosts to try, in order.
     fn hosts<'a>(&'a self, trust: &'a Trust) -> Vec<Host<'a>> {
         match self {
+            // Nor are that list's own hosts asked.
+            Self::Dist { bases, .. } if bases.is_empty() => Vec::new(),
             Self::Dist { bases, .. } => trust
                 .list
                 .as_ref()

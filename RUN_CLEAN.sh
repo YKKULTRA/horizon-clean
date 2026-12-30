@@ -7,18 +7,22 @@ export HORIZON_LAUNCHER_HOME="$base/userdata/launcher"
 export HORIZON_LAUNCHER_DESKTOP="$base/userdata/desktop"
 export HORIZON_LAUNCHER_NO_SELF_UPDATE=1
 mkdir -p "$HORIZON_HOME" "$HORIZON_LAUNCHER_HOME/versions"
-# The packaged game is registered under the commit it was built from (`clean fork <commit>` in
-# .installed, written by PACKAGE_CLEAN.sh): clean-<7 hex>. Update's own builds are clean-<12 hex>.
-commit="$(sed -n 's/.*clean fork \([0-9a-f]\{7\}\).*/\1/p' "$base/game-build/.installed" 2>/dev/null || true)"
+# The packaged game is installed as the version named after its commit, clean-<7 hex> (Update's own
+# builds are clean-<12 hex>): a folder of its own, hard links to game-build where the disk allows, as
+# the game refuses to run from a linked folder.
+commit="$(sed -n 's/.*"commit": *"\([0-9a-f]\{7\}\).*/\1/p' "$base/game-build/horizon-clean.json" 2>/dev/null || true)"
 name="clean-${commit:-local}"
 versions="$HORIZON_LAUNCHER_HOME/versions"
-# Links an earlier package left to this same game folder, under another name, go.
+# Links packages up to cf51e18 left here go.
 for link in "$versions"/clean-*; do
-    if [[ -L "$link" && "$(readlink -f "$link")" == "$base/game-build" && "$(basename "$link")" != "$name" ]]; then
-        rm -f "$link"
-    fi
+    if [[ -L "$link" ]]; then rm -f "$link"; fi
 done
-ln -sfn "$base/game-build" "$versions/$name"
+if [[ ! -e "$versions/$name/.installed" ]]; then
+    rm -rf "$versions/$name" "$versions/.$name.partial"
+    cp -al "$base/game-build" "$versions/.$name.partial" 2>/dev/null \
+        || { rm -rf "$versions/.$name.partial"; cp -a "$base/game-build" "$versions/.$name.partial"; }
+    mv "$versions/.$name.partial" "$versions/$name"
+fi
 if [[ ! -e "$HORIZON_LAUNCHER_HOME/settings.json" ]]; then
     printf '{"selected":"%s","desktop_entry":false}\n' "$name" > "$HORIZON_LAUNCHER_HOME/settings.json"
 fi

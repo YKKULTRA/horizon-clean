@@ -1761,8 +1761,9 @@ impl Game<'_> {
 }
 
 impl horizon_client::menu::ItemNames for Game<'_> {
+    // Only compared with the rename box's text (`AnvilMenu`): the same name as the box starts with.
     fn hover_name(&self, stack: &ItemStack) -> String {
-        self.stack_hover_name(stack)
+        self.rename_box_name(stack)
     }
 }
 
@@ -1793,8 +1794,12 @@ impl Game<'_> {
         stations::hover_name(&self.pack.names, stack)
     }
     /// [`Self::stack_hover_name`] for the anvil's rename box, whose text goes to the server: with
-    /// the Exploit Preventer on it resolves as a vanilla client's would.
+    /// the Exploit Preventer on it resolves as a vanilla client's would. In this process's own
+    /// world there is no one to hide from.
     fn rename_box_name(&self, stack: &ItemStack) -> String {
+        if self.integrated.is_some() {
+            return self.stack_hover_name(stack);
+        }
         horizon_client::exploit_guard::as_vanilla(|| self.stack_hover_name(stack))
     }
     /// `ItemStack.getStyledHoverName`: the custom name in italics, a part's

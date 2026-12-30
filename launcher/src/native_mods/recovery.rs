@@ -194,6 +194,8 @@ fn published(tag: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c)))
         || horizon_release_sign::Channel::of(tag)
             .is_some_and(|channel| horizon_release_sign::is_build(channel, tag))
+        || (crate::clean_update::is_clean(tag)
+            && tag.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
 }
 
 /// RuntimeError lists all missing or mismatched code packages below one

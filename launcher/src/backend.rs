@@ -3840,6 +3840,10 @@ pub fn client_command_in(tag: &str, home: PathBuf) -> Command {
     // unmodified Horizon build (an imported one) stays silent too.
     cmd.env("HORIZON_TELEMETRY_URL", "off")
         .env("HORIZON_NO_HEARTBEAT", "1");
+    // Nor does one ask Horizon's cosmetics service: this fork's own cosmetics are a local folder.
+    if !crate::clean_update::plays_clean(tag) {
+        cmd.env("HORIZON_COSMETICS", "0");
+    }
     crate::run_leases::mark(&mut cmd, &version_dir(tag));
     strip_launcher_render_env(&mut cmd);
     cmd.current_dir(&home)
@@ -4088,7 +4092,7 @@ pub fn no_version_installed() -> String {
     format!(
         "{} {}",
         tr("No version is installed yet."),
-        tr("Run `horizon-launcher install latest` to get one.")
+        "Press Update on the Versions page, or run `horizon-launcher update-clean`."
     )
 }
 
@@ -5585,9 +5589,10 @@ pub(crate) fn place_staged_at(
     Ok(())
 }
 
-/// The website's install page, where a launcher that can't update itself sends the player.
-pub fn download_page(website: &str) -> String {
-    format!("{}/docs/install", website.trim_end_matches('/'))
+/// How to get this launcher (the repository's README), where one that can't update itself sends the
+/// player.
+pub fn download_page(_website: &str) -> String {
+    horizon_addresses::LAUNCHER_DOWNLOAD.to_owned()
 }
 
 /// Whether this copy of the launcher can't put a new one in its place: its folder is read-only (a

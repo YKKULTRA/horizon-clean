@@ -38,7 +38,8 @@ impl Clean {
 impl Launcher {
     /// Update: the newest commit of the fork's main built from source, then selected. One build at
     /// a time: a native build uses the same cache.
-    pub(crate) fn update_clean(&mut self) {
+    /// `auto`: the launcher's own, at its start (`clean_update::update`).
+    pub(crate) fn update_clean(&mut self, auto: bool) {
         if self.clean.busy() || self.native_step.is_some() {
             return;
         }
@@ -47,7 +48,7 @@ impl Launcher {
         self.clean.started = Some((Instant::now(), 0));
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let result = clean_update::update(|step| {
+            let result = clean_update::update(clean_update::BRANCH, auto, |step| {
                 let _ = tx.send(Msg::CleanProgress(step.label()));
             });
             let _ = tx.send(Msg::Clean(result));
@@ -61,7 +62,7 @@ impl Launcher {
         }
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(Msg::CleanLatest(clean_update::latest()));
+            let _ = tx.send(Msg::CleanLatest(clean_update::latest(clean_update::BRANCH)));
         });
     }
 
@@ -78,17 +79,17 @@ impl Launcher {
         // A build's last step says how long it took.
         let last = self.clean.step.take();
         self.clean.started = None;
+        // Update saved the selection: the window's settings follow it.
+        self.settings.selected = Settings::load().selected;
+        self.releases = Load::Ready(backend::local_releases());
         self.refresh_installed();
         self.reload_instances();
-        self.releases = Load::Ready(backend::local_releases());
         self.clean.done = Some(match result {
             Ok(updated) => {
                 // What it built is the newest commit: Settings says up to date.
                 if let Some(commit) = clean_update::commit_of(updated.game.version()) {
                     self.clean.latest = Some(Ok(commit));
                 }
-                // Update saved the selection: the window's settings follow it.
-                self.settings.selected = Some(updated.game.version().to_owned());
                 let game = match updated.game {
                     clean_update::Outcome::UpToDate(v) => {
                         format!("Up to date: {v} is the newest commit.")
@@ -97,14 +98,17 @@ impl Launcher {
                         format!("{v} is built and selected. {}", last.unwrap_or_default())
                     }
                 };
-                Ok(match updated.launcher {
+                match updated.launcher {
                     // The launcher was rebuilt too: Settings offers the restart.
-                    Some(label) => {
+                    Some(Ok(label)) => {
                         self.self_update = SelfUpdate::Ready(label.clone());
-                        format!("{game} The launcher was rebuilt as {label}: restart it to use it.")
+                        Ok(format!(
+                            "{game} The launcher was rebuilt as {label}: restart it to use it."
+                        ))
                     }
-                    None => game,
-                })
+                    Some(Err(e)) => Err(format!("{game} The launcher could not be rebuilt: {e}")),
+                    None => Ok(game),
+                }
             }
             Err(e) => Err(format!("Update failed: {e}")),
         });
@@ -113,7 +117,13 @@ impl Launcher {
     /// The newest commit a check found, when the version in use was built from another.
     fn newer_clean(&self) -> Option<&String> {
         let latest = self.clean.latest.as_ref()?.as_ref().ok()?;
-        let current = self.selected().and_then(|v| clean_update::commit_of(v));
+        // What an instance plays may be a native build on this version: the launcher's own
+        // selection says which version is in use.
+        let current = self
+            .settings
+            .selected
+            .as_deref()
+            .and_then(clean_update::commit_of);
         (current.as_ref() != Some(latest)).then_some(latest)
     }
 
@@ -139,7 +149,7 @@ impl Launcher {
         let right = (!self.clean.busy() && self.native_step.is_none()).then(|| {
             button("clean-update", "Update", Kind::Primary, &t)
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.update_clean();
+                    this.update_clean(false);
                     cx.notify();
                 }))
                 .into_any_element()
@@ -180,7 +190,7 @@ impl Launcher {
             if newer.is_some() {
                 button("settings-clean-update", "Update", Kind::Secondary, &t)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.update_clean();
+                        this.update_clean(false);
                         cx.notify();
                     }))
                     .into_any_element()

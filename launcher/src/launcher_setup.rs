@@ -390,7 +390,7 @@ impl Launcher {
             this.check_updates(ReleaseCheck::Load);
             // Horizon Clean: only when the player turned on automatic updates.
             if this.settings.auto_update_clean() {
-                this.update_clean();
+                this.update_clean(true);
             }
             this.mods_auto_update();
             if home::getting_ready_preview() {

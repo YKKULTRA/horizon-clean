@@ -872,7 +872,11 @@ enum Cmd {
     /// Horizon Clean: build the newest commit of this fork's main branch on GitHub from source
     /// with the launcher's own Rust, install it as clean-<commit> and select it. Nothing else
     /// builds or updates by itself
-    UpdateClean,
+    UpdateClean {
+        /// Another branch of this fork, to try a change before it is merged
+        #[arg(long, default_value = horizon_launcher::clean_update::BRANCH)]
+        branch: String,
+    },
     /// Show a release's patch notes (default: the newest)
     Notes { tag: Option<String> },
     /// Show the website, documentation and Discord links
@@ -1856,10 +1860,10 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
             .map_err(|error| error.to_string())?;
             return attached(cmd);
         }
-        Cmd::UpdateClean => {
+        Cmd::UpdateClean { branch } => {
             use horizon_launcher::clean_update;
             let started = std::time::Instant::now();
-            let updated = clean_update::update(|step| {
+            let updated = clean_update::update(&branch, false, |step| {
                 let secs = started.elapsed().as_secs();
                 eprintln!("[{:>2}:{:02}] {}", secs / 60, secs % 60, step.label())
             })?;
@@ -1872,7 +1876,7 @@ fn execute(command: Cmd, as_json: bool) -> Result<i32, String> {
                     started.elapsed().as_secs_f64()
                 ),
             }
-            if let Some(label) = updated.launcher {
+            if let Some(label) = updated.launcher.transpose()? {
                 println!("The launcher was rebuilt as {label}: start it again to use it.");
             }
         }

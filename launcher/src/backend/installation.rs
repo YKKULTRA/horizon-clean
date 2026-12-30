@@ -138,12 +138,25 @@ pub(crate) fn step(name: &str) -> Result<(), String> {
 pub(crate) fn install_folder(tag: &str, folder: &Path) -> Result<(), String> {
     let _publication =
         crate::run_leases::installation().map_err(crate::native_mods::cache_error)?;
+    if in_use(tag) {
+        return Err(format!("{tag} is running: quit it, then try again."));
+    }
     let target = version_dir(tag);
     let replacing = version_lock(tag, true)?;
-    if target.exists() {
-        fs::remove_dir_all(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    // The old folder is moved aside whole and back if the new one can't go in.
+    let aside = versions_dir().join(format!(".{tag}.replaced"));
+    let _ = fs::remove_dir_all(&aside);
+    let had = target.exists();
+    if had {
+        fs::rename(&target, &aside).map_err(|e| format!("{}: {e}", target.display()))?;
     }
-    fs::rename(folder, &target).map_err(|e| format!("{}: {e}", target.display()))?;
+    if let Err(e) = fs::rename(folder, &target) {
+        if had {
+            let _ = fs::rename(&aside, &target);
+        }
+        return Err(format!("{}: {e}", target.display()));
+    }
+    let _ = fs::remove_dir_all(&aside);
     crate::run_leases::publish(&target).map_err(crate::native_mods::cache_error)?;
     fs::write(target.join(COMPLETE), "").map_err(|e| e.to_string())?;
     drop(replacing);

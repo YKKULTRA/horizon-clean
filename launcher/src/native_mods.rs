@@ -1887,8 +1887,9 @@ pub(crate) fn exclusive_build() -> Result<crate::native_cache::Cache, String> {
             }
             e => cache_error(e),
         })?;
-    begin_log()?;
-    Ok(cache)
+    clear_log()?;
+    let home = rust_toolchain::share_moved_cargo_home().map_err(cache_error)?;
+    Ok(cache.holding(home))
 }
 
 /// Stops the build under way: its command is killed and the build ends with [`CANCELLED`].
@@ -3235,6 +3236,12 @@ fn pipeline(
     let judging = std::time::Instant::now();
     let mut fitted: Vec<String> = Vec::new();
     let mut untested: Vec<String> = Vec::new();
+    if clean {
+        // Made for another commit: the compile is the check, and one that fails is left out.
+        let other = |project: &&api::Project<'_>| project.bundle.native().horizon != revision;
+        let ids = projects.iter().filter(other);
+        untested.extend(ids.map(|project| project.bundle.manifest.id.clone()));
+    }
     // Only the window can offer recovery after startup fails.
     let can_recover = target == Target::Client && options.interactive && !options.external_source;
     if let Some(sdk) = &sdk {
@@ -3411,6 +3418,10 @@ fn pipeline(
     if target == Target::Client {
         // Without the list nothing is known about a revision, and the build says so below.
         let known = |revision: &str| {
+            // Horizon Clean applies every mod with its own copy at MIXINS_REV.
+            if clean {
+                return true;
+            }
             let key = format!("horizon-mixins@{revision}");
             let has = listed(|lists| Ok(lists.releases()?.objects.contains_key(&key)));
             revision == MIXINS_REV || has.unwrap_or(true)
@@ -3428,14 +3439,17 @@ fn pipeline(
             return Err(blame_on(Stopped::because(id, why), found));
         }
     }
-    let mixins = newest(
-        &mods,
-        "horizon-mixins",
-        |b| Some(&b.native().mixins),
-        || Ok(MIXINS_REV.into()),
-        Some(MIXINS_REV),
-        |r| committed(&format!("horizon-mixins@{r}")),
-    )?;
+    let mixins = match clean {
+        true => MIXINS_REV.to_owned(),
+        false => newest(
+            &mods,
+            "horizon-mixins",
+            |b| Some(&b.native().mixins),
+            || Ok(MIXINS_REV.into()),
+            Some(MIXINS_REV),
+            |r| committed(&format!("horizon-mixins@{r}")),
+        )?,
+    };
     timed("native.pins", pinning)?;
     let lookup = std::time::Instant::now();
     // Keep developer provenance distinct from a signed base at the same source commit.

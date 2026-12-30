@@ -668,15 +668,20 @@ fn native_refusal(
     if build.is_some_and(|build| pin == Some(build.commit.as_str())) {
         return Ok(None);
     }
-    let build = build.filter(|build| build.prepare()).ok_or_else(|| {
-        crate::i18n::tr("The build's mod tools couldn't be read. Check your internet connection.")
-            .to_owned()
-    })?;
     let patch = bundle
         .manifest
         .native
         .as_ref()
         .is_some_and(|n| !n.mixin.is_empty() || !n.module.is_empty() || !n.bridge.is_empty());
+    if build.is_some_and(|build| build.clean) {
+        found.untested = true;
+        found.trial = patch;
+        return Ok(None);
+    }
+    let build = build.filter(|build| build.prepare()).ok_or_else(|| {
+        crate::i18n::tr("The build's mod tools couldn't be read. Check your internet connection.")
+            .to_owned()
+    })?;
     Ok(match build.compare(bundle, stop)? {
         Some(fit::Verdict::Untested { .. }) => {
             found.untested = true;

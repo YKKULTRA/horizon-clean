@@ -48,7 +48,7 @@ GAME = "horizon-mod-host"
 OFFICIAL = "horizon-official"
 # Crates the parts and the game's library must share, never compile twice: the hooks' registries, the facade the
 # parts reach them through, and the two crates both the game and a part use (Play with Friends, telemetry).
-SHARED_ONCE = ("horizon_hooks", "horizon_platform", "horizon_friends", "horizon_telemetry")
+SHARED_ONCE = ("horizon_hooks", "horizon_platform", "horizon_friends")
 # What a start without prepared files prints only when the official parts registered with the game's hooks:
 # horizon-official-servers' `get_the_game` (loading_screen.rs `missing_resources`).
 OFFICIAL_PARTS = "Horizon is started from its launcher"
@@ -119,7 +119,19 @@ CALLS = "calls.json"
 XZ_PRESET = 6
 
 
+# Horizon Clean: the commit a source folder without a repository holds (the launcher builds the kit from GitHub's
+# snapshot of it, `clean_update.rs`). Unset, the checkout's Git says it.
+SOURCE_COMMIT = "HORIZON_SOURCE_COMMIT"
+
+
 def run(command: list[str], **kwargs) -> str:
+    if os.environ.get(SOURCE_COMMIT) and command[0] == "cargo" and kwargs.get("cwd"):
+        # The launcher's build: only the source's own Cargo configuration applies, never the player's ~/.cargo or
+        # one in a folder above, which could change the compiler or profile the mods must match.
+        folder = Path(kwargs["cwd"]).resolve()
+        command = [*command[:2], "--config", str(folder / ".cargo/config.toml"),
+                   "--manifest-path", str(folder / "Cargo.toml"), *command[2:]]
+        kwargs["cwd"] = folder.anchor
     print("+", " ".join(command), flush=True)
     return subprocess.run(command, check=True, text=True, stdout=subprocess.PIPE, **kwargs).stdout
 
@@ -145,17 +157,12 @@ def package_format(root: Path) -> int:
     return int(text)
 
 
-# Horizon Clean: the commit a source folder without a repository holds (the launcher builds the kit from GitHub's
-# snapshot of it, `clean_update.rs`). Unset, the checkout's Git says it.
-SOURCE_COMMIT = "HORIZON_SOURCE_COMMIT"
-
-
 def snapshot_blobs(root: Path, paths: tuple[str, ...]):
     """`tracked_blobs` for a source folder without a repository: its regular files, but the launcher's own marks."""
     for file in sorted(root.rglob("*")):
         name = file.relative_to(root).as_posix()
         wanted = not paths or any(name == path or name.startswith(path + "/") for path in paths)
-        if wanted and file.is_file() and not file.is_symlink() and name not in (".pin", "horizon-clean.json"):
+        if wanted and file.is_file() and not file.is_symlink() and name not in (".pin", ".last-used", "horizon-clean.json"):
             yield name, file.read_bytes()
 
 
@@ -642,7 +649,9 @@ def build(out: Path, server: bool) -> None:
     messages = run(
         command,
         cwd=staged,
-        env={**environment, "HORIZON_GAME_BUILD_ID": head(), "RUSTFLAGS": flags + " -D warnings", "CARGO_TARGET_DIR": str(target_dir)},
+        env={**environment, "HORIZON_GAME_BUILD_ID": head(), # A warning is this fork's to fix, not a reason to fail a player's build.
+             "RUSTFLAGS": flags if os.environ.get(SOURCE_COMMIT) else flags + " -D warnings",
+             "CARGO_TARGET_DIR": str(target_dir)},
     )
     artifacts = list(map(json.loads, messages.splitlines()))
     compiled_once(artifacts, target_dir / host)

@@ -102,6 +102,8 @@ pub enum BuildCache {
     Rust,
     Cargo,
     Scratch,
+    /// Horizon Clean's source, compile folders and native-mod kits (`clean_update`).
+    Clean,
 }
 
 impl BuildCache {
@@ -116,12 +118,13 @@ impl BuildCache {
             Self::Rust => "rust",
             Self::Cargo => "cargo",
             Self::Scratch => "tmp",
+            Self::Clean => "native/horizon-clean",
         }
     }
 
     fn access(self, path: &Path) -> Result<Access, Error> {
         match self {
-            Self::Rust | Self::Cargo | Self::Scratch => Ok(Access::BuildTools),
+            Self::Rust | Self::Cargo | Self::Scratch | Self::Clean => Ok(Access::BuildTools),
             _ => Access::for_unit(path),
         }
     }

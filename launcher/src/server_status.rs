@@ -46,6 +46,10 @@ pub fn players_at(
 /// A server's players by its server-list status ping, as the game's Multiplayer list sends it
 /// (through the address's SRV record), with a 3-second timeout. None when it doesn't answer.
 pub fn ask(address: &str) -> Option<Players> {
+    // Horizon Clean never contacts Horizon's servers, not even one an upstream install listed.
+    if crate::clean_update::is_horizon_server(address) {
+        return None;
+    }
     let (host, port) = split_address(address)?;
     let (host, port) = horizon_platform::protocol::server_redirect(&host, port);
     players_at(address, (&host, port), Duration::from_secs(3)).ok()

@@ -23,7 +23,11 @@ cp research-lock.json LICENSE THIRD_PARTY_NOTICES.md "$out/game-build/"
 cp -a LICENSES "$out/game-build/"
 cp FORK.md "$out/README.md"
 base="$(sed -n 's/^upstream_commit=//p' CLEAN_VERSION)"
-printf 'Source base: %s; clean fork %s\n' "$base" "$(git rev-parse HEAD)" > "$out/game-build/.installed"
+# As the launcher's Update leaves a version folder: an empty completion marker (the game refuses any
+# other) and the commit in horizon-clean.json.
+: > "$out/game-build/.installed"
+printf '{"repo":"YKKULTRA/horizon-clean","commit":"%s","base":"%s"}\n' "$(git rev-parse HEAD)" "$base" > "$out/game-build/horizon-clean.json"
+rm -rf "$out/game-build/tools/ci"
 cp RUN_CLEAN.sh "$out/run-clean"
 chmod 755 "$out/run-clean"
 # Every change from the upstream base: this fork's commits, then any uncommitted edits.

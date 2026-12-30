@@ -16,6 +16,9 @@ pub(crate) fn resolve(
     if let Some(raw) = env_id {
         return resolve_from_env(raw);
     }
+    if let Some(resolved) = resolve_from_snapshot(manifest_dir) {
+        return Ok(resolved);
+    }
 
     let git_error = match Command::new(git_program)
         .args(["rev-parse", "HEAD"])
@@ -62,6 +65,25 @@ fn resolve_from_env(raw: &str) -> Result<Resolved, String> {
     Ok(Resolved {
         commit,
         watch_paths: Vec::new(),
+    })
+}
+
+/// Horizon Clean: the commit the launcher's Update recorded in the source snapshot it compiles
+/// (`horizon-clean.json` in the source's root, never in a checkout). Launchers from before
+/// `HORIZON_GAME_BUILD_ID` was needed leave only that.
+fn resolve_from_snapshot(manifest_dir: &Path) -> Option<Resolved> {
+    let record = manifest_dir.parent()?.parent()?.join("horizon-clean.json");
+    let text = fs::read_to_string(&record).ok()?;
+    let commit = text
+        .split_once("\"commit\"")?
+        .1
+        .split('"')
+        .nth(1)?
+        .to_owned();
+    validate_oid(&commit).ok()?;
+    Some(Resolved {
+        commit,
+        watch_paths: vec![record],
     })
 }
 
@@ -325,6 +347,21 @@ mod tests {
         let resolved = resolve_from_env("  custom-build-123  ").unwrap();
         assert_eq!(resolved.commit, "custom-build-123");
         assert!(resolved.watch_paths.is_empty());
+    }
+
+    #[test]
+    fn a_source_snapshot_names_its_commit() {
+        let root = std::env::temp_dir().join(format!("horizon-snapshot-{}", std::process::id()));
+        let krate = root.join("crates/horizon-mod-host");
+        fs::create_dir_all(&krate).unwrap();
+        assert!(resolve_from_snapshot(&krate).is_none());
+        let commit = "160f5ae5c96e6b79fba79d6b3c6937fd4e1c2f69";
+        let record = root.join("horizon-clean.json");
+        fs::write(&record, format!(r#"{{"commit":"{commit}"}}"#)).unwrap();
+        assert_eq!(resolve_from_snapshot(&krate).unwrap().commit, commit);
+        fs::write(&record, r#"{"commit":"160f5ae"}"#).unwrap();
+        assert!(resolve_from_snapshot(&krate).is_none());
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

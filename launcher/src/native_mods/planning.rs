@@ -188,7 +188,17 @@ pub fn update_check(home: &Path, on: &str, to: &str) -> Result<UpdateCheck, Fail
         // mods don't fit, and leaves those out.
         let verdicts = projects
             .iter()
-            .map(|p| (p.bundle.manifest.id.clone(), fit::Verdict::MadeFor))
+            .map(|p| {
+                let made_for = p.bundle.native().horizon.clone();
+                let verdict = match made_for == revision {
+                    true => fit::Verdict::MadeFor,
+                    false => fit::Verdict::Untested {
+                        made_for,
+                        misfits: Vec::new(),
+                    },
+                };
+                (p.bundle.manifest.id.clone(), verdict)
+            })
             .collect();
         (verdicts, to.to_owned())
     } else {

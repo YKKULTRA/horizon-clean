@@ -64,7 +64,6 @@ usage: cargo horizon-mod <command>
   internals sync [--repo <path>]
   use-jar <path> [--take <prefix>]...
   wasm-std <out.wasm>
-  registry build|review|check|list
 
 The modding book: https://github.com/YKKULTRA/horizon-clean/blob/main/docs/modding/src/introduction.md
 ";

@@ -1085,7 +1085,17 @@ impl Game<'_> {
         if matches!(self.profile.link, ServerLink::Pending) {
             self.join_server_capture();
         }
-        if !self.profile.hardware_warmed {
+        // Horizon Clean: the computer is looked at only for a capture the player asked for.
+        let wanted = self.profile.perf.capturing()
+            || [
+                ENV_DIR,
+                ENV_TRACE,
+                client_perf::ENV_PASS_TIMING,
+                client_perf::ENV_PASS_DETAIL,
+            ]
+            .iter()
+            .any(|var| std::env::var_os(var).is_some());
+        if wanted && !self.profile.hardware_warmed {
             self.profile.hardware_warmed = true;
             server_perf::warm_hardware();
         }

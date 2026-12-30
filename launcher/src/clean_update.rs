@@ -118,11 +118,12 @@ impl Outcome {
 }
 
 /// What an Update did: the game, and the launcher's new version when it rebuilt the launcher too
-/// (it takes this one's place on disk; the next start runs it).
+/// (it takes this one's place on disk; the next start runs it), or why it couldn't be: the game is
+/// updated all the same.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Updated {
     pub game: Outcome,
-    pub launcher: Option<String>,
+    pub launcher: Option<Result<String, String>>,
 }
 
 /// The commit of this fork the running launcher was built from (CLEAN_BUILD.sh and Update set
@@ -147,6 +148,11 @@ pub fn launcher_label(stage: &Path, commit: &str) -> String {
 /// Whether `version` is a Horizon Clean build (Update's, or the portable package's).
 pub fn is_clean(version: &str) -> bool {
     version.starts_with(PREFIX)
+}
+
+/// Whether `version` runs this fork's code: a clean build, or a native build made on one.
+pub fn plays_clean(version: &str) -> bool {
+    is_clean(version) || native_mods::about(version).is_some_and(|about| is_clean(&about.base))
 }
 
 /// The version a build of `commit` installs as.
@@ -194,15 +200,25 @@ pub fn newest_installed(installed: &[String]) -> Option<&String> {
     })
 }
 
-/// The newest commit of [`BRANCH`] on GitHub.
-pub fn latest() -> Result<String, String> {
-    let url = format!("https://api.github.com/repos/{REPO}/commits/{BRANCH}");
+/// The newest commit of `branch` on GitHub.
+pub fn latest(branch: &str) -> Result<String, String> {
+    let named = |c: char| c.is_ascii_alphanumeric() || "-_./".contains(c);
+    if branch.is_empty() || !branch.chars().all(named) || branch.contains("..") {
+        return Err(format!("{branch:?} is not a branch name."));
+    }
+    let url = format!("https://api.github.com/repos/{REPO}/commits/{branch}");
     let commit: serde_json::Value = backend::get(&url)?.into_json().map_err(|e| e.to_string())?;
     commit["sha"]
         .as_str()
         .filter(|s| is_commit(s))
         .map(str::to_owned)
-        .ok_or_else(|| format!("GitHub didn't name the newest commit of {REPO} {BRANCH}."))
+        .ok_or_else(|| format!("GitHub didn't name the newest commit of {REPO} {branch}."))
+}
+
+/// Whether version folder `dir` holds everything Update installs now. One an older launcher built
+/// has no wasm runtime: the same commit is built again.
+fn whole(dir: &Path) -> bool {
+    dir.join(WASM_STD).is_file()
 }
 
 /// The commit's source: GitHub's snapshot of `commit`, unpacked into one folder every build
@@ -230,17 +246,23 @@ fn stage(commit: &str) -> Result<PathBuf, String> {
 
 /// Update: the newest commit of [`BRANCH`] built (once) and selected, with every instance that
 /// played a clean build moved to it, and the launcher rebuilt from the same commit when it was
-/// built from another. `progress` hears each step.
-pub fn update(progress: impl Fn(Step)) -> Result<Updated, String> {
+/// built from another. `branch` is [`BRANCH`] but for trying a change before it is merged; `auto`
+/// is the launcher's own Update at its start, which switches versions only when it built a new one,
+/// so going back to an older build lasts. `progress` hears each step.
+pub fn update(branch: &str, auto: bool, progress: impl Fn(Step)) -> Result<Updated, String> {
     let started = std::time::Instant::now();
     progress(Step::Checking);
-    let commit = latest()?;
-    let have = backend::installed()
-        .into_iter()
-        .find(|v| is_clean(v) && commit_of(v).as_deref() == Some(commit.as_str()));
+    let commit = latest(branch)?;
+    let have = backend::installed().into_iter().find(|v| {
+        is_clean(v)
+            && commit_of(v).as_deref() == Some(commit.as_str())
+            && whole(&backend::version_dir(v))
+    });
     let launcher_current = LAUNCHER_COMMIT == Some(commit.as_str());
     if let (Some(have), true) = (&have, launcher_current) {
-        follow(have)?;
+        if !auto {
+            follow(have)?;
+        }
         return Ok(Updated {
             game: Outcome::UpToDate(have.clone()),
             launcher: None,
@@ -260,12 +282,10 @@ pub fn update(progress: impl Fn(Step)) -> Result<Updated, String> {
             Outcome::Built(version)
         }
     };
-    follow(game.version())?;
-    let launcher = if launcher_current {
-        None
-    } else {
-        Some(build_launcher(&rust, &stage, &commit, &progress)?)
-    };
+    if !auto || matches!(game, Outcome::Built(_)) {
+        follow(game.version())?;
+    }
+    let launcher = (!launcher_current).then(|| build_launcher(&rust, &stage, &commit, &progress));
     prune(game.version());
     progress(Step::Done(started.elapsed().as_secs()));
     Ok(Updated { game, launcher })
@@ -395,9 +415,10 @@ fn fill(folder: &Path, stage: &Path, built: &Path, commit: &str) -> Result<(), S
             fs::copy(&from, &to).map_err(|e| format!("{path}: {e}"))?;
         }
     }
+    // Upstream's CI scripts name Horizon's servers, and nothing in a version folder reads them.
+    let _ = fs::remove_dir_all(folder.join("tools/ci"));
     let record = serde_json::json!({
         "repo": REPO,
-        "branch": BRANCH,
         "commit": commit,
         "profile": "release",
         "rust": rust_toolchain::VERSION,
@@ -449,12 +470,34 @@ pub(crate) fn kit(
     let kits = build_root().join("kit");
     let name = format!("{}-{}", &commit[..commit.len().min(12)], target.name());
     let kit = kits.join(&name);
-    if kit.join(KIT_DONE).is_file() {
+    // Another Rust or package layout can't use a kit made before it.
+    let mark = format!(
+        "{commit} {} {}",
+        rust_toolchain::VERSION,
+        horizon_platform::mod_package::sdk::PACKAGE_FORMAT
+    );
+    if fs::read_to_string(kit.join(KIT_DONE)).is_ok_and(|made| made == mark) {
         return Ok(kit);
     }
     let python = python()?;
+    if target == native_mods::Target::Client && !runs("cmake", &["--version"]) {
+        return Err(
+            "Horizon Clean builds the native-mod kit itself, and that needs CMake: install it and \
+             build again."
+                .into(),
+        );
+    }
     progress(Step::Source(commit.to_owned()));
     let stage = stage(commit)?;
+    if !fs::read_to_string(stage.join("tools/prebuilt_game.py"))
+        .is_ok_and(|script| script.contains("HORIZON_SOURCE_COMMIT"))
+    {
+        return Err(format!(
+            "{} is too old to build native mods with this launcher: press Update on the Versions \
+             page, then build again.",
+            version_for(commit)
+        ));
+    }
     let _ = fs::remove_dir_all(&kit);
     fs::create_dir_all(&kits).map_err(|e| format!("{}: {e}", kits.display()))?;
     let partial = kits.join(format!(".{name}.partial"));
@@ -467,7 +510,20 @@ pub(crate) fn kit(
     .inspect_err(|_| {
         let _ = fs::remove_dir_all(&partial);
     })?;
-    fs::write(partial.join(KIT_DONE), commit).map_err(|e| e.to_string())?;
+    for entry in fs::read_dir(partial.join("deps"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .contains("horizon_mod_host")
+        {
+            refuse_horizon_hosts(&entry.path())?;
+        }
+    }
+    fs::write(partial.join(KIT_DONE), mark).map_err(|e| e.to_string())?;
     fs::rename(&partial, &kit).map_err(|e| format!("{}: {e}", kit.display()))?;
     // One kit is over a gigabyte: another commit's goes. Its mods' builds are already installed.
     for old in fs::read_dir(&kits).into_iter().flatten().flatten() {
@@ -482,7 +538,7 @@ pub(crate) fn kit(
     Ok(kit)
 }
 
-/// Marks a finished kit: it names the commit.
+/// Marks a finished kit: it names the commit, the Rust and the package layout.
 const KIT_DONE: &str = ".horizon-clean-kit";
 
 fn kit_command(
@@ -511,28 +567,43 @@ fn kit_command(
     cmd
 }
 
+/// Whether `program` is here and does `args` without an error.
+fn runs(program: &str, args: &[&str]) -> bool {
+    use std::process::Stdio;
+    crate::process::command(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 /// Python 3.11 or newer, which the kit's build script needs (`tomllib`).
 fn python() -> Result<PathBuf, String> {
+    const NEW_ENOUGH: &str = "import sys, tomllib; sys.exit(sys.version_info < (3, 11))";
     ["python3", "python"]
         .into_iter()
-        .find(|name| {
-            crate::process::command(name)
-                .args([
-                    "-c",
-                    "import sys, tomllib; sys.exit(sys.version_info < (3, 11))",
-                ])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .is_ok_and(|status| status.success())
-        })
+        .find(|name| runs(name, &["-c", NEW_ENOUGH]))
         .map(PathBuf::from)
         .ok_or_else(|| {
             "Horizon Clean builds the native-mod kit itself, and that needs Python 3.11 or newer: \
              install Python and build again."
                 .into()
         })
+}
+
+/// Whether `address`, a server's as the player listed it, is one of Horizon's: never asked for its
+/// status, also when an upstream Horizon once put it in the list.
+pub(crate) fn is_horizon_server(address: &str) -> bool {
+    let site = ["playhorizon", ".dev"].concat();
+    let host = address.trim().to_ascii_lowercase();
+    let host = host
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('.');
+    host == site || host.ends_with(&format!(".{site}"))
 }
 
 /// Refuses a built program that names a host of Horizon's website: Horizon Clean never contacts
@@ -749,6 +820,28 @@ mod tests {
             words(&kit(native_mods::Target::Server)),
             "tools/prebuilt_game.py build /kit --server"
         );
+    }
+
+    #[test]
+    fn horizons_own_servers_are_known_by_address() {
+        let site = ["playhorizon", ".dev"].concat();
+        for (address, theirs) in [
+            (site.clone(), true),
+            (format!("Play.{site}:25565"), true),
+            (format!("play.{site}."), true),
+            (format!("not{site}"), false),
+            (format!("{site}.example.org"), false),
+            ("mc.example.org".into(), false),
+        ] {
+            assert_eq!(is_horizon_server(&address), theirs, "{address}");
+        }
+    }
+
+    #[test]
+    fn only_a_branch_name_reaches_github() {
+        for bad in ["", "main?x", "../../other/repo", "a b"] {
+            assert!(latest(bad).unwrap_err().contains("branch name"), "{bad}");
+        }
     }
 
     #[test]

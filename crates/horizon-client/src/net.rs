@@ -843,6 +843,18 @@ impl Session {
     /// does not tell the game whether the server will accept the action.
     #[doc(hidden)]
     pub fn try_send(&self, packet: play::Serverbound) -> bool {
+        // With the Exploit Preventer on, no server is sent a payload of Horizon's own.
+        if exploit_preventer()
+            && matches!(&packet, play::Serverbound::CustomPayload(p) if p.channel.starts_with(HORIZON_NAMESPACE))
+            && self
+                .writer
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|w| w.framing() != horizon_protocol::connection::Framing::Memory)
+        {
+            return false;
+        }
         if self.debug
             && !matches!(
                 packet,
@@ -2413,6 +2425,14 @@ fn receive_play(
                 )?;
                 continue;
             }
+            if hidden_payload(
+                exploit_preventer() && !reader.is_memory(),
+                id,
+                horizon_protocol::ids::play::clientbound::CUSTOM_PAYLOAD,
+                &payload,
+            ) {
+                continue;
+            }
             let packet = match play::Clientbound::decode_with_payload_codecs(
                 id,
                 &payload,
@@ -2925,6 +2945,9 @@ fn configure(
     let mut content_verified = false;
     let mut announced_mods = false;
     let mut reset_chat = false;
+    // This process's own world is no server to hide from: single player and splitscreen join it
+    // through memory.
+    let guarded = exploit_preventer() && !reader.is_memory();
     payloads.begin_configuration();
     crate::chunk_ref_net::close();
     let mut negotiation =
@@ -2972,6 +2995,14 @@ fn configure(
     // no unsolicited extension traffic.
     loop {
         let (id, payload) = reader.recv().map_err(|e| connection_lost(e, lang))?;
+        if hidden_payload(
+            guarded,
+            id,
+            horizon_protocol::ids::configuration::clientbound::CUSTOM_PAYLOAD,
+            &payload,
+        ) {
+            continue;
+        }
         match cfg::Clientbound::decode_with_payload_codecs(id, &payload, &payloads.local.codecs)
             .map_err(|e| connection_lost(e, lang))?
         {
@@ -3056,7 +3087,7 @@ fn configure(
                 if p.channel == "minecraft:brand"
                     && horizon_protocol::buf::Reader::new(&p.data)
                         .string(32767)
-                        .is_ok_and(|brand| answers_horizon(&brand, exploit_preventer()))
+                        .is_ok_and(|brand| answers_horizon(&brand, guarded))
                 {
                     if let Some(control) = negotiation.require_protocol() {
                         send_control(control, &mut build_sent)?;
@@ -3228,6 +3259,21 @@ fn exploit_preventer() -> bool {
 fn answers_horizon(brand: &str, guarded: bool) -> bool {
     !guarded && horizon_server_brand(brand)
 }
+
+/// Whether the custom payload in `payload`, a packet `id` where `custom` is the phase's custom
+/// payload, is one of Horizon's own that a vanilla client doesn't know and ignores. With the
+/// Exploit Preventer on it is dropped unread: an answer, or the disconnect a malformed one
+/// causes, would tell any server that this is Horizon.
+fn hidden_payload(guarded: bool, id: i32, custom: i32, payload: &[u8]) -> bool {
+    guarded
+        && id == custom
+        && horizon_protocol::buf::Reader::new(payload)
+            .string(32767)
+            .is_ok_and(|channel| channel.starts_with(HORIZON_NAMESPACE))
+}
+
+/// The namespace of Horizon's own payload channels.
+const HORIZON_NAMESPACE: &str = "horizon:";
 
 /// A server brand this client negotiates Horizon's protocol with. Velocity
 /// appends ` (Velocity)` to the brand the server sent, so we accept both
@@ -4208,6 +4254,32 @@ mod tests {
             assert!(!answers_horizon(brand, true), "{brand}");
         }
         assert!(!answers_horizon("vanilla", false));
+        // Nor by answering, or choking on, a payload only Horizon knows.
+        let custom = |channel: &str| {
+            let mut w = horizon_protocol::buf::Writer::new();
+            w.string(channel);
+            w.data.extend([0xff; 3]);
+            w.data
+        };
+        for channel in [
+            crate::build_mismatch::CHANNEL,
+            crate::content_identity::CHANNEL,
+            crate::lod_net::CHANNEL,
+            horizon_protocol::payload_negotiation::CHANNEL,
+            horizon_protocol::chunk_ref::CHANNEL,
+            horizon_protocol::viewed_levels::CHANNEL,
+            horizon_protocol::menu_extra::CHANNEL,
+            horizon_protocol::quiet::CHANNEL,
+        ] {
+            assert!(hidden_payload(true, 24, 24, &custom(channel)), "{channel}");
+            assert!(
+                !hidden_payload(false, 24, 24, &custom(channel)),
+                "{channel}"
+            );
+            assert!(!hidden_payload(true, 25, 24, &custom(channel)), "{channel}");
+        }
+        assert!(!hidden_payload(true, 24, 24, &custom("minecraft:brand")));
+        assert!(!hidden_payload(true, 24, 24, &custom("worldedit:cui")));
         assert!(
             horizon_client_core::exploit_guard::enabled(),
             "on by default"

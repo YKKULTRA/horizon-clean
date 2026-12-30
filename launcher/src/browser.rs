@@ -353,9 +353,6 @@ pub trait Source: Send + Sync {
 /// What the launcher says wherever CurseForge would be.
 pub const CURSEFORGE_UNAVAILABLE: &str =
     "CurseForge search and downloads are unavailable in the mod browser.";
-/// What Modrinth answers for shader packs: its Iris and OptiFine ones don't run on Horizon.
-pub const SHADERS_ON_HORIZON: &str =
-    "Iris and OptiFine shader packs don't run on Horizon. It runs packs made for its own shader API: add one from a file.";
 const SHADER_LOADERS: [&str; 2] = ["iris", "optifine"];
 
 /// The sources this launcher uses: Modrinth. Horizon Clean has no Horizon registry (its index and

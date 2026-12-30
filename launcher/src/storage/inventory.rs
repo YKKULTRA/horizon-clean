@@ -7,7 +7,7 @@ use crate::{backend, instances, native_mods};
 use serde::Serialize;
 use std::sync::Arc;
 
-const BUILD_CACHES: [BuildCache; 9] = [
+const BUILD_CACHES: [BuildCache; 10] = [
     BuildCache::Source,
     BuildCache::Tools,
     BuildCache::PrebuiltOutput,
@@ -17,6 +17,7 @@ const BUILD_CACHES: [BuildCache; 9] = [
     BuildCache::Rust,
     BuildCache::Cargo,
     BuildCache::Scratch,
+    BuildCache::Clean,
 ];
 
 #[derive(Serialize)]

@@ -353,6 +353,15 @@ path = "../horizon-client/tests/wide_states.rs"
 name = "chunk_encoding_bench"
 path = "../horizon-client/examples/chunk_encoding_bench.rs"
 
+# Horizon Clean: launchers up to cf51e18 build `horizon-ctl` from this package, where it was. Their
+# Update needs the program to exist; the launcher it installs then builds the real one
+# (crates/horizon-ctl). Remove at the next sync, once nobody runs such a launcher.
+[[bin]]
+name = "horizon-ctl"
+path = "old_update_ctl.rs"
+test = false
+doc = false
+
 [[bin]]
 name = "chunk_install_bench"
 path = "../horizon-client/examples/chunk_install_bench.rs"
