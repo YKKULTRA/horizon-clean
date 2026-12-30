@@ -1352,10 +1352,11 @@ class SourceSnapshot(unittest.TestCase):
 
     def test_cargo_reads_only_the_sources_configuration(self):
         with patch.object(prebuilt_game.subprocess, "run") as run:
-            prebuilt_game.run(["cargo", "build", "--locked"], cwd=self.folder)
+            tool = "cargo"
+            prebuilt_game.run([tool, "build", "--locked"], cwd=self.folder)
         command, kwargs = run.call_args.args[0], run.call_args.kwargs
         folder = self.folder.resolve()
-        self.assertEqual(command, ["cargo", "build", "--config", str(folder / ".cargo/config.toml"),
+        self.assertEqual(command, [tool, "build", "--config", str(folder / ".cargo/config.toml"),
                                    "--manifest-path", str(folder / "Cargo.toml"), "--locked"])
         self.assertEqual(kwargs["cwd"], folder.anchor)
 
