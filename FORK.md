@@ -66,6 +66,7 @@ Not covered yet, so a server can still tell Horizon from vanilla in these ways:
 ## Also fixed here
 
 - A resource pack with model or texture files whose names are not valid identifiers (capitals, spaces) no longer fails every item model: those files are skipped with a warning, as vanilla does.
+- In a world you host, players watching a fishing bobber are told when its bite ends or what it hooked is gone, as vanilla's server tells them. Upstream's host only sends the start, so their bobber kept biting.
 
 ## Shaders
 
@@ -104,6 +105,8 @@ Native mods are Rust compiled into the game. Upstream's launcher downloads a pre
 A mod made for another commit is tried: if it doesn't compile, it is left out by name and the others are built. Mods made for a newer upstream than this fork's base may not compile until this fork catches up. Upstream's `.hnmod` files no longer load anywhere; mods are `.hmod` now. `cargo horizon-mod` can't fetch an SDK for this fork: build a mod's folder with `horizon-launcher native-build FOLDER`.
 
 The computer needs a C compiler and the ALSA and udev headers (see Build). Settings › Storage counts and clears the build folders.
+
+Two of upstream's drawing limits for mods are higher here: a frame blurs 64 regions (`DrawContext::blur_region`; upstream 4), and a view takes 65,536 world quads and as many lines (`WorldDrawContext`; upstream 4,096 each). A mod reads the second from `usage()`.
 
 Horizon Clean's own texts in the launcher (the Update row and its messages) are in English only: upstream's launcher now has 86 languages.
 

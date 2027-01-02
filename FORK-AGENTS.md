@@ -51,6 +51,8 @@ disagree, this file wins. [FORK.md](FORK.md) is the public description of what t
 | Native mods and Update build only on this fork's commits | `launcher/src/native_mods.rs` (`clean_source`) |
 | Version labels | `CLEAN_VERSION`; the launcher reads `<upstream launcher>-clean+<commit>`; Update installs games as `clean-<12 hex commit>`, the portable package as `clean-<7 hex>`; `horizon-clean.json` in a version folder names its commit |
 | Resource packs: files whose names are no identifier are skipped | `crates/horizon-client-render/src/model_library.rs`, `atlas_sources.rs` |
+| Mods' drawing limits raised: 64 blurred regions a frame, 65,536 world quads and lines a view | `crates/horizon-client/src/game/native_hooks/screen_transparent_background.rs` (`BLUR_REGIONS_PER_FRAME`), `crates/horizon-client-render/src/gfx/world_primitives.rs` (`DEFAULT_CAPACITY`); the numbers are repeated in `crates/horizon-mod-vocab/src/host/draw.rs`, `hooks/register_render_pipelines.rs` and `docs/modding/src/how-to/client/render-pipelines.md` |
+| A hosted world tells watchers when a fishing bobber's bite ends or its hooked entity is gone | `crates/horizon-client/src/game/items/fishing.rs` (`Hook::track`, the two `defaults`) |
 
 ## Build and test (Linux x86-64)
 

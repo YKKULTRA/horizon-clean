@@ -4,7 +4,12 @@ use std::collections::BTreeSet;
 
 /// The blurred regions a frame draws (`DrawContext::blur_region`): each copies part of the frame
 /// and runs six passes over it, and a composite of the whole frame in layered HDR.
-const BLUR_REGIONS_PER_FRAME: u32 = 4;
+/// Upstream's limit is 4, which a HUD of frosted panels passes; the renderer itself has none.
+const BLUR_REGIONS_PER_FRAME: u32 = 64;
+const _: () = assert!(
+    BLUR_REGIONS_PER_FRAME >= 64,
+    "FORK.md promises mods 64 regions"
+);
 
 /// Counts a frame's blurred regions over all mods.
 #[derive(Default)]
@@ -142,15 +147,19 @@ impl Game<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::BlurRegions;
+    use super::{BLUR_REGIONS_PER_FRAME, BlurRegions};
 
     #[test]
-    fn a_frame_blurs_four_regions_and_the_next_frame_four_again() {
+    fn a_frame_blurs_its_regions_and_the_next_frame_as_many_again() {
         let regions = BlurRegions::default();
         for _ in 0..2 {
             regions.begin_frame();
-            let taken: Vec<bool> = (0..6).map(|_| regions.take()).collect();
-            assert_eq!(taken, [true, true, true, true, false, false]);
+            let taken: Vec<bool> = (0..BLUR_REGIONS_PER_FRAME + 2)
+                .map(|_| regions.take())
+                .collect();
+            let (accepted, refused) = taken.split_at(BLUR_REGIONS_PER_FRAME as usize);
+            assert!(accepted.iter().all(|taken| *taken));
+            assert_eq!(refused, [false, false]);
         }
     }
 }

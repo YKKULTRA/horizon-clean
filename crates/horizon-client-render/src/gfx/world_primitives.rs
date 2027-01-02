@@ -10,7 +10,13 @@ use super::Vertex;
 use glam::Mat4;
 
 /// Initial per-view line and quad limits, shared by CPU submission and GPU setup.
-pub const DEFAULT_CAPACITY: u32 = 4096;
+/// Upstream's is 4,096, which four shapes of 1,024 quads fill. The storage is reserved once;
+/// only what a frame uses is written or uploaded.
+pub const DEFAULT_CAPACITY: u32 = 65_536;
+const _: () = assert!(
+    DEFAULT_CAPACITY >= 65_536,
+    "FORK.md promises mods 65,536 quads and lines"
+);
 
 /// The stages a frame draws primitives at, in frame order (`RenderLevelStage`).
 pub const STAGES: usize = 5;
@@ -967,6 +973,89 @@ mod tests {
             ]
         );
         assert_eq!(primitives.group.as_ref().unwrap().group, group);
+    }
+
+    /// A view's whole capacity (`DEFAULT_CAPACITY` quads and as many lines; 65,536 here, 4,096
+    /// upstream), reserved as the renderer reserves it at setup: a frame that fills it uploads
+    /// all of it into that storage.
+    #[test]
+    fn a_full_view_uploads_into_the_storage_reserved_at_setup() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = device() else {
+            eprintln!("no GPU adapter: skipped");
+            return;
+        };
+        let atlas = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let atlas_view = atlas.create_view(&Default::default());
+        let mut primitives =
+            WorldPrimitives::new(&device, (wgpu::TextureFormat::Rgba8Unorm, false));
+        primitives.reserve(
+            &device,
+            &mut |buffer, offset, bytes| queue.write_buffer(buffer, offset, bytes),
+            DEFAULT_CAPACITY,
+            DEFAULT_CAPACITY,
+        );
+        let buffers = [
+            primitives.quads.clone(),
+            primitives.lines.clone(),
+            primitives.indices.clone(),
+        ];
+        let view_proj = Mat4::IDENTITY;
+        let quads =
+            vec![quad(view_proj, [0.0, 0.0, 32.0, 32.0], 2.0, RED); DEFAULT_CAPACITY as usize]
+                .concat();
+        let lines =
+            vec![line(view_proj, [0.0, 64.0], 16.0, 2.0, MAGENTA_ARGB); DEFAULT_CAPACITY as usize];
+        let mut uploaded = [0; 2];
+        assert!(primitives.prepare(
+            &device,
+            &mut |buffer, offset, bytes| {
+                assert_ne!(*buffer, buffers[2], "indices must not be regenerated");
+                if let Some(at) = buffers[..2].iter().position(|b| b == buffer) {
+                    uploaded[at] += bytes.len();
+                }
+                queue.write_buffer(buffer, offset, bytes);
+            },
+            &Batch {
+                quads: &quads,
+                lines: &lines,
+                ..Default::default()
+            },
+            view_proj,
+            [SIZE, SIZE],
+            &atlas_view,
+        ));
+        queue.submit([]);
+        assert_eq!(
+            primitives.counts,
+            [DEFAULT_CAPACITY, 0, DEFAULT_CAPACITY, 0]
+        );
+        assert_eq!(
+            uploaded,
+            [
+                DEFAULT_CAPACITY as usize * 4 * std::mem::size_of::<Vertex>(),
+                DEFAULT_CAPACITY as usize * 32,
+            ]
+        );
+        assert_eq!(
+            [&primitives.quads, &primitives.lines, &primitives.indices],
+            [&buffers[0], &buffers[1], &buffers[2]],
+            "a full view fits what setup reserved",
+        );
     }
 
     /// A wall 5 blocks ahead fills the depth (reversed: nearer is greater). Behind it, a

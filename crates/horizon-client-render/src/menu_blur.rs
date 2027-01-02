@@ -899,6 +899,141 @@ mod tests {
         }
     }
 
+    /// As many regions as the game gives a frame's mods (`BLUR_REGIONS_PER_FRAME`, 64 here,
+    /// 4 upstream): each blurs its own rectangle, and the next frame writes the buffers the
+    /// first one made.
+    #[test]
+    fn a_frame_of_64_regions_blurs_each_and_the_next_frame_reuses_the_buffers() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((_, device, queue)) = crate::gfx::test_gpu::optional_device() else {
+            return;
+        };
+        const REGIONS: u32 = 64;
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        // 16 by 4 cells of 32 pixels, a region of 24 pixels in the middle of each.
+        let size = [512, 128];
+        let extent = wgpu::Extent3d {
+            width: size[0],
+            height: size[1],
+            depth_or_array_layers: 1,
+        };
+        // Stripes two pixels wide.
+        let stripes: Vec<u8> = (0..size[0] * size[1])
+            .flat_map(|i| if i % 4 < 2 { [255; 4] } else { [0, 0, 0, 255] })
+            .collect();
+        let corner = |region: u32| [region % 16 * 32 + 4, region / 16 * 32 + 4];
+        for half in [false, true] {
+            let frame = wgpu::util::DeviceExt::create_texture_with_data(
+                &device,
+                &queue,
+                &wgpu::TextureDescriptor {
+                    label: None,
+                    size: extent,
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC
+                        | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                    texture_binding_view_dimension: None,
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &stripes,
+            );
+            let view = frame.create_view(&Default::default());
+            // GUI units of two pixels.
+            let mut hud = crate::hud::HudBatch::scratch(size);
+            for region in 0..REGIONS {
+                let [x, y] = corner(region).map(|p| p as f32 / 2.0);
+                hud.blur_region([x, y, 12.0, 12.0], 3.0, 4.0);
+            }
+            let runs: Vec<_> = hud.blur_regions(0..u32::MAX).collect();
+            assert_eq!(
+                runs.len(),
+                REGIONS as usize,
+                "each region is a run of its own"
+            );
+            let vertices = wgpu::util::DeviceExt::create_buffer_init(
+                &device,
+                &wgpu::util::BufferInitDescriptor {
+                    label: None,
+                    contents: bytemuck::cast_slice(&hud.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                },
+            );
+            let out = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(size[0] * size[1] * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut blur = MenuBlur::new(&device, format, half);
+            let mut buffers = None;
+            for frame_number in 0..2 {
+                blur.begin_regions();
+                let mut encoder = device.create_command_encoder(&Default::default());
+                for (run, strength) in runs.iter().cloned() {
+                    let [x, y] = corner(run.start / 6).map(|p| p as f32);
+                    let region = Region {
+                        target: &view,
+                        size,
+                        bounds: [x, y, x + 24.0, y + 24.0],
+                        strength,
+                        vertices: &vertices,
+                        range: run,
+                        pixels_per_gui: 2.0,
+                    };
+                    blur.copy_region(&device, &mut encoder, &frame, &region);
+                    blur.region(&device, &queue, &mut encoder, &region, None);
+                }
+                encoder.copy_texture_to_buffer(
+                    frame.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &out,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(size[0] * 4),
+                            rows_per_image: None,
+                        },
+                    },
+                    extent,
+                );
+                queue.submit([encoder.finish()]);
+                // Every pass of every region has a buffer of its own, made once.
+                assert_eq!(blur.regions_taken, blur.region_uniforms.len());
+                assert!(blur.regions_taken >= 7 * REGIONS as usize);
+                assert_eq!(
+                    *buffers.get_or_insert(blur.regions_taken),
+                    blur.regions_taken
+                );
+                out.slice(..).map_async(wgpu::MapMode::Read, |_| ());
+                device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+                let pixels = out.slice(..).get_mapped_range().unwrap().to_vec();
+                out.unmap();
+                let at = |x: u32, y: u32| ((y * size[0] + x) * 4) as usize;
+                for region in 0..REGIONS {
+                    let [x, y] = corner(region);
+                    // Between the regions, and in a rounded-off corner, the stripes as they were.
+                    for [x, y] in [[x - 4, y - 4], [x, y], [x + 23, y + 23]] {
+                        let at = at(x, y);
+                        assert_eq!(
+                            pixels[at], stripes[at],
+                            "half {half}, frame {frame_number}, region {region}: ({x}, {y})"
+                        );
+                    }
+                    // In its middle, an even grey.
+                    let v = pixels[at(x + 12, y + 12)];
+                    assert!(
+                        (100..=156).contains(&v),
+                        "half {half}, frame {frame_number}, region {region}: {v}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn box_blur_shader_validates() {
         let module = naga::front::wgsl::parse_str(include_str!("menu_blur.wgsl")).unwrap();

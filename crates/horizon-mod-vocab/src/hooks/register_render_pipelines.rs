@@ -62,7 +62,7 @@ because its file is missing, refused or turned down by the GPU, the whole load f
 the game does not start, and a reload keeps the previous resources and handles, then drops the
 selected resource packs and tries again, as vanilla does with any failed reload. An optional
 pipeline that cannot be built is logged once with its id and resolves to `Invalid`, and the other
-pipelines draw. Pipeline quads share the view's 4,096 quads with `WorldDrawContext::quads`, and in each
+pipelines draw. Pipeline quads share the view's 65,536 quads with `WorldDrawContext::quads`, and in each
 stage they draw after that stage's plain quads and lines, in the order submitted. Under a shader
 pack they follow the plain quads: a stage the pack draws itself is drawn with the next stage the
 game reaches."#]

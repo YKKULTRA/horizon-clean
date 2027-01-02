@@ -2368,6 +2368,11 @@ impl Hook {
         e.on_ground = self.on_ground;
         e.needs_sync = self.needs_sync;
         e.data = owner;
+        // Both go back to their defaults while the hook lives (the fish got away, the hooked
+        // entity is gone), and the tracker sends that only for the entries listed here.
+        e.defaults.push((8, serializer::INT, Value::Int(0)));
+        e.defaults
+            .push((9, serializer::BOOLEAN, Value::Bool(false)));
         if let State::Hooked(id) = self.state {
             e.meta.push((8, serializer::INT, Value::Int(id as i32 + 1)));
         }
@@ -3037,6 +3042,52 @@ mod tests {
         assert_eq!(hook.hit_entity(20, false), EntityCollision::Hooked);
         assert_eq!(hook.state, State::Hooked(20));
         assert_eq!(hook.velocity, Vec3::ZERO);
+    }
+
+    /// `FishingHook.catchingFish` sets DATA_BITING false when the fish gets away, and
+    /// `setHookedEntity(null)` DATA_HOOKED_ENTITY 0: the tracker sends a value back at its
+    /// default only when the state lists that default, or the watchers keep the bite.
+    #[test]
+    fn a_bite_that_ended_and_a_hooked_entity_gone_are_told_to_the_watchers() {
+        use horizon_protocol::entity_data::{Value, serializer};
+        let mut hook = Hook::remote(1, Vec3::ZERO, [0, 0, 0, 1]);
+        hook.trigger_bite(0);
+        hook.state = State::Hooked(20);
+        let mut states = horizon_client::lan::entity::States::default();
+        hook.track(99, &mut states);
+        let biting = states.as_slice()[0].clone();
+        assert!(
+            biting
+                .meta
+                .contains(&(9, serializer::BOOLEAN, Value::Bool(true)))
+        );
+        assert!(biting.meta.contains(&(8, serializer::INT, Value::Int(21))));
+        hook.nibble = 0;
+        hook.state = State::Flying;
+        states.clear();
+        hook.track(99, &mut states);
+        let after = &states.as_slice()[0];
+        assert!(after.meta.is_empty());
+        for sent in &biting.meta {
+            assert!(
+                after
+                    .defaults
+                    .iter()
+                    .any(|default| (default.0, default.1) == (sent.0, sent.1)),
+                "entry {} has no default to go back to",
+                sent.0
+            );
+        }
+        assert!(
+            after
+                .defaults
+                .contains(&(9, serializer::BOOLEAN, Value::Bool(false)))
+        );
+        assert!(
+            after
+                .defaults
+                .contains(&(8, serializer::INT, Value::Int(0)))
+        );
     }
 
     #[test]
