@@ -122,7 +122,7 @@ bash PACKAGE_CLEAN.sh    # a portable folder in ../dist/horizon-clean
 ../dist/horizon-clean/run-clean
 ```
 
-`CLEAN_BUILD.sh` writes its log to `../build-state/`. Set `CARGO_BUILD_JOBS` to change how many jobs Cargo uses (default 8). Set `HORIZON_BUILD_WAIT_CMD` to a command that prints something while the build should wait (for example while a game is running); the build checks it every 30 seconds.
+`CLEAN_BUILD.sh` writes its log to `../build-state/`; its tests use a folder in `/tmp`, removed at the end. Set `CARGO_BUILD_JOBS` to change how many jobs Cargo uses (default 8). Set `HORIZON_BUILD_WAIT_CMD` to a command that prints something while the build should wait (for example while a game is running); the build checks it every 30 seconds.
 
 `run-clean` keeps accounts, settings, saves and prepared files in its own `userdata/` folder. It imports nothing from other launchers and installs no menu entry or service.
 

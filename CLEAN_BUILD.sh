@@ -21,7 +21,10 @@ label="${upstream_launcher:-0.0.0}-clean+${commit:0:7}"
 export HORIZON_LAUNCHER_VERSION="$label" HORIZON_LAUNCHER_TAG="launcher@$label" HORIZON_CLEAN_COMMIT="$commit"
 export CARGO_PROFILE_DEV_DEBUG=0
 exec > >(tee "$state/build.log") 2>&1
-trap 'rc=$?; printf "%s\n" "$rc" > "$state/exit-code"' EXIT
+# The tests get a short temporary folder of their own: some bind a Unix socket in theirs, and a
+# socket's path may be 107 bytes, which the folder above passes in a long checkout path.
+test_tmp="$(mktemp -d /tmp/hc-test-XXXXXX)"
+trap 'rc=$?; rm -rf "$test_tmp"; printf "%s\n" "$rc" > "$state/exit-code"' EXIT
 # Optional: a command that prints something while the build should wait (e.g. a game is running).
 if [[ -n "${HORIZON_BUILD_WAIT_CMD:-}" ]]; then
     while [[ -n "$(bash -c "$HORIZON_BUILD_WAIT_CMD")" ]]; do
@@ -30,9 +33,9 @@ if [[ -n "${HORIZON_BUILD_WAIT_CMD:-}" ]]; then
     done
 fi
 printf '\n=== hardware probes and benchmark report ===\n'
-cargo test --locked -p horizon-system -p horizon-bench
+TMPDIR="$test_tmp" cargo test --locked -p horizon-system -p horizon-bench
 printf '\n=== launcher build and tests (the privacy tripwire is launcher/tests/clean_privacy.rs) ===\n'
-(cd launcher && cargo test --locked --release --lib --bins --tests)
+(cd launcher && TMPDIR="$test_tmp" cargo test --locked --release --lib --bins --tests)
 printf '\n=== lints ===\n'
 cargo clippy --locked -p horizon-system -p horizon-bench --all-targets -- -D warnings
 (cd launcher && cargo clippy --locked --release --lib --bins --tests -- -D warnings)
